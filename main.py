@@ -376,6 +376,12 @@ async def init_db():
                 change_notifications INTEGER NOT NULL DEFAULT 1
             )
         """)
+        await db.execute("""
+            CREATE TABLE IF NOT EXISTS support_sessions (
+                user_id INTEGER PRIMARY KEY,
+                started_at TEXT NOT NULL
+            )
+        """)
         await db.commit()
 
 
@@ -1403,6 +1409,38 @@ async def handle_schedule_photo(message: types.Message):
 
 @dp.message(F.text)
 async def handle_schedule(message: types.Message):
+    async with aiosqlite.connect(DATABASE_PATH) as db:
+        cursor = await db.execute("SELECT 1 FROM support_sessions WHERE user_id = ?", (message.from_user.id,))
+        support_active = await cursor.fetchone()
+    if support_active and not (message.text or "").startswith("/"):
+        if not ADMIN_USER_ID.isdigit():
+            await message.answer("Обращения в поддержку пока не настроены. Попробуй позже.")
+        else:
+            try:
+                user = message.from_user
+                await bot.send_message(
+                    int(ADMIN_USER_ID),
+                    "🆘 <b>Обращение в поддержку</b>\\n"
+                    f"Пользователь: <code>{user.id}</code>\\n"
+                    f"Имя: {html.escape(user.full_name or 'не указано')}\\n"
+                    f"Username: @{html.escape(user.username or 'нет')}\\n\\n"
+                    f"{html.escape(message.text[:3500])}",
+                    parse_mode=ParseMode.HTML,
+                )
+                await message.answer("✅ Сообщение отправлено в поддержку. Ответ придёт сюда.")
+            except Exception:
+                logger.exception("Could not forward support message")
+                await message.answer("Не удалось отправить обращение. Попробуй позже.")
+        async with aiosqlite.connect(DATABASE_PATH) as db:
+            await db.execute("DELETE FROM support_sessions WHERE user_id = ?", (message.from_user.id,))
+            await db.commit()
+        return
+    if (message.text or "").strip() == "/cancel":
+        async with aiosqlite.connect(DATABASE_PATH) as db:
+            await db.execute("DELETE FROM support_sessions WHERE user_id = ?", (message.from_user.id,))
+            await db.commit()
+        await message.answer("Режим обращения в поддержку закрыт.")
+        return
     if await handle_edit_text(message):
         return
     if re.search(r"Неделя:\s*\d{1,2}\.\d{1,2}", message.text, re.IGNORECASE):
@@ -2023,7 +2061,33 @@ async def toggle_settings_callback(callback: CallbackQuery):
 
 @dp.message(Command("support"))
 async def cmd_support(message: types.Message):
-    await message.answer("Если возникла проблема, напиши администратору бота и приложи описание ошибки. Не отправляй персональную ссылку на календарь в общий чат.")
+    if not ADMIN_USER_ID.isdigit():
+        await message.answer("Поддержка пока не подключена. Администратор должен настроить ADMIN_USER_ID в Railway.")
+        return
+    async with aiosqlite.connect(DATABASE_PATH) as db:
+        await db.execute(
+            "INSERT INTO support_sessions (user_id, started_at) VALUES (?, ?) "
+            "ON CONFLICT(user_id) DO UPDATE SET started_at=excluded.started_at",
+            (message.from_user.id, datetime.now(timezone.utc).isoformat()),
+        )
+        await db.commit()
+    await message.answer("🆘 Напиши одним сообщением, что случилось. Я передам его администратору. Для выхода отправь /cancel.")
+
+
+@dp.message(Command("reply"))
+async def cmd_support_reply(message: types.Message):
+    if not ADMIN_USER_ID.isdigit() or message.from_user.id != int(ADMIN_USER_ID):
+        await message.answer("Команда доступна только администратору.")
+        return
+    parts = (message.text or "").split(maxsplit=2)
+    if len(parts) < 3 or not parts[1].isdigit():
+        await message.answer("Формат: /reply USER_ID текст ответа")
+        return
+    try:
+        await bot.send_message(int(parts[1]), "💬 <b>Ответ поддержки:</b>\\n" + html.escape(parts[2]), parse_mode=ParseMode.HTML)
+        await message.answer("✅ Ответ отправлен.")
+    except Exception:
+        await message.answer("Не удалось отправить ответ этому пользователю.")
 
 
 @dp.message(Command("settings"))
@@ -2045,7 +2109,7 @@ async def cmd_delete_data(message: types.Message):
 @dp.callback_query(F.data == "deletedata:confirm")
 async def delete_data_confirm(callback: CallbackQuery):
     async with aiosqlite.connect(DATABASE_PATH) as db:
-        for table in ("schedules", "pending_schedules", "photo_usage", "photo_clarifications", "photo_queue", "schedule_history", "edit_sessions", "free_photo_retries", "user_settings", "users", "onboarding"):
+        for table in ("schedules", "pending_schedules", "photo_usage", "photo_clarifications", "photo_queue", "schedule_history", "edit_sessions", "free_photo_retries", "user_settings", "support_sessions", "users", "onboarding"):
             await db.execute(f"DELETE FROM {table} WHERE user_id = ?", (callback.from_user.id,))
         await db.commit()
     await callback.answer("Данные удалены.")
