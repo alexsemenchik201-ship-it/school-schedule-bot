@@ -977,7 +977,6 @@ async def handle_recognized_photo_batch(message: types.Message, photos: list, ca
         "started": started,
         "cancelled": False,
     }
-    _photo_queue.put_nowait(item)
     try:
         await persist_photo_queue_item(item)
     except Exception:
@@ -985,6 +984,7 @@ async def handle_recognized_photo_batch(message: types.Message, photos: list, ca
         await release_photo_quota(request_id)
         await status.edit_text("Не удалось добавить фото в очередь. Попробуй отправить их ещё раз.")
         return
+    _photo_queue.put_nowait(item)
     try:
         await asyncio.wait_for(
             asyncio.shield(started), timeout=PHOTO_QUEUE_MAX_WAIT_SECONDS
