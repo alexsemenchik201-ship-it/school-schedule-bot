@@ -617,18 +617,37 @@ async def recognize_schedule_images(images: list, caption: str = ""):
 
     timeout = __import__("aiohttp").ClientTimeout(total=90)
     async with __import__("aiohttp").ClientSession(timeout=timeout) as session:
-        async with session.post(
-            f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}:generateContent",
-            headers={"x-goog-api-key": GEMINI_API_KEY, "Content-Type": "application/json"},
-            json={
-                "contents": [{"role": "user", "parts": parts}],
-                "generationConfig": {"temperature": 0.1, "maxOutputTokens": 8192},
-            },
-        ) as response:
-            payload = await response.json(content_type=None)
-            if response.status != 200:
-                logger.warning("Gemini API returned HTTP %s", response.status)
-                raise RuntimeError("Сервис распознавания временно не смог обработать фото.")
+        retry_delays = (30, 60, 120, 180)
+        for attempt in range(len(retry_delays) + 1):
+            async with session.post(
+                f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}:generateContent",
+                headers={"x-goog-api-key": GEMINI_API_KEY, "Content-Type": "application/json"},
+                json={
+                    "contents": [{"role": "user", "parts": parts}],
+                    "generationConfig": {"temperature": 0.1, "maxOutputTokens": 8192},
+                },
+            ) as response:
+                payload = await response.json(content_type=None)
+                if response.status == 200:
+                    break
+                retryable = response.status in (429, 500, 502, 503, 504)
+                if retryable and attempt < len(retry_delays):
+                    retry_after = response.headers.get("Retry-After", "")
+                    try:
+                        delay = max(1, min(300, int(retry_after)))
+                    except (TypeError, ValueError):
+                        delay = retry_delays[attempt]
+                    logger.warning(
+                        "Gemini API returned HTTP %s; retrying in %s seconds (attempt %s)",
+                        response.status, delay, attempt + 1,
+                    )
+                else:
+                    logger.warning("Gemini API returned HTTP %s", response.status)
+                    raise RuntimeError(
+                        "Сервис распознавания временно недоступен или исчерпал квоту. "
+                        "Попробуй отправить фото позже."
+                    )
+            await asyncio.sleep(delay)
     try:
         answer = payload["candidates"][0]["content"]["parts"]
         raw_text = "".join(part.get("text", "") for part in answer).strip()
