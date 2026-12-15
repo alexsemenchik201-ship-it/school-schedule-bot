@@ -593,6 +593,9 @@ async def cmd_subscribe(message: types.Message):
             "Пока расписание пустое. Сначала пришли мне расписание, затем снова введи /subscribe."
         )
         return
+    quality = schedule_quality_warnings(lessons)
+    if quality:
+        preview += "⚠️ <b>Проверь возможные ошибки:</b>\\n" + "\\n".join(f"• {html.escape(w)}" for w in quality[:10]) + "\\n\\n"
     await message.answer(
         "Это твоя персональная ссылка на календарь. Добавь её на iPhone как "
         "подписной календарь — новые расписания будут появляться автоматически.\n\n"
@@ -1413,6 +1416,10 @@ async def handle_schedule(message: types.Message):
                                (f" (каб. {html.escape(lesson['room'])})" if lesson.get('room') else ""))
                 total += 1
         preview.append(f"\nВсего событий: {total}. Суббота не добавляется.\nУроки по 40 минут, дистант — 08:00–12:00.")
+        quality = list(dict.fromkeys(w for day_lessons in week_schedules.values() for w in schedule_quality_warnings(day_lessons)))
+        if quality:
+            preview.append("\\n⚠️ <b>Проверь возможные ошибки:</b>")
+            preview.extend(f"• {html.escape(w)}" for w in quality[:10])
         await message.answer("\n".join(preview), parse_mode=ParseMode.HTML,
                              reply_markup=week_confirmation_keyboard(week_start))
         return
