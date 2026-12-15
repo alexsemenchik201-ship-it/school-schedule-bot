@@ -32,6 +32,7 @@ PUBLIC_BASE_URL = os.environ.get(
     "https://school-schedule-bot-production-7f694df9.up.railway.app",
 ).rstrip("/")
 PORT = int(os.environ.get("PORT", "8080"))
+ADMIN_USER_ID = os.environ.get("ADMIN_USER_ID", "").strip()
 
 bot = Bot(token=BOT_TOKEN)
 dp = Dispatcher()
@@ -465,6 +466,42 @@ async def cmd_help(message: types.Message):
         "Новые события появляются после обновления подписки календаря.",
         parse_mode=ParseMode.HTML,
     )
+
+
+@dp.message(Command("myid"))
+async def cmd_myid(message: types.Message):
+    await message.answer(f"Твой Telegram ID: <code>{message.from_user.id}</code>", parse_mode=ParseMode.HTML)
+
+
+@dp.message(Command("stats"))
+async def cmd_stats(message: types.Message):
+    if not ADMIN_USER_ID or str(message.from_user.id) != ADMIN_USER_ID:
+        await message.answer("Команда доступна только администратору.")
+        return
+
+    async with aiosqlite.connect(DATABASE_PATH) as db:
+        cursor = await db.execute("SELECT COUNT(*) FROM onboarding")
+        started_users = (await cursor.fetchone())[0]
+        cursor = await db.execute("SELECT COUNT(*) FROM users")
+        calendar_users = (await cursor.fetchone())[0]
+        cursor = await db.execute("SELECT COUNT(DISTINCT user_id), COUNT(*) FROM schedules")
+        schedule_users, schedule_days = await cursor.fetchone()
+        cursor = await db.execute("SELECT lessons_json FROM schedules")
+        rows = await cursor.fetchall()
+        total_events = sum(len(json.loads(row[0])) for row in rows)
+        cursor = await db.execute("SELECT MAX(updated_at) FROM schedules")
+        last_update = (await cursor.fetchone())[0]
+
+    text = (
+        "📊 <b>Статистика школьного бота</b>\n\n"
+        f"👤 Запустили бота: <b>{started_users}</b>\n"
+        f"📅 Создано персональных календарей: <b>{calendar_users}</b>\n"
+        f"🗓 Пользуются расписанием: <b>{schedule_users}</b>\n"
+        f"📚 Сохранено учебных дней: <b>{schedule_days}</b>\n"
+        f"🔔 Всего событий в календарях: <b>{total_events}</b>\n"
+        f"🕒 Последнее обновление расписания: <code>{html.escape(last_update or 'пока нет')}</code>"
+    )
+    await message.answer(text, parse_mode=ParseMode.HTML)
 
 
 @dp.message(Command("subscribe"))
