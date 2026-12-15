@@ -197,10 +197,8 @@ def parse_week_schedule(text: str):
         except ValueError:
             continue
         subject = lm.group(3).strip()
-        room_match = re.search(r"\(([^()]*)\)\s*$", subject)
-        room = room_match.group(1).strip() if room_match else ""
-        if room_match:
-            subject = subject[:room_match.start()].strip()
+        # Keep the full subject text, including room numbers and parallel-group options.
+        room = ""
         if "базовое" in current_meta:
             subject = f"[Базовое] {subject}"
         parsed[current_date].append({
