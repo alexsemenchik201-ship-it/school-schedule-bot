@@ -848,17 +848,24 @@ async def notify_schedule_change(user_id: int, day_key: str, old_json: str, new_
         if setting and not setting[0]:
             return
         old_lessons = json.loads(old_json)
-        old_set = {(x.get("start"), x.get("end"), x.get("subject")) for x in old_lessons}
-        new_set = {(x.get("start"), x.get("end"), x.get("subject")) for x in new_lessons}
+        def lesson_key(item):
+            return (
+                item.get("start", ""), item.get("end", ""), item.get("subject", ""),
+                item.get("teacher", ""), item.get("room", ""),
+            )
+        old_set = {lesson_key(x) for x in old_lessons}
+        new_set = {lesson_key(x) for x in new_lessons}
         added = sorted(new_set - old_set)
         removed = sorted(old_set - new_set)
         if not added and not removed:
             return
         lines = [f"🔔 <b>Изменилось расписание на {date.fromisoformat(day_key).strftime('%d.%m.%Y')}</b>"]
-        for start, end, subject in added[:8]:
-            lines.append(f"➕ {start}–{end} {html.escape(subject or '')}")
-        for start, end, subject in removed[:8]:
-            lines.append(f"➖ {start}–{end} {html.escape(subject or '')}")
+        for start, end, subject, teacher, room in added[:8]:
+            details = " · ".join(x for x in (teacher, f"каб. {room}" if room else "") if x)
+            lines.append(f"➕ {start}–{end} {html.escape(subject or '')}" + (f" ({html.escape(details)})" if details else ""))
+        for start, end, subject, teacher, room in removed[:8]:
+            details = " · ".join(x for x in (teacher, f"каб. {room}" if room else "") if x)
+            lines.append(f"➖ {start}–{end} {html.escape(subject or '')}" + (f" ({html.escape(details)})" if details else ""))
         await bot.send_message(user_id, "\n".join(lines), parse_mode=ParseMode.HTML)
     except Exception:
         logger.exception("Could not notify user about schedule change")
