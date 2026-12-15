@@ -323,6 +323,16 @@ async def init_db():
             )
         """)
         await db.execute("""
+            CREATE TABLE IF NOT EXISTS photo_clarifications (
+                clarification_id TEXT PRIMARY KEY,
+                user_id INTEGER NOT NULL,
+                question TEXT NOT NULL,
+                options_json TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                expires_at TEXT NOT NULL
+            )
+        """)
+        await db.execute("""
             CREATE TABLE IF NOT EXISTS photo_queue (
                 request_id TEXT PRIMARY KEY,
                 user_id INTEGER NOT NULL,
@@ -592,7 +602,20 @@ async def recognize_schedule_images(images: list, caption: str = ""):
         "таблица с днями недели в столбцах и уроками в строках либо список уроков на день. "
         "Поддерживай русский язык. Верни ТОЛЬКО валидный JSON без Markdown по схеме: "
         '{"days":[{"date":"YYYY-MM-DD","lessons":[{"start":"HH:MM","end":"HH:MM",'
-        '"subject":"название","teacher":"","room":""}]}],"missing_info":[]} . '
+        '"subject":"название","teacher":"","room":""}]}],"missing_info":[],'
+        '"clarification":null} . '
+        "Если на фото есть несколько возможных классов, параллелей, подгрупп, смен или "
+        "вариантов расписания и нельзя однозначно понять, какой нужен пользователю, НЕ "
+        "объединяй их и НЕ выбирай самостоятельно. Верни days пустым массивом и заполни "
+        "clarification объектом: question — короткий вопрос на русском, options — массив "
+        "из 2–8 вариантов, каждый с label (название класса/группы) и days (полное расписание "
+        "только этого варианта в том же формате, что days). Например, для нескольких групп "
+        "спроси, какая группа нужна. Не предлагай варианты, которых нет на фото. Если "
+        "пользователь уже указал нужный класс/группу в подписи, используй его и не спрашивай. "
+        "Если есть несколько классов, но расписание одинаковое и явно общее, не задавай вопрос. "
+        "Используй clarification только для выбора между реально видимыми вариантами. "
+        "Если проблема не решается выбором из вариантов (например, дата или время не читаются), "
+        "оставь clarification null и объясни это в missing_info. "
         "Не выдумывай даты, время, предметы и кабинеты. Если дата не указана и её нельзя "
         "однозначно вывести из подписи пользователя, date оставь пустой строкой и добавь "
         "в missing_info текст 'Нужна дата или диапазон дат'. Для урока без чёткого времени "
@@ -716,6 +739,131 @@ def validate_recognized_days(data: dict):
     return days, list(dict.fromkeys(str(x)[:180] for x in missing if x))
 
 
+async def show_recognized_schedule(user_id: int, days: dict, status):
+    """Stage an unambiguous schedule and show the existing confirmation preview."""
+    if len(days) == 1:
+        schedule_date, lessons = next(iter(days.items()))
+        async with aiosqlite.connect(DATABASE_PATH) as db:
+            await db.execute(
+                """INSERT INTO pending_schedules (user_id, schedule_date, lessons_json, created_at)
+                   VALUES (?, ?, ?, ?) ON CONFLICT(user_id, schedule_date) DO UPDATE SET
+                   lessons_json=excluded.lessons_json, created_at=excluded.created_at""",
+                (user_id, schedule_date.isoformat(),
+                 json.dumps(lessons, ensure_ascii=False), datetime.now(timezone.utc).isoformat()),
+            )
+            await db.commit()
+        lines = [
+            "<b>Проверь распознанное расписание:</b>",
+            f"<b>Дата:</b> {schedule_date.strftime('%d.%m.%Y')}",
+            f"<b>Найдено уроков:</b> {len(lessons)}",
+            "",
+        ]
+        for lesson in lessons:
+            details = f" — {html.escape(lesson['subject'])}"
+            if lesson.get("room"):
+                details += f" (каб. {html.escape(lesson['room'])})"
+            lines.append(f"• {lesson['start']}–{lesson['end']}{details}")
+        lines.extend(["", "Проверь данные. В календарь они попадут только после подтверждения."])
+        await status.edit_text("\n".join(lines), parse_mode=ParseMode.HTML,
+                               reply_markup=confirmation_keyboard(schedule_date))
+        return
+
+    ordered_dates = sorted(days)
+    monday = ordered_dates[0] - timedelta(days=ordered_dates[0].weekday())
+    if any(d < monday or d > monday + timedelta(days=4) for d in ordered_dates):
+        await status.edit_text("На фото обнаружены даты из разных учебных недель. Отправь фото отдельно для каждой недели.")
+        return
+    await stage_week(user_id, days)
+    lines = ["<b>Проверь распознанное расписание на неделю:</b>"]
+    total = 0
+    for day_date, lessons in sorted(days.items()):
+        lines.append(f"\n<b>{day_date.strftime('%d.%m.%Y')} — {len(lessons)} уроков</b>")
+        for lesson in lessons:
+            room = f" (каб. {html.escape(lesson['room'])})" if lesson.get("room") else ""
+            lines.append(f"• {lesson['start']}–{lesson['end']}  {html.escape(lesson['subject'])}{room}")
+            total += 1
+    lines.append(f"\nВсего уроков: {total}. Суббота и воскресенье не добавляются.")
+    lines.append("Проверь расписание: оно сохранится только после подтверждения.")
+    await status.edit_text("\n".join(lines), parse_mode=ParseMode.HTML,
+                           reply_markup=week_confirmation_keyboard(monday))
+
+
+def clarification_keyboard(clarification_id: str, options: list):
+    rows = []
+    for index, option in enumerate(options[:8]):
+        label = str(option.get("label", f"Вариант {index + 1}")).strip()[:50]
+        rows.append([InlineKeyboardButton(
+            text=label or f"Вариант {index + 1}",
+            callback_data=f"clarify:{clarification_id}:{index}",
+        )])
+    rows.append([InlineKeyboardButton(
+        text="❌ Отменить",
+        callback_data=f"clarifycancel:{clarification_id}",
+    )])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+@dp.callback_query(F.data.startswith("clarify:"))
+async def choose_schedule_variant(callback: CallbackQuery):
+    try:
+        _, clarification_id, option_index = callback.data.split(":")
+        index = int(option_index)
+    except (ValueError, AttributeError):
+        await callback.answer("Не удалось определить выбранный вариант.", show_alert=True)
+        return
+    async with aiosqlite.connect(DATABASE_PATH) as db:
+        cursor = await db.execute(
+            "SELECT question, options_json, expires_at FROM photo_clarifications "
+            "WHERE clarification_id = ? AND user_id = ?",
+            (clarification_id, callback.from_user.id),
+        )
+        row = await cursor.fetchone()
+        if not row:
+            await callback.answer("Этот вопрос уже обработан или устарел.", show_alert=True)
+            return
+        if datetime.fromisoformat(row[2]) <= datetime.now(timezone.utc):
+            await db.execute("DELETE FROM photo_clarifications WHERE clarification_id = ?", (clarification_id,))
+            await db.commit()
+            await callback.answer("Время выбора истекло. Отправь фото ещё раз.", show_alert=True)
+            if callback.message:
+                await callback.message.edit_reply_markup(reply_markup=None)
+            return
+        options = json.loads(row[1])
+        if index < 0 or index >= len(options):
+            await callback.answer("Такого варианта нет.", show_alert=True)
+            return
+        selected = options[index]
+        await db.execute("DELETE FROM photo_clarifications WHERE clarification_id = ?", (clarification_id,))
+        await db.commit()
+
+    days, missing = validate_recognized_days({"days": selected.get("days", []), "missing_info": []})
+    if missing or not days:
+        await callback.answer("В этом варианте не хватает точных данных.", show_alert=True)
+        if callback.message:
+            await callback.message.edit_text(
+                "Не удалось безопасно разобрать выбранный вариант. "
+                "Пришли более чёткое фото с указанием класса или группы."
+            )
+        return
+    await callback.answer("Вариант выбран.")
+    if callback.message:
+        await show_recognized_schedule(callback.from_user.id, days, callback.message)
+
+
+@dp.callback_query(F.data.startswith("clarifycancel:"))
+async def cancel_schedule_clarification(callback: CallbackQuery):
+    clarification_id = callback.data.split(":", 1)[1]
+    async with aiosqlite.connect(DATABASE_PATH) as db:
+        await db.execute(
+            "DELETE FROM photo_clarifications WHERE clarification_id = ? AND user_id = ?",
+            (clarification_id, callback.from_user.id),
+        )
+        await db.commit()
+    await callback.answer("Уточнение отменено.")
+    if callback.message:
+        await callback.message.edit_text("❌ Добавление расписания отменено.")
+
+
 async def process_recognized_photo_batch(message: types.Message, photos: list, caption: str = "", status=None):
     if len(photos) > MAX_ALBUM_PHOTOS:
         await message.answer(f"Можно отправить не больше {MAX_ALBUM_PHOTOS} фотографий за раз.")
@@ -737,6 +885,41 @@ async def process_recognized_photo_batch(message: types.Message, photos: list, c
                 raise RuntimeError("Одна из фотографий слишком большая. Лимит — 8 МБ.")
             image_bytes.append(raw)
         data = await recognize_schedule_images(image_bytes, caption)
+        clarification = data.get("clarification")
+        if isinstance(clarification, dict):
+            question = str(clarification.get("question", "")).strip()[:240]
+            options = clarification.get("options", [])
+            valid_options = [
+                option for option in options
+                if isinstance(option, dict)
+                and str(option.get("label", "")).strip()
+                and isinstance(option.get("days"), list)
+            ] if isinstance(options, list) else []
+            if question and 2 <= len(valid_options) <= 8:
+                clarification_id = secrets.token_hex(6)
+                now = datetime.now(timezone.utc)
+                async with aiosqlite.connect(DATABASE_PATH) as db:
+                    await db.execute(
+                        "INSERT INTO photo_clarifications "
+                        "(clarification_id, user_id, question, options_json, created_at, expires_at) "
+                        "VALUES (?, ?, ?, ?, ?, ?)",
+                        (clarification_id, message.from_user.id, question,
+                         json.dumps(valid_options, ensure_ascii=False), now.isoformat(),
+                         (now + timedelta(hours=2)).isoformat()),
+                    )
+                    await db.commit()
+                await status.edit_text(
+                    "❓ " + html.escape(question) + "\n\n"
+                    "Выбери подходящий вариант. Я подготовлю расписание только для него.",
+                    parse_mode=ParseMode.HTML,
+                    reply_markup=clarification_keyboard(clarification_id, valid_options),
+                )
+                return
+            await status.edit_text(
+                "На фото есть несколько вариантов расписания, но я не смог надёжно "
+                "подготовить список для выбора. Напиши класс/группу в подписи к фото и отправь его ещё раз."
+            )
+            return
         days, missing = validate_recognized_days(data)
         if missing:
             await status.edit_text(
@@ -749,51 +932,7 @@ async def process_recognized_photo_batch(message: types.Message, photos: list, c
             await status.edit_text("Не удалось найти уроки с точными датами и временем. Попробуй отправить более чёткое фото.")
             return
 
-        if len(days) == 1:
-            schedule_date, lessons = next(iter(days.items()))
-            async with aiosqlite.connect(DATABASE_PATH) as db:
-                await db.execute(
-                    """INSERT INTO pending_schedules (user_id, schedule_date, lessons_json, created_at)
-                       VALUES (?, ?, ?, ?) ON CONFLICT(user_id, schedule_date) DO UPDATE SET
-                       lessons_json=excluded.lessons_json, created_at=excluded.created_at""",
-                    (message.from_user.id, schedule_date.isoformat(),
-                     json.dumps(lessons, ensure_ascii=False), datetime.now(timezone.utc).isoformat()),
-                )
-                await db.commit()
-            lines = [
-                "<b>Проверь распознанное расписание:</b>",
-                f"<b>Дата:</b> {schedule_date.strftime('%d.%m.%Y')}",
-                f"<b>Найдено уроков:</b> {len(lessons)}",
-                "",
-            ]
-            for lesson in lessons:
-                details = f" — {html.escape(lesson['subject'])}"
-                if lesson.get("room"):
-                    details += f" (каб. {html.escape(lesson['room'])})"
-                lines.append(f"• {lesson['start']}–{lesson['end']}{details}")
-            lines.extend(["", "Проверь данные. В календарь они попадут только после подтверждения."])
-            await status.edit_text("\n".join(lines), parse_mode=ParseMode.HTML,
-                                   reply_markup=confirmation_keyboard(schedule_date))
-            return
-
-        ordered_dates = sorted(days)
-        monday = ordered_dates[0] - timedelta(days=ordered_dates[0].weekday())
-        if any(d < monday or d > monday + timedelta(days=4) for d in ordered_dates):
-            await status.edit_text("На фото обнаружены даты из разных учебных недель. Отправь фото отдельно для каждой недели.")
-            return
-        await stage_week(message.from_user.id, days)
-        lines = ["<b>Проверь распознанное расписание на неделю:</b>"]
-        total = 0
-        for day_date, lessons in sorted(days.items()):
-            lines.append(f"\n<b>{day_date.strftime('%d.%m.%Y')} — {len(lessons)} уроков</b>")
-            for lesson in lessons:
-                room = f" (каб. {html.escape(lesson['room'])})" if lesson.get("room") else ""
-                lines.append(f"• {lesson['start']}–{lesson['end']}  {html.escape(lesson['subject'])}{room}")
-                total += 1
-        lines.append(f"\nВсего уроков: {total}. Суббота и воскресенье не добавляются.")
-        lines.append("Проверь расписание: оно сохранится только после подтверждения.")
-        await status.edit_text("\n".join(lines), parse_mode=ParseMode.HTML,
-                               reply_markup=week_confirmation_keyboard(monday))
+        await show_recognized_schedule(message.from_user.id, days, status)
     except Exception as exc:
         logger.warning("Photo schedule processing failed: %s", type(exc).__name__)
         text = str(exc) if isinstance(exc, RuntimeError) else "Произошла ошибка при обработке фото. Попробуй ещё раз позже."
