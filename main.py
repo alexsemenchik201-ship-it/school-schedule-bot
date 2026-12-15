@@ -531,7 +531,18 @@ async def cmd_help(message: types.Message):
         f"<pre>{html.escape(url)}</pre>\n\n"
         "Нажми на ссылку, чтобы скопировать её. Ссылка постоянная и предназначена "
         "только для твоего профиля — не пересылай её другим. "
-        "Новые подтверждённые события появляются после обновления подписки календаря.",
+        "Новые подтверждённые события появляются после обновления подписки календаря.\n\n"
+        "<b>Дополнительные команды:</b>\n"
+        "/cabinet — личный кабинет\n"
+        "/today — расписание на сегодня\n"
+        "/tomorrow — расписание на завтра\n"
+        "/week — расписание на неделю\n"
+        "/schedule — всё расписание\n"
+        "/edit — редактирование уроков\n"
+        "/queue — статус обработки фото\n"
+        "/settings — настройки уведомлений\n"
+        "/delete_data — удалить мои данные\n"
+        "/support — помощь",
         parse_mode=ParseMode.HTML,
     )
 
@@ -2031,6 +2042,30 @@ async def delete_data_confirm(callback: CallbackQuery):
 async def delete_data_cancel(callback: CallbackQuery):
     await callback.answer("Отменено.")
     await callback.message.edit_text("Удаление данных отменено.")
+
+
+
+
+@dp.message(Command("queue"))
+async def cmd_queue(message: types.Message):
+    async with aiosqlite.connect(DATABASE_PATH) as db:
+        cursor = await db.execute(
+            "SELECT request_id, status, queued_at, expires_at FROM photo_queue WHERE user_id = ? ORDER BY queued_at",
+            (message.from_user.id,),
+        )
+        rows = await cursor.fetchall()
+    if not rows:
+        await message.answer("📭 У тебя сейчас нет запросов в очереди на распознавание.")
+        return
+    now = datetime.now(timezone.utc)
+    lines = ["⏳ <b>Твои запросы на распознавание:</b>"]
+    for index, (_, status, queued_at, expires_at) in enumerate(rows, 1):
+        queued_dt = datetime.fromisoformat(queued_at)
+        age = max(0, int((now - queued_dt).total_seconds() // 60))
+        state = "🔎 Обрабатывается" if status == "processing" else "⏳ Ожидает"
+        lines.append(f"{index}. {state} · в очереди {age} мин.")
+    lines.append("Ожидание в очереди ограничено двумя часами.")
+    await message.answer("\n".join(lines), parse_mode=ParseMode.HTML)
 
 
 async def main():
