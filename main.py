@@ -960,6 +960,7 @@ async def process_recognized_photo_batch(message: types.Message, photos: list, c
                          (now + timedelta(hours=2)).isoformat()),
                     )
                     await db.commit()
+                await clear_free_photo_retry(message.from_user.id)
                 await status.edit_text(
                     "❓ " + html.escape(question) + "\n\n"
                     "Выбери подходящий вариант. Я подготовлю расписание только для него.",
@@ -974,6 +975,8 @@ async def process_recognized_photo_batch(message: types.Message, photos: list, c
             return
         days, missing = validate_recognized_days(data)
         if missing:
+            await release_photo_quota_for_user_request(message.from_user.id)
+            await grant_free_photo_retry(message.from_user.id)
             await status.edit_text(
                 "⚠️ Не хватает точных данных, поэтому я пока не добавил расписание.\n\n"
                 + "\n".join(f"• {html.escape(x)}" for x in missing[:6])
@@ -981,11 +984,17 @@ async def process_recognized_photo_batch(message: types.Message, photos: list, c
             , parse_mode=ParseMode.HTML)
             return
         if not days:
+            await release_photo_quota_for_user_request(message.from_user.id)
+            await grant_free_photo_retry(message.from_user.id)
             await status.edit_text("Не удалось найти уроки с точными датами и временем. Попробуй отправить более чёткое фото.")
             return
 
+        await clear_free_photo_retry(message.from_user.id)
         await show_recognized_schedule(message.from_user.id, days, status)
     except Exception as exc:
+        if isinstance(exc, RuntimeError) and ("фото покрупнее" in str(exc).lower() or "более чёт" in str(exc).lower()):
+            await release_photo_quota_for_user_request(message.from_user.id)
+            await grant_free_photo_retry(message.from_user.id)
         logger.warning("Photo schedule processing failed: %s", type(exc).__name__)
         text = str(exc) if isinstance(exc, RuntimeError) else "Произошла ошибка при обработке фото. Попробуй ещё раз позже."
         try:
@@ -997,20 +1006,23 @@ async def process_recognized_photo_batch(message: types.Message, photos: list, c
 
 
 async def reserve_photo_quota(user_id: int, request_id: str, photo_count: int):
-    """Atomically reserve up to three photos per user in any rolling 24-hour window."""
+    """Reserve quota only for a new recognition; clearer-photo retries are free."""
     now = datetime.now(timezone.utc)
     cutoff = (now - timedelta(hours=24)).isoformat()
     created_at = now.isoformat()
     async with aiosqlite.connect(DATABASE_PATH) as db:
         await db.execute("BEGIN IMMEDIATE")
-        await db.execute(
-            "DELETE FROM photo_usage WHERE user_id = ? AND created_at <= ?",
-            (user_id, cutoff),
-        )
-        cursor = await db.execute(
-            "SELECT COUNT(*) FROM photo_usage WHERE user_id = ? AND created_at > ?",
-            (user_id, cutoff),
-        )
+        await db.execute("DELETE FROM photo_usage WHERE user_id = ? AND created_at <= ?", (user_id, cutoff))
+        cursor = await db.execute("SELECT expires_at FROM free_photo_retries WHERE user_id = ?", (user_id,))
+        retry = await cursor.fetchone()
+        if retry and datetime.fromisoformat(retry[0]) > now:
+            cursor = await db.execute("SELECT COUNT(*) FROM photo_usage WHERE user_id = ? AND created_at > ?", (user_id, cutoff))
+            used = (await cursor.fetchone())[0]
+            await db.commit()
+            return True, used
+        if retry:
+            await db.execute("DELETE FROM free_photo_retries WHERE user_id = ?", (user_id,))
+        cursor = await db.execute("SELECT COUNT(*) FROM photo_usage WHERE user_id = ? AND created_at > ?", (user_id, cutoff))
         used = (await cursor.fetchone())[0]
         if used + photo_count > MAX_PHOTOS_PER_24H:
             await db.rollback()
@@ -1024,9 +1036,36 @@ async def reserve_photo_quota(user_id: int, request_id: str, photo_count: int):
         return True, used + photo_count
 
 
+async def grant_free_photo_retry(user_id: int):
+    expires = (datetime.now(timezone.utc) + timedelta(hours=2)).isoformat()
+    async with aiosqlite.connect(DATABASE_PATH) as db:
+        await db.execute(
+            "INSERT INTO free_photo_retries (user_id, expires_at) VALUES (?, ?) "
+            "ON CONFLICT(user_id) DO UPDATE SET expires_at=excluded.expires_at",
+            (user_id, expires),
+        )
+        await db.commit()
+
+
+async def clear_free_photo_retry(user_id: int):
+    async with aiosqlite.connect(DATABASE_PATH) as db:
+        await db.execute("DELETE FROM free_photo_retries WHERE user_id = ?", (user_id,))
+        await db.commit()
+
+
 async def release_photo_quota(request_id: str):
     async with aiosqlite.connect(DATABASE_PATH) as db:
         await db.execute("DELETE FROM photo_usage WHERE request_id = ?", (request_id,))
+        await db.commit()
+
+
+async def release_photo_quota_for_user_request(user_id: int):
+    # Failed/unclear recognition should not consume the rolling photo allowance.
+    async with aiosqlite.connect(DATABASE_PATH) as db:
+        await db.execute(
+            "DELETE FROM photo_usage WHERE user_id = ? AND created_at >= ?",
+            (user_id, (datetime.now(timezone.utc) - timedelta(minutes=30)).isoformat()),
+        )
         await db.commit()
 
 
