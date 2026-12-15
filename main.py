@@ -346,6 +346,36 @@ async def init_db():
                 status TEXT NOT NULL DEFAULT 'queued'
             )
         """)
+        await db.execute("""
+            CREATE TABLE IF NOT EXISTS edit_sessions (
+                user_id INTEGER PRIMARY KEY,
+                schedule_date TEXT NOT NULL,
+                lesson_index INTEGER NOT NULL,
+                action TEXT NOT NULL,
+                expires_at TEXT NOT NULL
+            )
+        """)
+        await db.execute("""
+            CREATE TABLE IF NOT EXISTS schedule_history (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER NOT NULL,
+                schedule_date TEXT NOT NULL,
+                lessons_json TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            )
+        """)
+        await db.execute("""
+            CREATE TABLE IF NOT EXISTS free_photo_retries (
+                user_id INTEGER PRIMARY KEY,
+                expires_at TEXT NOT NULL
+            )
+        """)
+        await db.execute("""
+            CREATE TABLE IF NOT EXISTS user_settings (
+                user_id INTEGER PRIMARY KEY,
+                change_notifications INTEGER NOT NULL DEFAULT 1
+            )
+        """)
         await db.commit()
 
 
@@ -1262,6 +1292,8 @@ async def handle_schedule_photo(message: types.Message):
 
 @dp.message(F.text)
 async def handle_schedule(message: types.Message):
+    if await handle_edit_text(message):
+        return
     if re.search(r"Неделя:\s*\d{1,2}\.\d{1,2}", message.text, re.IGNORECASE):
         week_start, week_schedules = parse_week_schedule(message.text)
         if not week_start or not week_schedules:
@@ -1488,6 +1520,408 @@ async def cancel_schedule(callback: CallbackQuery):
     if callback.message:
         await callback.message.edit_reply_markup(reply_markup=None)
         await callback.message.answer("❌ Расписание не добавлено в календарь.")
+
+
+
+def dashboard_keyboard():
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="📚 Моё расписание", callback_data="cabinet:view")],
+        [InlineKeyboardButton(text="✏️ Редактировать расписание", callback_data="cabinet:edit")],
+        [InlineKeyboardButton(text="🕘 История и восстановление", callback_data="cabinet:history")],
+        [InlineKeyboardButton(text="⚙️ Настройки", callback_data="cabinet:settings")],
+    ])
+
+
+async def get_photo_usage(user_id: int):
+    cutoff = (datetime.now(timezone.utc) - timedelta(hours=24)).isoformat()
+    async with aiosqlite.connect(DATABASE_PATH) as db:
+        cursor = await db.execute(
+            "SELECT COUNT(*) FROM photo_usage WHERE user_id = ? AND created_at > ?",
+            (user_id, cutoff),
+        )
+        return (await cursor.fetchone())[0]
+
+
+async def save_history_snapshot(db, user_id: int, schedule_date: str, lessons_json: str):
+    await db.execute(
+        "INSERT INTO schedule_history (user_id, schedule_date, lessons_json, created_at) VALUES (?, ?, ?, ?)",
+        (user_id, schedule_date, lessons_json, datetime.now(timezone.utc).isoformat()),
+    )
+
+
+async def show_cabinet(message: types.Message):
+    user_id = message.from_user.id
+    token = await get_feed_token(user_id)
+    url = f"{PUBLIC_BASE_URL}/calendar/{token}.ics"
+    used = await get_photo_usage(user_id)
+    async with aiosqlite.connect(DATABASE_PATH) as db:
+        cursor = await db.execute("SELECT COUNT(*) FROM photo_queue WHERE user_id = ? AND status = 'queued'", (user_id,))
+        queued = (await cursor.fetchone())[0]
+        cursor = await db.execute(
+            "SELECT schedule_date, lessons_json FROM schedules WHERE user_id = ? AND schedule_date >= ? ORDER BY schedule_date LIMIT 1",
+            (user_id, date.today().isoformat()),
+        )
+        next_day = await cursor.fetchone()
+        cursor = await db.execute("SELECT change_notifications FROM user_settings WHERE user_id = ?", (user_id,))
+        setting = await cursor.fetchone()
+    next_text = "Пока нет сохранённых уроков."
+    if next_day:
+        next_text = f"{date.fromisoformat(next_day[0]).strftime('%d.%m.%Y')}: {len(json.loads(next_day[1]))} уроков"
+    notifications = "включены" if not setting or setting[0] else "выключены"
+    await message.answer(
+        "👤 <b>Личный кабинет</b>\n\n"
+        f"📅 Ближайшее расписание: <b>{html.escape(next_text)}</b>\n"
+        f"📷 Фото за последние 24 часа: <b>{used}/{MAX_PHOTOS_PER_24H}</b>\n"
+        f"⏳ Запросов в очереди: <b>{queued}</b>\n"
+        f"🔔 Уведомления об изменениях: <b>{notifications}</b>\n\n"
+        "Твоя персональная ссылка на календарь:\n"
+        f"<code>{html.escape(url)}</code>",
+        parse_mode=ParseMode.HTML,
+        reply_markup=dashboard_keyboard(),
+    )
+
+
+async def send_schedule_view(target, user_id: int, mode: str):
+    today = date.today()
+    if mode == "today":
+        start, end, title = today, today, "Сегодня"
+    elif mode == "tomorrow":
+        start = end = today + timedelta(days=1)
+        title = "Завтра"
+    elif mode == "week":
+        start = today - timedelta(days=today.weekday())
+        end, title = start + timedelta(days=4), "Эта учебная неделя"
+    else:
+        start, end, title = date.min, date.max, "Все расписание"
+    async with aiosqlite.connect(DATABASE_PATH) as db:
+        cursor = await db.execute(
+            "SELECT schedule_date, lessons_json FROM schedules WHERE user_id = ? AND schedule_date BETWEEN ? AND ? ORDER BY schedule_date",
+            (user_id, start.isoformat(), end.isoformat()),
+        )
+        rows = await cursor.fetchall()
+    if not rows:
+        await target.answer(f"📭 {title}: расписание пока не найдено.")
+        return
+    lines = [f"<b>📚 {title}</b>"]
+    for day_key, raw in rows:
+        lines.append(f"\n<b>{date.fromisoformat(day_key).strftime('%d.%m.%Y')}</b>")
+        for i, lesson in enumerate(json.loads(raw), 1):
+            details = []
+            if lesson.get("teacher"):
+                details.append(lesson["teacher"])
+            if lesson.get("room"):
+                details.append("каб. " + lesson["room"])
+            suffix = " · " + " · ".join(details) if details else ""
+            lines.append(f"{i}. {lesson.get('start','')}–{lesson.get('end','')} <b>{html.escape(lesson.get('subject',''))}</b>{html.escape(suffix)}")
+    await target.answer("\n".join(lines), parse_mode=ParseMode.HTML)
+
+
+async def show_edit_dates(target, user_id: int):
+    async with aiosqlite.connect(DATABASE_PATH) as db:
+        cursor = await db.execute("SELECT schedule_date FROM schedules WHERE user_id = ? ORDER BY schedule_date", (user_id,))
+        days = [r[0] for r in await cursor.fetchall()]
+    if not days:
+        await target.answer("Пока нечего редактировать — сначала добавь расписание.")
+        return
+    rows = [[InlineKeyboardButton(text=f"📅 {date.fromisoformat(k).strftime('%d.%m.%Y')}", callback_data=f"editday:{k}")] for k in days]
+    await target.answer("Выбери день для редактирования:", reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
+
+
+async def show_edit_day(target, user_id: int, day_key: str):
+    async with aiosqlite.connect(DATABASE_PATH) as db:
+        cursor = await db.execute("SELECT lessons_json FROM schedules WHERE user_id = ? AND schedule_date = ?", (user_id, day_key))
+        row = await cursor.fetchone()
+    if not row:
+        await target.answer("Расписание на эту дату не найдено.")
+        return
+    lessons = json.loads(row[0])
+    rows = []
+    for i, lesson in enumerate(lessons):
+        label = f"{i+1}. {lesson.get('start','')} {lesson.get('subject','')}"[:60]
+        rows.append([
+            InlineKeyboardButton(text=label, callback_data=f"lessonedit:{day_key}:{i}"),
+            InlineKeyboardButton(text="🗑", callback_data=f"lessondel:{day_key}:{i}"),
+        ])
+    rows.append([InlineKeyboardButton(text="➕ Добавить урок", callback_data=f"lessonadd:{day_key}")])
+    await target.answer(f"✏️ <b>{date.fromisoformat(day_key).strftime('%d.%m.%Y')}</b>\nВыбери урок или добавь новый.", parse_mode=ParseMode.HTML, reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
+
+
+async def handle_edit_text(message: types.Message) -> bool:
+    user_id = message.from_user.id
+    async with aiosqlite.connect(DATABASE_PATH) as db:
+        cursor = await db.execute("SELECT schedule_date, lesson_index, action, expires_at FROM edit_sessions WHERE user_id = ?", (user_id,))
+        session = await cursor.fetchone()
+    if not session:
+        return False
+    day_key, lesson_index, action, expires = session
+    if datetime.fromisoformat(expires) <= datetime.now(timezone.utc):
+        async with aiosqlite.connect(DATABASE_PATH) as db:
+            await db.execute("DELETE FROM edit_sessions WHERE user_id = ?", (user_id,))
+            await db.commit()
+        await message.answer("Сеанс редактирования истёк. Открой /edit и начни снова.")
+        return True
+    parts = [x.strip() for x in message.text.split("|")]
+    if len(parts) != 5:
+        await message.answer("Формат: Предмет | начало | конец | учитель | кабинет\nПример: Алгебра | 09:00 | 09:40 | Иванова И.И. | 12")
+        return True
+    subject, start, end, teacher, room = parts
+    try:
+        start_t, end_t = time.fromisoformat(start), time.fromisoformat(end)
+        if end_t <= start_t or not subject or len(subject) > 120:
+            raise ValueError
+    except ValueError:
+        await message.answer("Проверь предмет и время. Используй ЧЧ:ММ, окончание должно быть позже начала.")
+        return True
+    async with aiosqlite.connect(DATABASE_PATH) as db:
+        cursor = await db.execute("SELECT lessons_json FROM schedules WHERE user_id = ? AND schedule_date = ?", (user_id, day_key))
+        row = await cursor.fetchone()
+        if not row:
+            await message.answer("Расписание на эту дату не найдено.")
+            await db.execute("DELETE FROM edit_sessions WHERE user_id = ?", (user_id,))
+            await db.commit()
+            return True
+        lessons = json.loads(row[0])
+        await save_history_snapshot(db, user_id, day_key, row[0])
+        item = {"subject": subject, "start": start_t.strftime("%H:%M"), "end": end_t.strftime("%H:%M"), "teacher": teacher[:100], "room": room[:40]}
+        if action == "add":
+            lessons.append(item)
+        elif 0 <= lesson_index < len(lessons):
+            lessons[lesson_index] = item
+        else:
+            await message.answer("Урок больше не найден. Открой редактор заново.")
+            await db.execute("DELETE FROM edit_sessions WHERE user_id = ?", (user_id,))
+            await db.commit()
+            return True
+        lessons.sort(key=lambda x: x.get("start", "00:00"))
+        await db.execute("UPDATE schedules SET lessons_json = ?, updated_at = ? WHERE user_id = ? AND schedule_date = ?", (json.dumps(lessons, ensure_ascii=False), datetime.now(timezone.utc).isoformat(), user_id, day_key))
+        await db.execute("DELETE FROM edit_sessions WHERE user_id = ?", (user_id,))
+        await db.commit()
+    await message.answer("✅ Изменения сохранены. Подписка календаря обновится автоматически.")
+    return True
+
+
+@dp.message(Command("cabinet"))
+async def cmd_cabinet(message: types.Message):
+    await show_cabinet(message)
+
+
+@dp.message(Command("today"))
+async def cmd_today(message: types.Message):
+    await send_schedule_view(message, message.from_user.id, "today")
+
+
+@dp.message(Command("tomorrow"))
+async def cmd_tomorrow(message: types.Message):
+    await send_schedule_view(message, message.from_user.id, "tomorrow")
+
+
+@dp.message(Command("week"))
+async def cmd_week(message: types.Message):
+    await send_schedule_view(message, message.from_user.id, "week")
+
+
+@dp.message(Command("schedule"))
+async def cmd_schedule(message: types.Message):
+    await send_schedule_view(message, message.from_user.id, "all")
+
+
+@dp.message(Command("edit"))
+async def cmd_edit(message: types.Message):
+    await show_edit_dates(message, message.from_user.id)
+
+
+@dp.callback_query(F.data == "cabinet:view")
+async def cabinet_view_callback(callback: CallbackQuery):
+    await callback.answer()
+    await send_schedule_view(callback.message, callback.from_user.id, "all")
+
+
+@dp.callback_query(F.data == "cabinet:edit")
+async def cabinet_edit_callback(callback: CallbackQuery):
+    await callback.answer()
+    await show_edit_dates(callback.message, callback.from_user.id)
+
+
+@dp.callback_query(F.data.startswith("editday:"))
+async def edit_day_callback(callback: CallbackQuery):
+    day_key = callback.data.split(":", 1)[1]
+    try:
+        date.fromisoformat(day_key)
+    except ValueError:
+        await callback.answer("Некорректная дата.", show_alert=True)
+        return
+    await callback.answer()
+    await show_edit_day(callback.message, callback.from_user.id, day_key)
+
+
+@dp.callback_query(F.data.startswith("lessonedit:"))
+async def lesson_edit_callback(callback: CallbackQuery):
+    try:
+        _, day_key, raw_index = callback.data.split(":")
+        index = int(raw_index)
+        date.fromisoformat(day_key)
+    except ValueError:
+        await callback.answer("Некорректный урок.", show_alert=True)
+        return
+    async with aiosqlite.connect(DATABASE_PATH) as db:
+        cursor = await db.execute("SELECT lessons_json FROM schedules WHERE user_id = ? AND schedule_date = ?", (callback.from_user.id, day_key))
+        row = await cursor.fetchone()
+        if not row or index < 0 or index >= len(json.loads(row[0])):
+            await callback.answer("Урок не найден.", show_alert=True)
+            return
+        lesson = json.loads(row[0])[index]
+        await db.execute(
+            "INSERT INTO edit_sessions (user_id, schedule_date, lesson_index, action, expires_at) VALUES (?, ?, ?, 'edit', ?) ON CONFLICT(user_id) DO UPDATE SET schedule_date=excluded.schedule_date, lesson_index=excluded.lesson_index, action='edit', expires_at=excluded.expires_at",
+            (callback.from_user.id, day_key, index, (datetime.now(timezone.utc)+timedelta(minutes=15)).isoformat()),
+        )
+        await db.commit()
+    await callback.answer()
+    await callback.message.answer("Отправь исправленный урок через |:\nПредмет | начало | конец | учитель | кабинет\n"
+        f"Сейчас: {lesson.get('subject','')} | {lesson.get('start','')} | {lesson.get('end','')} | {lesson.get('teacher','')} | {lesson.get('room','')}")
+
+
+@dp.callback_query(F.data.startswith("lessonadd:"))
+async def lesson_add_callback(callback: CallbackQuery):
+    day_key = callback.data.split(":", 1)[1]
+    try:
+        date.fromisoformat(day_key)
+    except ValueError:
+        await callback.answer("Некорректная дата.", show_alert=True)
+        return
+    async with aiosqlite.connect(DATABASE_PATH) as db:
+        await db.execute(
+            "INSERT INTO edit_sessions (user_id, schedule_date, lesson_index, action, expires_at) VALUES (?, ?, -1, 'add', ?) ON CONFLICT(user_id) DO UPDATE SET schedule_date=excluded.schedule_date, lesson_index=-1, action='add', expires_at=excluded.expires_at",
+            (callback.from_user.id, day_key, (datetime.now(timezone.utc)+timedelta(minutes=15)).isoformat()),
+        )
+        await db.commit()
+    await callback.answer()
+    await callback.message.answer("Отправь новый урок через |:\nПредмет | начало | конец | учитель | кабинет")
+
+
+@dp.callback_query(F.data.startswith("lessondel:"))
+async def lesson_delete_callback(callback: CallbackQuery):
+    try:
+        _, day_key, raw_index = callback.data.split(":")
+        index = int(raw_index)
+        date.fromisoformat(day_key)
+    except ValueError:
+        await callback.answer("Некорректный урок.", show_alert=True)
+        return
+    async with aiosqlite.connect(DATABASE_PATH) as db:
+        cursor = await db.execute("SELECT lessons_json FROM schedules WHERE user_id = ? AND schedule_date = ?", (callback.from_user.id, day_key))
+        row = await cursor.fetchone()
+        if not row:
+            await callback.answer("Расписание не найдено.", show_alert=True)
+            return
+        lessons = json.loads(row[0])
+        if index < 0 or index >= len(lessons):
+            await callback.answer("Урок уже изменился.", show_alert=True)
+            return
+        await save_history_snapshot(db, callback.from_user.id, day_key, row[0])
+        removed = lessons.pop(index)
+        await db.execute("UPDATE schedules SET lessons_json = ?, updated_at = ? WHERE user_id = ? AND schedule_date = ?", (json.dumps(lessons, ensure_ascii=False), datetime.now(timezone.utc).isoformat(), callback.from_user.id, day_key))
+        await db.commit()
+    await callback.answer("Урок удалён.")
+    await callback.message.answer(f"🗑 Удалён: {html.escape(removed.get('subject',''))}. Календарь обновится автоматически.")
+    await show_edit_day(callback.message, callback.from_user.id, day_key)
+
+
+@dp.callback_query(F.data == "cabinet:history")
+async def cabinet_history_callback(callback: CallbackQuery):
+    async with aiosqlite.connect(DATABASE_PATH) as db:
+        cursor = await db.execute("SELECT id, schedule_date, created_at FROM schedule_history WHERE user_id = ? ORDER BY id DESC LIMIT 20", (callback.from_user.id,))
+        rows = await cursor.fetchall()
+    await callback.answer()
+    if not rows:
+        await callback.message.answer("История пока пуста. Она начнёт сохраняться при редактировании уроков.")
+        return
+    buttons = [[InlineKeyboardButton(text=f"↩️ {date.fromisoformat(day).strftime('%d.%m')} · {created[11:16]}", callback_data=f"restore:{hid}")] for hid, day, created in rows]
+    await callback.message.answer("Выбери версию для восстановления:", reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons))
+
+
+@dp.callback_query(F.data.startswith("restore:"))
+async def restore_history_callback(callback: CallbackQuery):
+    try:
+        history_id = int(callback.data.split(":", 1)[1])
+    except ValueError:
+        await callback.answer("Некорректная версия.", show_alert=True)
+        return
+    async with aiosqlite.connect(DATABASE_PATH) as db:
+        cursor = await db.execute("SELECT schedule_date, lessons_json FROM schedule_history WHERE id = ? AND user_id = ?", (history_id, callback.from_user.id))
+        old = await cursor.fetchone()
+        if not old:
+            await callback.answer("Версия не найдена.", show_alert=True)
+            return
+        day_key, old_json = old
+        cursor = await db.execute("SELECT lessons_json FROM schedules WHERE user_id = ? AND schedule_date = ?", (callback.from_user.id, day_key))
+        current = await cursor.fetchone()
+        if current:
+            await save_history_snapshot(db, callback.from_user.id, day_key, current[0])
+        await db.execute("INSERT INTO schedules (user_id, schedule_date, lessons_json, updated_at) VALUES (?, ?, ?, ?) ON CONFLICT(user_id, schedule_date) DO UPDATE SET lessons_json=excluded.lessons_json, updated_at=excluded.updated_at", (callback.from_user.id, day_key, old_json, datetime.now(timezone.utc).isoformat()))
+        await db.commit()
+    await callback.answer("Версия восстановлена.")
+    await callback.message.answer("✅ Предыдущая версия восстановлена. Календарь обновится автоматически.")
+
+
+@dp.callback_query(F.data == "cabinet:settings")
+async def cabinet_settings_callback(callback: CallbackQuery):
+    async with aiosqlite.connect(DATABASE_PATH) as db:
+        cursor = await db.execute("SELECT change_notifications FROM user_settings WHERE user_id = ?", (callback.from_user.id,))
+        row = await cursor.fetchone()
+        enabled = bool(row[0]) if row else True
+    await callback.answer()
+    kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text=("🔕 Выключить уведомления" if enabled else "🔔 Включить уведомления"), callback_data="settings:toggle")]])
+    await callback.message.answer(f"🔔 Уведомления об изменениях расписания: {'включены' if enabled else 'выключены'}.", reply_markup=kb)
+
+
+@dp.callback_query(F.data == "settings:toggle")
+async def toggle_settings_callback(callback: CallbackQuery):
+    async with aiosqlite.connect(DATABASE_PATH) as db:
+        cursor = await db.execute("SELECT change_notifications FROM user_settings WHERE user_id = ?", (callback.from_user.id,))
+        row = await cursor.fetchone()
+        enabled = not (bool(row[0]) if row else True)
+        await db.execute("INSERT INTO user_settings (user_id, change_notifications) VALUES (?, ?) ON CONFLICT(user_id) DO UPDATE SET change_notifications=excluded.change_notifications", (callback.from_user.id, int(enabled)))
+        await db.commit()
+    await callback.answer("Настройки сохранены.")
+    await callback.message.edit_text(f"🔔 Уведомления об изменениях расписания: {'включены' if enabled else 'выключены'}.")
+
+
+@dp.message(Command("support"))
+async def cmd_support(message: types.Message):
+    await message.answer("Если возникла проблема, напиши администратору бота и приложи описание ошибки. Не отправляй персональную ссылку на календарь в общий чат.")
+
+
+@dp.message(Command("settings"))
+async def cmd_settings(message: types.Message):
+    async with aiosqlite.connect(DATABASE_PATH) as db:
+        cursor = await db.execute("SELECT change_notifications FROM user_settings WHERE user_id = ?", (message.from_user.id,))
+        row = await cursor.fetchone()
+        enabled = bool(row[0]) if row else True
+    kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text=("🔕 Выключить уведомления" if enabled else "🔔 Включить уведомления"), callback_data="settings:toggle")]])
+    await message.answer(f"🔔 Уведомления об изменениях расписания: {'включены' if enabled else 'выключены'}.", reply_markup=kb)
+
+
+@dp.message(Command("delete_data"))
+async def cmd_delete_data(message: types.Message):
+    kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Да, удалить мои данные", callback_data="deletedata:confirm"), InlineKeyboardButton(text="Отмена", callback_data="deletedata:cancel")]])
+    await message.answer("⚠️ Это удалит расписание, историю, очередь и персональную ссылку календаря. Подтверди действие:", reply_markup=kb)
+
+
+@dp.callback_query(F.data == "deletedata:confirm")
+async def delete_data_confirm(callback: CallbackQuery):
+    async with aiosqlite.connect(DATABASE_PATH) as db:
+        for table in ("schedules", "pending_schedules", "photo_usage", "photo_clarifications", "photo_queue", "schedule_history", "edit_sessions", "free_photo_retries", "user_settings", "users", "onboarding"):
+            await db.execute(f"DELETE FROM {table} WHERE user_id = ?", (callback.from_user.id,))
+        await db.commit()
+    await callback.answer("Данные удалены.")
+    await callback.message.answer("🗑 Твои данные удалены. Чтобы начать заново, отправь /start.")
+
+
+@dp.callback_query(F.data == "deletedata:cancel")
+async def delete_data_cancel(callback: CallbackQuery):
+    await callback.answer("Отменено.")
+    await callback.message.edit_text("Удаление данных отменено.")
+
 
 async def main():
     await init_db()
