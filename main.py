@@ -21,7 +21,7 @@ MONTHS = {
 def parse_date(text: str):
     text_lower = text.lower()
 
-    # 1. Формат: 14.12.2026 или 14/12/2026
+    # 14.12.2026
     m = re.search(r'(\d{1,2})[./](\d{1,2})[./](\d{4})', text)
     if m:
         d, mo, y = map(int, m.groups())
@@ -30,13 +30,12 @@ def parse_date(text: str):
         except:
             pass
 
-    # 2. Формат: 18 декабря 2026 или 18 декабря
+    # 18 декабря или 18 декабря 2026
     m = re.search(r'(\d{1,2})\s+([а-яё]+)\s*(\d{4})?', text_lower)
     if m:
         d = int(m.group(1))
         month_name = m.group(2)
         year = int(m.group(3)) if m.group(3) else datetime.now().year
-
         if month_name in MONTHS:
             try:
                 return date(year, MONTHS[month_name], d)
@@ -52,54 +51,55 @@ def parse_schedule(text: str):
 
     lessons = []
 
-    # Ищем все блоки вида: 9:50–10:30 ... название ... каб. XX
-    # Более гибкий подход — ищем время + следующую информацию
-
-    # Находим все времена
-    time_pattern = r'(\d{1,2}):(\d{2})\s*[–-]\s*(\d{1,2}):(\d{2})'
-    matches = list(re.finditer(time_pattern, text))
-
-    for i, match in enumerate(matches):
-        h1, m1, h2, m2 = map(int, match.groups())
+    # Ищем все строки с временем
+    lines = text.splitlines()
+    
+    i = 0
+    while i < len(lines):
+        line = lines[i].strip()
+        
+        # Ищем время в строке
+        time_match = re.search(r'(\d{1,2}):(\d{2})\s*[–-]\s*(\d{1,2}):(\d{2})', line)
+        if not time_match:
+            i += 1
+            continue
+            
+        h1, m1, h2, m2 = map(int, time_match.groups())
         start_t = time(h1, m1)
         end_t = time(h2, m2)
-
-        # Берём текст после этого времени до следующего времени (или конца)
-        start_pos = match.end()
-        end_pos = matches[i+1].start() if i + 1 < len(matches) else len(text)
-        block = text[start_pos:end_pos]
-
-        # Ищем кабинет
-        room_match = re.search(r'каб\.?\s*([^\n,]+)', block, re.IGNORECASE)
-        room = room_match.group(1).strip().rstrip(".") if room_match else ""
-
-        # Ищем учителя (обычно строка с фамилией)
-        teacher = ""
-        teacher_match = re.search(r'([А-ЯЁ][а-яё]+\s+[А-ЯЁ]\.[А-ЯЁ]\.?)', block)
-        if teacher_match:
-            teacher = teacher_match.group(1).strip()
-
-        # Ищем название предмета
-        # Убираем эмодзи и лишнее
-        clean_block = re.sub(r'[^\w\sа-яА-ЯёЁ·\.\-]', ' ', block)
-        lines = [l.strip() for l in clean_block.split('\n') if l.strip()]
-
+        
+        # Остаток строки после времени
+        after_time = line[time_match.end():].strip()
+        
+        # Убираем эмодзи
+        after_time = re.sub(r'[^\w\sа-яА-ЯёЁ·\.\-№]', ' ', after_time).strip()
+        
         subject = ""
-        for line in lines:
-            if "каб" in line.lower():
-                continue
-            if re.match(r'^[А-ЯЁа-яёA-Za-z\s\-]{3,40}$', line) and not re.search(r'\d', line):
-                subject = line
-                break
-
-        # Запасной вариант — берём первую значимую строку
-        if not subject:
-            for line in lines:
-                if len(line) > 3 and "каб" not in line.lower():
-                    subject = re.sub(r'\s+', ' ', line).strip()
-                    break
-
-        if subject:
+        room = ""
+        teacher = ""
+        
+        # Пытаемся найти "Предмет · каб. XX"
+        room_match = re.search(r'(.+?)\s*[·.]\s*каб\.?\s*(\S+)', after_time, re.IGNORECASE)
+        if room_match:
+            subject = room_match.group(1).strip()
+            room = room_match.group(2).strip().rstrip(".")
+        else:
+            # Просто берём текст после времени как предмет
+            subject = after_time.strip()
+        
+        # Учитель обычно на следующей строке
+        if i + 1 < len(lines):
+            next_line = lines[i + 1].strip()
+            # Проверяем, похоже ли на ФИО
+            if re.search(r'[А-ЯЁ][а-яё]+\s+[А-ЯЁ]\.[А-ЯЁ]\.?', next_line):
+                teacher = next_line
+                i += 1  # пропускаем строку с учителем
+        
+        # Очищаем название предмета
+        subject = re.sub(r'\s+', ' ', subject).strip()
+        subject = re.sub(r'^[0-9]+\s*', '', subject)  # убираем номер урока если есть
+        
+        if subject and len(subject) > 1:
             lessons.append({
                 "start": start_t,
                 "end": end_t,
@@ -107,6 +107,8 @@ def parse_schedule(text: str):
                 "teacher": teacher,
                 "room": room
             })
+        
+        i += 1
 
     return schedule_date, lessons
 
@@ -144,36 +146,23 @@ def create_ics(schedule_date: date, lessons: list) -> bytes:
 @dp.message(CommandStart())
 async def cmd_start(message: types.Message):
     await message.answer(
-        "Привет! Пришли мне текст расписания (можно просто скопировать сообщение из школьного бота).\n\n"
-        "Я разберу уроки и пришлю файл для календаря.",
-        parse_mode=ParseMode.HTML
+        "Привет! Пришли мне текст расписания.\n"
+        "Я разберу уроки и пришлю файл для календаря."
     )
 
 @dp.message(F.text)
 async def handle_schedule(message: types.Message):
     text = message.text
-
     schedule_date, lessons = parse_schedule(text)
 
     if not schedule_date:
-        await message.answer(
-            "Не смог найти дату в сообщении.\n"
-            "Поддерживаются форматы:\n"
-            "• 14.12.2026\n"
-            "• 18 декабря\n"
-            "• Пятница, 18 декабря"
-        )
+        await message.answer("Не смог найти дату. Попробуй другой формат.")
         return
 
     if not lessons:
-        await message.answer(
-            f"Дата найдена: <b>{schedule_date.strftime('%d.%m.%Y')}</b>\n\n"
-            "Но уроки распознать не удалось. Пришли, пожалуйста, текст ещё раз или другой формат.",
-            parse_mode=ParseMode.HTML
-        )
+        await message.answer(f"Дата: {schedule_date.strftime('%d.%m.%Y')}\nУроки не найдены.")
         return
 
-    # Превью
     preview = f"<b>Дата:</b> {schedule_date.strftime('%d.%m.%Y')}\n"
     preview += f"<b>Уроков:</b> {len(lessons)}\n\n"
 
@@ -192,11 +181,7 @@ async def handle_schedule(message: types.Message):
 
     ics_data = create_ics(schedule_date, lessons)
     file = BufferedInputFile(ics_data, filename=f"raspisanie_{schedule_date.strftime('%d_%m_%Y')}.ics")
-
-    await message.answer_document(
-        file,
-        caption="Готово! Открой файл на iPhone → Добавить в календарь."
-    )
+    await message.answer_document(file, caption="Готово! Открой файл → Добавить в календарь.")
 
 async def main():
     await dp.start_polling(bot)
