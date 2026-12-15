@@ -149,8 +149,8 @@ def parse_week_schedule(text: str):
     header = re.search(r"Неделя:\s*(\d{1,2})\.(\d{1,2})\s*[—–-]\s*(\d{1,2})\.(\d{1,2})\.(\d{4})", text, re.IGNORECASE)
     if not header:
         return None, {}
-    week_start = date(int(header.group(6)), int(header.group(2)), int(header.group(1)))
-    day_pattern = re.compile(r"^\s*(ПН|ВТ|СР|ЧТ|ПТ|СБ)\s+(\d{1,2})\.(\d{1,2})\s*[—–-](.*)$", re.IGNORECASE)
+    week_start = date(int(header.group(5)), int(header.group(2)), int(header.group(1)))
+    day_pattern = re.compile(r"^\s*(?:▶\s*)?(ПН|ВТ|СР|ЧТ|ПТ|СБ)\s+(\d{1,2})\.(\d{1,2})\s*[—–-](.*)$", re.IGNORECASE)
     lesson_pattern = re.compile(r"^\s*\d+\.\s*(\d{1,2}):(\d{2})\s+(.+?)\s*$")
     day_codes = {"ПН": 0, "ВТ": 1, "СР": 2, "ЧТ": 3, "ПТ": 4, "СБ": 5}
     parsed = {}
