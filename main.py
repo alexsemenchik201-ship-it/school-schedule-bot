@@ -1059,7 +1059,7 @@ async def process_recognized_photo_batch(message: types.Message, photos: list, c
             , parse_mode=ParseMode.HTML)
             return
         if not days:
-            await release_photo_quota_for_user_request(message.from_user.id)
+            await release_photo_quota(request_id) if request_id else None
             await grant_free_photo_retry(message.from_user.id)
             await status.edit_text("Не удалось найти уроки с точными датами и временем. Попробуй отправить более чёткое фото.")
             return
@@ -1068,7 +1068,7 @@ async def process_recognized_photo_batch(message: types.Message, photos: list, c
         await show_recognized_schedule(message.from_user.id, days, status)
     except Exception as exc:
         if isinstance(exc, RuntimeError) and ("фото покрупнее" in str(exc).lower() or "более чёт" in str(exc).lower()):
-            await release_photo_quota_for_user_request(message.from_user.id)
+            await release_photo_quota(request_id) if request_id else None
             await grant_free_photo_retry(message.from_user.id)
         logger.warning("Photo schedule processing failed: %s", type(exc).__name__)
         text = str(exc) if isinstance(exc, RuntimeError) else "Произошла ошибка при обработке фото. Попробуй ещё раз позже."
