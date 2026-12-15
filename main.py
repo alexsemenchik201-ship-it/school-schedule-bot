@@ -522,7 +522,8 @@ async def cmd_subscribe(message: types.Message):
     await message.answer(
         "Это твоя персональная ссылка на календарь. Добавь её на iPhone как "
         "подписной календарь — новые расписания будут появляться автоматически.\n\n"
-        f"<code>{html.escape(url)}</code>\n\n"
+        f"<code>{html.escape(url)}</code>\n"
+        "Нажми на ссылку, что бы скопировать 👆\n\n"
         "Не пересылай ссылку другим: она даёт доступ к твоему расписанию.",
         parse_mode=ParseMode.HTML,
         reply_markup=subscription_keyboard(url),
