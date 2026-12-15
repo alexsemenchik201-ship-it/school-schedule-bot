@@ -10,6 +10,7 @@ import re
 import secrets
 from datetime import date, datetime, time, timezone, timedelta
 from pathlib import Path
+from types import SimpleNamespace
 
 import aiosqlite
 from aiohttp import web
@@ -319,6 +320,20 @@ async def init_db():
                 request_id TEXT NOT NULL,
                 user_id INTEGER NOT NULL,
                 created_at TEXT NOT NULL
+            )
+        """)
+        await db.execute("""
+            CREATE TABLE IF NOT EXISTS photo_queue (
+                request_id TEXT PRIMARY KEY,
+                user_id INTEGER NOT NULL,
+                chat_id INTEGER NOT NULL,
+                status_message_id INTEGER NOT NULL,
+                photo_file_ids_json TEXT NOT NULL,
+                photo_file_sizes_json TEXT NOT NULL,
+                caption TEXT NOT NULL,
+                queued_at TEXT NOT NULL,
+                expires_at TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'queued'
             )
         """)
         await db.commit()
@@ -793,6 +808,91 @@ async def release_photo_quota(request_id: str):
         await db.commit()
 
 
+class QueuedPhotoMessage:
+    def __init__(self, user_id: int, chat_id: int):
+        self.from_user = SimpleNamespace(id=user_id)
+        self.chat = SimpleNamespace(id=chat_id)
+
+    async def answer(self, text: str, **kwargs):
+        return await bot.send_message(self.chat.id, text, **kwargs)
+
+
+class QueuedPhotoStatus:
+    def __init__(self, chat_id: int, message_id: int):
+        self.chat_id = chat_id
+        self.message_id = message_id
+
+    async def edit_text(self, text: str, **kwargs):
+        return await bot.edit_message_text(
+            text=text, chat_id=self.chat_id, message_id=self.message_id, **kwargs
+        )
+
+
+async def persist_photo_queue_item(item):
+    message = item["message"]
+    status = item["status"]
+    expires_at = (datetime.now(timezone.utc) + timedelta(seconds=PHOTO_QUEUE_MAX_WAIT_SECONDS)).isoformat()
+    async with aiosqlite.connect(DATABASE_PATH) as db:
+        await db.execute(
+            """INSERT INTO photo_queue
+               (request_id, user_id, chat_id, status_message_id, photo_file_ids_json,
+                photo_file_sizes_json, caption, queued_at, expires_at, status)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued')""",
+            (
+                item["request_id"], message.from_user.id, message.chat.id,
+                status.message_id,
+                json.dumps([p.file_id for p in item["photos"]]),
+                json.dumps([p.file_size or 0 for p in item["photos"]]),
+                item["caption"], datetime.now(timezone.utc).isoformat(), expires_at,
+            ),
+        )
+        await db.commit()
+
+
+async def restore_photo_queue():
+    now = datetime.now(timezone.utc)
+    async with aiosqlite.connect(DATABASE_PATH) as db:
+        cursor = await db.execute(
+            "SELECT request_id, user_id, chat_id, status_message_id, photo_file_ids_json, "
+            "photo_file_sizes_json, caption, expires_at FROM photo_queue ORDER BY queued_at"
+        )
+        rows = await cursor.fetchall()
+        await db.execute("UPDATE photo_queue SET status = 'queued'")
+        await db.commit()
+
+    for row in rows:
+        request_id, user_id, chat_id, status_message_id, file_ids_json, sizes_json, caption, expires_at = row
+        if datetime.fromisoformat(expires_at) <= now:
+            try:
+                await bot.send_message(
+                    chat_id,
+                    "⌛ Запрос на распознавание отменён: за 2 часа не удалось начать обработку."
+                )
+            except Exception:
+                pass
+            await release_photo_quota(request_id)
+            async with aiosqlite.connect(DATABASE_PATH) as db:
+                await db.execute("DELETE FROM photo_queue WHERE request_id = ?", (request_id,))
+                await db.commit()
+            continue
+
+        photos = [
+            SimpleNamespace(file_id=file_id, file_size=size)
+            for file_id, size in zip(json.loads(file_ids_json), json.loads(sizes_json))
+        ]
+        started = asyncio.get_running_loop().create_future()
+        started.set_result(True)
+        _photo_queue.put_nowait({
+            "request_id": request_id,
+            "message": QueuedPhotoMessage(user_id, chat_id),
+            "photos": photos,
+            "caption": caption,
+            "status": QueuedPhotoStatus(chat_id, status_message_id),
+            "started": started,
+            "cancelled": False,
+        })
+
+
 async def photo_queue_worker():
     while True:
         item = await _photo_queue.get()
@@ -801,9 +901,18 @@ async def photo_queue_worker():
                 continue
             if not item["started"].done():
                 item["started"].set_result(True)
+            async with aiosqlite.connect(DATABASE_PATH) as db:
+                await db.execute(
+                    "UPDATE photo_queue SET status = 'processing' WHERE request_id = ?",
+                    (item["request_id"],),
+                )
+                await db.commit()
             await process_recognized_photo_batch(
                 item["message"], item["photos"], item["caption"], item["status"]
             )
+            async with aiosqlite.connect(DATABASE_PATH) as db:
+                await db.execute("DELETE FROM photo_queue WHERE request_id = ?", (item["request_id"],))
+                await db.commit()
         except asyncio.CancelledError:
             raise
         except Exception:
@@ -814,6 +923,10 @@ async def photo_queue_worker():
                 )
             except Exception:
                 pass
+            await release_photo_quota(item["request_id"])
+            async with aiosqlite.connect(DATABASE_PATH) as db:
+                await db.execute("DELETE FROM photo_queue WHERE request_id = ?", (item["request_id"],))
+                await db.commit()
         finally:
             _photo_queue.task_done()
 
@@ -866,12 +979,22 @@ async def handle_recognized_photo_batch(message: types.Message, photos: list, ca
     }
     _photo_queue.put_nowait(item)
     try:
+        await persist_photo_queue_item(item)
+    except Exception:
+        item["cancelled"] = True
+        await release_photo_quota(request_id)
+        await status.edit_text("Не удалось добавить фото в очередь. Попробуй отправить их ещё раз.")
+        return
+    try:
         await asyncio.wait_for(
             asyncio.shield(started), timeout=PHOTO_QUEUE_MAX_WAIT_SECONDS
         )
     except asyncio.TimeoutError:
         item["cancelled"] = True
         await release_photo_quota(request_id)
+        async with aiosqlite.connect(DATABASE_PATH) as db:
+            await db.execute("DELETE FROM photo_queue WHERE request_id = ?", (request_id,))
+            await db.commit()
         try:
             await status.edit_text(
                 "⌛ Не удалось начать распознавание за 2 часа. Запрос автоматически отменён. "
@@ -1155,6 +1278,7 @@ async def cancel_schedule(callback: CallbackQuery):
 
 async def main():
     await init_db()
+    await restore_photo_queue()
     app = web.Application()
     app.router.add_get("/health", health)
     app.router.add_get("/calendar/{token}.ics", calendar_feed)
