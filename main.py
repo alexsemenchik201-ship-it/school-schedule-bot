@@ -1407,7 +1407,7 @@ async def handle_schedule_photo(message: types.Message):
         return
     await handle_recognized_photo_batch(message, [message.photo[-1]], message.caption or "")
 
-@dp.message(F.text)
+@dp.message(F.text, ~F.text.startswith("/"))
 async def handle_schedule(message: types.Message):
     async with aiosqlite.connect(DATABASE_PATH) as db:
         cursor = await db.execute("SELECT 1 FROM support_sessions WHERE user_id = ?", (message.from_user.id,))
@@ -2057,6 +2057,17 @@ async def toggle_settings_callback(callback: CallbackQuery):
         await db.commit()
     await callback.answer("Настройки сохранены.")
     await callback.message.edit_text(f"🔔 Уведомления об изменениях расписания: {'включены' if enabled else 'выключены'}.")
+
+
+@dp.message(Command("cancel"))
+async def cmd_cancel(message: types.Message):
+    async with aiosqlite.connect(DATABASE_PATH) as db:
+        cursor = await db.execute("DELETE FROM support_sessions WHERE user_id = ?", (message.from_user.id,))
+        await db.commit()
+    if cursor.rowcount:
+        await message.answer("Режим обращения в поддержку закрыт.")
+    else:
+        await message.answer("Нет активного режима, который нужно закрыть.")
 
 
 @dp.message(Command("support"))
