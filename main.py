@@ -457,7 +457,7 @@ async def cmd_start(message: types.Message):
         "У каждого пользователя свой отдельный календарь и постоянная ссылка.\n\n"
         "<b>Как пользоваться:</b>\n"
         "1️⃣ <b>Отправь расписание.</b> Перешли сюда сообщение с расписанием на один день "
-        "или на неделю. Также можно отправить до 3 фото расписания за 24 часа. Фото отправляются Google Gemini для распознавания и могут немного подождать в очереди (максимум 2 часа). Если даты не видны на фото, укажи их в подписи.\n"
+        "или на неделю. Также можно отправить до 3 фото расписания за 24 часа. Фото отправляются ИИ-сервис для распознавания и могут немного подождать в очереди (максимум 2 часа). Если даты не видны на фото, укажи их в подписи.\n"
         "2️⃣ <b>Проверь распознанные уроки.</b> Я покажу предварительный просмотр. "
         "Если всё верно, нажми «Подтвердить». Если есть ошибка — отмени и отправь исправленный текст.\n"
         "3️⃣ <b>Подключи календарь.</b> После подтверждения нажми кнопку подписки "
@@ -483,7 +483,7 @@ async def cmd_help(message: types.Message):
     url = f"{PUBLIC_BASE_URL}/calendar/{token}.ics"
     await message.answer(
         "📘 <b>Инструкция</b>\n\n"
-        "1️⃣ Отправь текстовое расписание или до 3 фото за 24 часа. Фото отправляются Google Gemini для распознавания и могут подождать в очереди до 2 часов. Если даты не видны на фото, укажи их в подписи.\n"
+        "1️⃣ Отправь текстовое расписание или до 3 фото за 24 часа. Фото отправляются ИИ-сервис для распознавания и могут подождать в очереди до 2 часов. Если даты не видны на фото, укажи их в подписи.\n"
         "2️⃣ Проверь предварительный просмотр.\n"
         "3️⃣ Нажми «Подтвердить и добавить», чтобы сохранить уроки.\n"
         "4️⃣ Добавь персональную ссылку ниже в Apple Calendar.\n\n"
@@ -570,8 +570,8 @@ def confirmation_keyboard(schedule_date: date):
 
 
 
-GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "").strip()
-GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-3.8-flash").strip()
+GROQ_API_KEY = os.environ.get("GROQ_API_KEY", "").strip()
+GROQ_MODEL = os.environ.get("GROQ_MODEL", "qwen/qwen3.8-27b").strip()
 MAX_PHOTO_BYTES = 8 * 1024 * 1024
 MAX_ALBUM_PHOTOS = 3
 MAX_PHOTOS_PER_24H = 3
@@ -583,9 +583,9 @@ _photo_queue = asyncio.Queue()
 
 
 async def recognize_schedule_images(images: list, caption: str = ""):
-    """Send in-memory Telegram photos to Gemini and return validated schedule JSON."""
-    if not GEMINI_API_KEY:
-        raise RuntimeError("GEMINI_API_KEY is not configured")
+    """Send in-memory Telegram photos to Groq and return validated schedule JSON."""
+    if not GROQ_API_KEY:
+        raise RuntimeError("GROQ_API_KEY не настроен в Railway")
 
     prompt = (
         "Ты распознаёшь школьное расписание с фотографий. На изображениях могут быть "
@@ -606,30 +606,40 @@ async def recognize_schedule_images(images: list, caption: str = ""):
         '{"days":[],"missing_info":["Не удалось разобрать расписание на фото"]}.'
         + (f" Подпись пользователя: {caption}" if caption else "")
     )
-    parts = [{"text": prompt}]
+    content = [{"type": "text", "text": prompt}]
     for raw in images:
-        parts.append({
-            "inline_data": {
-                "mime_type": "image/jpeg",
-                "data": base64.b64encode(raw).decode("ascii"),
-            }
+        encoded = base64.b64encode(raw).decode("ascii")
+        content.append({
+            "type": "image_url",
+            "image_url": {
+                "url": f"data:image/jpeg;base64,{encoded}",
+                "detail": "high",
+            },
         })
 
-    timeout = __import__("aiohttp").ClientTimeout(total=90)
+    timeout = __import__("aiohttp").ClientTimeout(total=120)
     async with __import__("aiohttp").ClientSession(timeout=timeout) as session:
         retry_delays = (30, 60, 120, 180)
         for attempt in range(len(retry_delays) + 1):
             async with session.post(
-                f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}:generateContent",
-                headers={"x-goog-api-key": GEMINI_API_KEY, "Content-Type": "application/json"},
+                "https://api.groq.com/openai/v1/chat/completions",
+                headers={
+                    "Authorization": f"Bearer {GROQ_API_KEY}",
+                    "Content-Type": "application/json",
+                },
                 json={
-                    "contents": [{"role": "user", "parts": parts}],
-                    "generationConfig": {"temperature": 0.1, "maxOutputTokens": 8192},
+                    "model": GROQ_MODEL,
+                    "messages": [{"role": "user", "content": content}],
+                    "temperature": 0.1,
+                    "max_completion_tokens": 8192,
+                    "response_format": {"type": "json_object"},
                 },
             ) as response:
                 payload = await response.json(content_type=None)
                 if response.status == 200:
                     break
+                error_info = payload.get("error", {}) if isinstance(payload, dict) else {}
+                error_message = error_info.get("message", str(payload)) if isinstance(error_info, dict) else str(payload)
                 retryable = response.status in (429, 500, 502, 503, 504)
                 if retryable and attempt < len(retry_delays):
                     retry_after = response.headers.get("Retry-After", "")
@@ -638,28 +648,30 @@ async def recognize_schedule_images(images: list, caption: str = ""):
                     except (TypeError, ValueError):
                         delay = retry_delays[attempt]
                     logger.warning(
-                        "Gemini API returned HTTP %s; retrying in %s seconds (attempt %s)",
-                        response.status, delay, attempt + 1,
+                        "Groq API returned HTTP %s; retrying in %s seconds (attempt %s): %s",
+                        response.status, delay, attempt + 1, str(error_message)[:400],
                     )
                 else:
-                    logger.warning("Gemini API returned HTTP %s", response.status)
-                    raise RuntimeError(
-                        "Сервис распознавания временно недоступен или исчерпал квоту. "
-                        "Попробуй отправить фото позже."
+                    logger.warning(
+                        "Groq API returned HTTP %s: %s",
+                        response.status, str(error_message)[:600],
                     )
+                    if response.status in (401, 403):
+                        raise RuntimeError("Groq не принял API-ключ. Проверь GROQ_API_KEY в Railway Variables.")
+                    if response.status == 429:
+                        raise RuntimeError("Бесплатный лимит Groq временно исчерпан. Попробуй отправить фото позже.")
+                    raise RuntimeError("Сервис распознавания временно недоступен. Попробуй отправить фото позже.")
             await asyncio.sleep(delay)
     try:
-        answer = payload["candidates"][0]["content"]["parts"]
-        raw_text = "".join(part.get("text", "") for part in answer).strip()
-        raw_text = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw_text, flags=re.IGNORECASE)
+        raw_text = payload["choices"][0]["message"]["content"].strip()
+        raw_text = re.sub(r"^\x60{3}(?:json)?\s*|\s*\x60{3}$", "", raw_text, flags=re.IGNORECASE)
         data = json.loads(raw_text)
-    except (KeyError, IndexError, TypeError, json.JSONDecodeError):
-        logger.warning("Gemini returned an unreadable schedule response")
+    except (KeyError, IndexError, TypeError, AttributeError, json.JSONDecodeError):
+        logger.warning("Groq returned an unreadable schedule response")
         raise RuntimeError("Не удалось разобрать ответ распознавания. Попробуй фото покрупнее.")
     if not isinstance(data, dict) or not isinstance(data.get("days"), list):
         raise RuntimeError("Распознавание вернуло неожиданный формат.")
     return data
-
 
 def validate_recognized_days(data: dict):
     missing = data.get("missing_info") or []
@@ -1066,8 +1078,8 @@ async def flush_photo_album(group_id: str):
 async def handle_schedule_photo(message: types.Message):
     if not message.from_user:
         return
-    if not GEMINI_API_KEY:
-        await message.answer("Распознавание фото пока не настроено. Администратору нужно проверить GEMINI_API_KEY в Railway.")
+    if not GROQ_API_KEY:
+        await message.answer("Распознавание фото пока не настроено. Администратору нужно проверить GROQ_API_KEY в Railway.")
         return
     if message.media_group_id:
         group_id = str(message.media_group_id)
