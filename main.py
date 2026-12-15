@@ -851,6 +851,8 @@ async def persist_photo_queue_item(item):
     message = item["message"]
     status = item["status"]
     expires_at = (datetime.now(timezone.utc) + timedelta(seconds=PHOTO_QUEUE_MAX_WAIT_SECONDS)).isoformat()
+    item["expires_at"] = expires_at
+    item["was_processing"] = False
     async with aiosqlite.connect(DATABASE_PATH) as db:
         await db.execute(
             """INSERT INTO photo_queue
@@ -873,14 +875,14 @@ async def restore_photo_queue():
     async with aiosqlite.connect(DATABASE_PATH) as db:
         cursor = await db.execute(
             "SELECT request_id, user_id, chat_id, status_message_id, photo_file_ids_json, "
-            "photo_file_sizes_json, caption, expires_at FROM photo_queue ORDER BY queued_at"
+            "photo_file_sizes_json, caption, expires_at, status FROM photo_queue ORDER BY queued_at"
         )
         rows = await cursor.fetchall()
         await db.execute("UPDATE photo_queue SET status = 'queued'")
         await db.commit()
 
     for row in rows:
-        request_id, user_id, chat_id, status_message_id, file_ids_json, sizes_json, caption, expires_at = row
+        request_id, user_id, chat_id, status_message_id, file_ids_json, sizes_json, caption, expires_at, previous_status = row
         if datetime.fromisoformat(expires_at) <= now:
             try:
                 await bot.send_message(
@@ -909,6 +911,8 @@ async def restore_photo_queue():
             "status": QueuedPhotoStatus(chat_id, status_message_id),
             "started": started,
             "cancelled": False,
+            "expires_at": expires_at,
+            "was_processing": previous_status == "processing",
         })
 
 
@@ -917,6 +921,23 @@ async def photo_queue_worker():
         item = await _photo_queue.get()
         try:
             if item["cancelled"]:
+                continue
+            if (
+                not item.get("was_processing", False)
+                and item.get("expires_at")
+                and datetime.fromisoformat(item["expires_at"]) <= datetime.now(timezone.utc)
+            ):
+                await release_photo_quota(item["request_id"])
+                async with aiosqlite.connect(DATABASE_PATH) as db:
+                    await db.execute("DELETE FROM photo_queue WHERE request_id = ?", (item["request_id"],))
+                    await db.commit()
+                try:
+                    await item["status"].edit_text(
+                        "⌛ Не удалось начать распознавание за 2 часа. Запрос автоматически отменён. "
+                        "Лимит фотографий восстановлен — можешь отправить их снова."
+                    )
+                except Exception:
+                    pass
                 continue
             if not item["started"].done():
                 item["started"].set_result(True)
