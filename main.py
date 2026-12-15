@@ -1246,14 +1246,21 @@ async def photo_queue_worker():
                 except Exception:
                     pass
                 continue
-            if not item["started"].done():
-                item["started"].set_result(True)
             async with aiosqlite.connect(DATABASE_PATH) as db:
+                cursor = await db.execute(
+                    "SELECT status FROM photo_queue WHERE request_id = ? AND user_id = ?",
+                    (item["request_id"], item["message"].from_user.id),
+                )
+                queue_row = await cursor.fetchone()
+                if not queue_row or queue_row[0] != "queued":
+                    continue
                 await db.execute(
-                    "UPDATE photo_queue SET status = 'processing' WHERE request_id = ?",
+                    "UPDATE photo_queue SET status = 'processing' WHERE request_id = ? AND status = 'queued'",
                     (item["request_id"],),
                 )
                 await db.commit()
+            if not item["started"].done():
+                item["started"].set_result(True)
             await process_recognized_photo_batch(
                 item["message"], item["photos"], item["caption"], item["status"], item["request_id"]
             )
@@ -2072,7 +2079,47 @@ async def cmd_queue(message: types.Message):
         state = "🔎 Обрабатывается" if status == "processing" else "⏳ Ожидает"
         lines.append(f"{index}. {state} · в очереди {age} мин.")
     lines.append("Ожидание в очереди ограничено двумя часами.")
-    await message.answer("\n".join(lines), parse_mode=ParseMode.HTML)
+    keyboard_rows = [
+        [InlineKeyboardButton(text="✖️ Отменить ожидающий запрос", callback_data=f"queuecancel:{request_id}")]
+        for request_id, status, queued_at, expires_at in rows if status == "queued"
+    ]
+    await message.answer(
+        "\n".join(lines),
+        parse_mode=ParseMode.HTML,
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=keyboard_rows) if keyboard_rows else None,
+    )
+
+
+@dp.callback_query(F.data.startswith("queuecancel:"))
+async def cancel_queued_photo(callback: CallbackQuery):
+    request_id = callback.data.split(":", 1)[1].strip()
+    if not request_id or len(request_id) > 80:
+        await callback.answer("Некорректный запрос.", show_alert=True)
+        return
+    async with aiosqlite.connect(DATABASE_PATH) as db:
+        cursor = await db.execute(
+            "SELECT status FROM photo_queue WHERE request_id = ? AND user_id = ?",
+            (request_id, callback.from_user.id),
+        )
+        row = await cursor.fetchone()
+        if not row:
+            await callback.answer("Запрос уже завершён или отменён.", show_alert=True)
+            return
+        if row[0] != "queued":
+            await callback.answer("Этот запрос уже обрабатывается — отменить его нельзя.", show_alert=True)
+            return
+        await db.execute(
+            "DELETE FROM photo_queue WHERE request_id = ? AND user_id = ? AND status = 'queued'",
+            (request_id, callback.from_user.id),
+        )
+        await db.commit()
+    await release_photo_quota(request_id)
+    await callback.answer("Запрос отменён. Лимит фотографий восстановлен.")
+    try:
+        await callback.message.edit_reply_markup(reply_markup=None)
+    except Exception:
+        pass
+    await callback.message.answer("✖️ Ожидающий запрос отменён. Лимит фотографий восстановлен — можешь отправить другое фото.")
 
 
 async def main():
