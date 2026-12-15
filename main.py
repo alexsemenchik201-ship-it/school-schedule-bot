@@ -1,5 +1,8 @@
 import asyncio
 import html
+import base64
+import hashlib
+import hmac
 import json
 import logging
 import os
@@ -315,7 +318,13 @@ async def get_feed_token(user_id: int) -> str:
         if row:
             return row[0]
 
-        token = secrets.token_urlsafe(32)
+        # Stable per Telegram user even if SQLite is temporarily recreated.
+        digest = hmac.new(
+            BOT_TOKEN.encode("utf-8"),
+            str(user_id).encode("utf-8"),
+            hashlib.sha256,
+        ).digest()
+        token = base64.urlsafe_b64encode(digest).decode("ascii").rstrip("=")
         await db.execute(
             "INSERT INTO users (user_id, feed_token, created_at) VALUES (?, ?, ?)",
             (user_id, token, datetime.now(timezone.utc).isoformat()),
