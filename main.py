@@ -5,7 +5,7 @@ import logging
 import os
 import re
 import secrets
-from datetime import date, datetime, time, timezone
+from datetime import date, datetime, time, timezone, timedelta
 from pathlib import Path
 
 import aiosqlite
@@ -142,6 +142,75 @@ def parse_schedule(text: str):
         i += 1
 
     return schedule_date, lessons
+
+
+def parse_week_schedule(text: str):
+    """Parse weekly school timetable; import weekdays Monday-Friday only."""
+    header = re.search(r"Неделя:\\s*(\\d{1,2})\\.(\\d{1,2})\\s*[—–-]\\s*(\\d{1,2})\\.(\\d{1,2})\\.(\\d{4})", text, re.IGNORECASE)
+    if not header:
+        return None, {}
+    week_start = date(int(header.group(5)), int(header.group(2)), int(header.group(1)))
+    day_pattern = re.compile(r"^\\s*(ПН|ВТ|СР|ЧТ|ПТ|СБ)\\s+(\\d{1,2})\\.(\\d{1,2})\\s*[—–-](.*)$", re.IGNORECASE)
+    lesson_pattern = re.compile(r"^\\s*\\d+\\.\\s*(\\d{1,2}):(\\d{2})\\s+(.+?)\\s*$")
+    day_codes = {"ПН": 0, "ВТ": 1, "СР": 2, "ЧТ": 3, "ПТ": 4, "СБ": 5}
+    parsed = {}
+    current_date = None
+    current_meta = ""
+    for line in text.splitlines():
+        dm = day_pattern.match(line)
+        if dm:
+            code = dm.group(1).upper()
+            day_num, month_num = int(dm.group(2)), int(dm.group(3))
+            try:
+                current_date = date(week_start.year, month_num, day_num)
+            except ValueError:
+                current_date = None
+            current_meta = dm.group(4).lower()
+            if code == "СБ" or day_codes.get(code, 99) > 4:
+                current_date = None
+                continue
+            if current_date:
+                parsed[current_date] = []
+                if "дистант" in current_meta:
+                    parsed[current_date].append({
+                        "start": "08:00", "end": "12:00",
+                        "subject": "Дистант", "teacher": "",
+                        "room": "", "description": "Дистанционное обучение"
+                    })
+            continue
+        if current_date is None:
+            continue
+        if "дистант" in line.lower() and not parsed[current_date]:
+            parsed[current_date].append({
+                "start": "08:00", "end": "12:00",
+                "subject": "Дистант", "teacher": "",
+                "room": "", "description": "Дистанционное обучение"
+            })
+            continue
+        lm = lesson_pattern.match(line)
+        if not lm:
+            continue
+        hour, minute = int(lm.group(1)), int(lm.group(2))
+        try:
+            start_dt = datetime.combine(current_date, time(hour, minute))
+            end_dt = start_dt + timedelta(minutes=40)
+        except ValueError:
+            continue
+        subject = lm.group(3).strip()
+        room_match = re.search(r"\\(([^()]*)\\)\\s*$", subject)
+        room = room_match.group(1).strip() if room_match else ""
+        if room_match:
+            subject = subject[:room_match.start()].strip()
+        if "базовое" in current_meta:
+            subject = f"[Базовое] {subject}"
+        parsed[current_date].append({
+            "start": start_dt.strftime("%H:%M"),
+            "end": end_dt.strftime("%H:%M"),
+            "subject": subject, "teacher": "",
+            "room": room, "description": ""
+        })
+    parsed = {d: lessons for d, lessons in parsed.items() if lessons}
+    return week_start, parsed
 
 def ics_escape(value: str) -> str:
     value = str(value or "")
@@ -370,6 +439,25 @@ def confirmation_keyboard(schedule_date: date):
 
 @dp.message(F.text)
 async def handle_schedule(message: types.Message):
+    if re.search(r"Неделя:\\s*\\d{1,2}\\.\\d{1,2}", message.text, re.IGNORECASE):
+        week_start, week_schedules = parse_week_schedule(message.text)
+        if not week_start or not week_schedules:
+            await message.answer("Не удалось распознать расписание недели. Проверь заголовок и строки дней.")
+            return
+        await stage_week(message.from_user.id, week_schedules)
+        preview = ["<b>Проверь расписание на неделю (понедельник–пятница):</b>"]
+        total = 0
+        for day_date, lessons in sorted(week_schedules.items()):
+            preview.append(f"\\n<b>{day_date.strftime('%d.%m.%Y')} — {len(lessons)} событий</b>")
+            for lesson in lessons:
+                preview.append(f"• {lesson['start']}–{lesson['end']}  {html.escape(lesson['subject'])}" +
+                               (f" (каб. {html.escape(lesson['room'])})" if lesson.get('room') else ""))
+                total += 1
+        preview.append(f"\\nВсего событий: {total}. Суббота не добавляется.\\nУроки по 40 минут, дистант — 08:00–12:00.")
+        await message.answer("\\n".join(preview), parse_mode=ParseMode.HTML,
+                             reply_markup=week_confirmation_keyboard(week_start))
+        return
+
     schedule_date, lessons = parse_schedule(message.text)
     if not schedule_date:
         await message.answer("Не смог найти дату. Укажи её, например: 15.12.2026.")
@@ -425,6 +513,93 @@ async def handle_schedule(message: types.Message):
         parse_mode=ParseMode.HTML,
         reply_markup=confirmation_keyboard(schedule_date),
     )
+
+
+def week_confirmation_keyboard(week_start: date):
+    key = week_start.isoformat()
+    return InlineKeyboardMarkup(inline_keyboard=[[
+        InlineKeyboardButton(text="✅ Подтвердить всю неделю", callback_data=f"confirmweek:{key}"),
+        InlineKeyboardButton(text="❌ Отменить", callback_data=f"cancelweek:{key}"),
+    ]])
+
+
+async def stage_week(user_id: int, schedules: dict):
+    async with aiosqlite.connect(DATABASE_PATH) as db:
+        for schedule_date, lessons in schedules.items():
+            await db.execute(
+                """INSERT INTO pending_schedules (user_id, schedule_date, lessons_json, created_at)
+                   VALUES (?, ?, ?, ?)
+                   ON CONFLICT(user_id, schedule_date) DO UPDATE SET
+                     lessons_json = excluded.lessons_json, created_at = excluded.created_at""",
+                (user_id, schedule_date.isoformat(), json.dumps(lessons, ensure_ascii=False),
+                 datetime.now(timezone.utc).isoformat()),
+            )
+        await db.commit()
+
+
+@dp.callback_query(F.data.startswith("confirmweek:"))
+async def confirm_week(callback: CallbackQuery):
+    try:
+        start = date.fromisoformat(callback.data.split(":", 1)[1])
+    except ValueError:
+        await callback.answer("Некорректная неделя.", show_alert=True)
+        return
+    end = start + timedelta(days=4)
+    async with aiosqlite.connect(DATABASE_PATH) as db:
+        cursor = await db.execute(
+            "SELECT schedule_date, lessons_json FROM pending_schedules WHERE user_id = ? AND schedule_date BETWEEN ? AND ? ORDER BY schedule_date",
+            (callback.from_user.id, start.isoformat(), end.isoformat()),
+        )
+        rows = await cursor.fetchall()
+        if not rows:
+            await callback.answer("Черновик недели уже обработан или отсутствует.", show_alert=True)
+            return
+        now = datetime.now(timezone.utc).isoformat()
+        for date_key, lessons_json in rows:
+            await db.execute(
+                """INSERT INTO schedules (user_id, schedule_date, lessons_json, updated_at)
+                   VALUES (?, ?, ?, ?) ON CONFLICT(user_id, schedule_date) DO UPDATE SET
+                   lessons_json=excluded.lessons_json, updated_at=excluded.updated_at""",
+                (callback.from_user.id, date_key, lessons_json, now),
+            )
+            await db.execute(
+                "DELETE FROM pending_schedules WHERE user_id = ? AND schedule_date = ?",
+                (callback.from_user.id, date_key),
+            )
+        await db.commit()
+    token = await get_feed_token(callback.from_user.id)
+    url = f"{PUBLIC_BASE_URL}/calendar/{token}.ics"
+    await callback.answer("Неделя добавлена!")
+    if callback.message:
+        await callback.message.edit_reply_markup(reply_markup=None)
+        await callback.message.answer(
+            f"✅ Добавлено дней: {len(rows)}. Суббота пропущена. Уроки — по 40 минут, дистант — 08:00–12:00.\\n"
+            "Apple Calendar обновит подписку автоматически при следующем обновлении.",
+            reply_markup=subscription_keyboard(url),
+        )
+        all_schedules = await get_user_schedules(callback.from_user.id)
+        file = BufferedInputFile(create_ics(all_schedules), filename="raspisanie_nedelya.ics")
+        await callback.message.answer_document(file, caption="Резервная копия календаря — все подтверждённые дни.")
+
+
+@dp.callback_query(F.data.startswith("cancelweek:"))
+async def cancel_week(callback: CallbackQuery):
+    try:
+        start = date.fromisoformat(callback.data.split(":", 1)[1])
+    except ValueError:
+        await callback.answer("Некорректная неделя.", show_alert=True)
+        return
+    end = start + timedelta(days=4)
+    async with aiosqlite.connect(DATABASE_PATH) as db:
+        await db.execute(
+            "DELETE FROM pending_schedules WHERE user_id = ? AND schedule_date BETWEEN ? AND ?",
+            (callback.from_user.id, start.isoformat(), end.isoformat()),
+        )
+        await db.commit()
+    await callback.answer("Неделя отменена.")
+    if callback.message:
+        await callback.message.edit_reply_markup(reply_markup=None)
+        await callback.message.answer("❌ Добавление недели отменено.")
 
 
 @dp.callback_query(F.data.startswith("confirm:"))
