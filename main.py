@@ -546,6 +546,244 @@ def confirmation_keyboard(schedule_date: date):
     ])
 
 
+
+GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "").strip()
+GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-3.8-flash").strip()
+MAX_PHOTO_BYTES = 8 * 1024 * 1024
+MAX_ALBUM_PHOTOS = 7
+_photo_albums = {}
+_photo_album_tasks = {}
+
+
+async def recognize_schedule_images(images: list, caption: str = ""):
+    """Send in-memory Telegram photos to Gemini and return validated schedule JSON."""
+    if not GEMINI_API_KEY:
+        raise RuntimeError("GEMINI_API_KEY is not configured")
+
+    prompt = (
+        "Ты распознаёшь школьное расписание с фотографий. На изображениях могут быть "
+        "таблица с днями недели в столбцах и уроками в строках либо список уроков на день. "
+        "Поддерживай русский язык. Верни ТОЛЬКО валидный JSON без Markdown по схеме: "
+        '{"days":[{"date":"YYYY-MM-DD","lessons":[{"start":"HH:MM","end":"HH:MM",'
+        '"subject":"название","teacher":"","room":""}]}],"missing_info":[]} . '
+        "Не выдумывай даты, время, предметы и кабинеты. Если дата не указана и её нельзя "
+        "однозначно вывести из подписи пользователя, date оставь пустой строкой и добавь "
+        "в missing_info текст 'Нужна дата или диапазон дат'. Для урока без чёткого времени "
+        "или предмета не угадывай: добавь краткое описание проблемы в missing_info. "
+        "Если указано только время начала, не придумывай время окончания — добавь проблему "
+        "в missing_info. Для таблицы сопоставь каждый столбец правильному дню и дате. "
+        "Если подпись содержит диапазон недели, используй его для дат дней недели. "
+        "Не добавляй субботу и воскресенье. Учитывай только уроки, явно видимые на фото. "
+        "Все даты возвращай в ISO YYYY-MM-DD. Время в 24-часовом формате HH:MM. "
+        "Пустые teacher и room допустимы. Если распознать расписание невозможно, верни "
+        '{"days":[],"missing_info":["Не удалось разобрать расписание на фото"]}.'
+        + (f" Подпись пользователя: {caption}" if caption else "")
+    )
+    parts = [{"text": prompt}]
+    for raw in images:
+        parts.append({
+            "inline_data": {
+                "mime_type": "image/jpeg",
+                "data": base64.b64encode(raw).decode("ascii"),
+            }
+        })
+
+    timeout = __import__("aiohttp").ClientTimeout(total=90)
+    async with __import__("aiohttp").ClientSession(timeout=timeout) as session:
+        async with session.post(
+            f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}:generateContent",
+            headers={"x-goog-api-key": GEMINI_API_KEY, "Content-Type": "application/json"},
+            json={
+                "contents": [{"role": "user", "parts": parts}],
+                "generationConfig": {"temperature": 0.1, "maxOutputTokens": 8192},
+            },
+        ) as response:
+            payload = await response.json(content_type=None)
+            if response.status != 200:
+                logger.warning("Gemini API returned HTTP %s", response.status)
+                raise RuntimeError("Сервис распознавания временно не смог обработать фото.")
+    try:
+        answer = payload["candidates"][0]["content"]["parts"]
+        raw_text = "".join(part.get("text", "") for part in answer).strip()
+        raw_text = re.sub(r"^\`\`\`(?:json)?\\s*|\\s*\`\`\`$", "", raw_text, flags=re.IGNORECASE)
+        data = json.loads(raw_text)
+    except (KeyError, IndexError, TypeError, json.JSONDecodeError):
+        logger.warning("Gemini returned an unreadable schedule response")
+        raise RuntimeError("Не удалось разобрать ответ распознавания. Попробуй фото покрупнее.")
+    if not isinstance(data, dict) or not isinstance(data.get("days"), list):
+        raise RuntimeError("Распознавание вернуло неожиданный формат.")
+    return data
+
+
+def validate_recognized_days(data: dict):
+    missing = data.get("missing_info") or []
+    if not isinstance(missing, list):
+        missing = ["Нужно уточнить данные на фото."]
+    days = {}
+    for item in data.get("days", []):
+        if not isinstance(item, dict):
+            continue
+        try:
+            day_date = date.fromisoformat(str(item.get("date", "")))
+        except ValueError:
+            missing.append("Не удалось определить точную дату расписания.")
+            continue
+        if day_date.weekday() > 4:
+            continue
+        lessons = []
+        for lesson in item.get("lessons", []):
+            if not isinstance(lesson, dict):
+                continue
+            start = str(lesson.get("start", "")).strip()
+            end = str(lesson.get("end", "")).strip()
+            subject = str(lesson.get("subject", "")).strip()
+            try:
+                start_t = time.fromisoformat(start)
+                end_t = time.fromisoformat(end)
+            except ValueError:
+                missing.append(f"Не удалось точно определить время урока на {day_date.strftime('%d.%m.%Y')}.")
+                continue
+            if end_t <= start_t or not subject or len(subject) > 120:
+                missing.append(f"Проверь время или название урока на {day_date.strftime('%d.%m.%Y')}.")
+                continue
+            lessons.append({
+                "start": start_t.strftime("%H:%M"),
+                "end": end_t.strftime("%H:%M"),
+                "subject": subject[:120],
+                "teacher": str(lesson.get("teacher", "") or "")[:100],
+                "room": str(lesson.get("room", "") or "")[:40],
+            })
+        if lessons:
+            days[day_date] = lessons
+    return days, list(dict.fromkeys(str(x)[:180] for x in missing if x))
+
+
+async def handle_recognized_photo_batch(message: types.Message, photos: list, caption: str = ""):
+    if len(photos) > MAX_ALBUM_PHOTOS:
+        await message.answer(f"Можно отправить не больше {MAX_ALBUM_PHOTOS} фотографий за раз.")
+        return
+    if any((p.file_size or 0) > MAX_PHOTO_BYTES for p in photos):
+        await message.answer("Одна из фотографий слишком большая. Отправь изображения размером до 8 МБ каждое.")
+        return
+    status = await message.answer("🔎 Получил фото. Распознаю расписание, это может занять немного времени…")
+    try:
+        image_bytes = []
+        for photo in photos:
+            file = await bot.get_file(photo.file_id)
+            stream = await bot.download_file(file.file_path)
+            raw = stream.getvalue() if hasattr(stream, "getvalue") else stream.read()
+            if len(raw) > MAX_PHOTO_BYTES:
+                raise RuntimeError("Одна из фотографий слишком большая. Лимит — 8 МБ.")
+            image_bytes.append(raw)
+        data = await recognize_schedule_images(image_bytes, caption)
+        days, missing = validate_recognized_days(data)
+        if missing:
+            await status.edit_text(
+                "⚠️ Не хватает точных данных, поэтому я пока не добавил расписание.\n\n"
+                + "\n".join(f"• {html.escape(x)}" for x in missing[:6])
+                + "\n\nДобавь дату/диапазон дат в подпись к фото или пришли более чёткое изображение."
+            , parse_mode=ParseMode.HTML)
+            return
+        if not days:
+            await status.edit_text("Не удалось найти уроки с точными датами и временем. Попробуй отправить более чёткое фото.")
+            return
+
+        if len(days) == 1:
+            schedule_date, lessons = next(iter(days.items()))
+            async with aiosqlite.connect(DATABASE_PATH) as db:
+                await db.execute(
+                    """INSERT INTO pending_schedules (user_id, schedule_date, lessons_json, created_at)
+                       VALUES (?, ?, ?, ?) ON CONFLICT(user_id, schedule_date) DO UPDATE SET
+                       lessons_json=excluded.lessons_json, created_at=excluded.created_at""",
+                    (message.from_user.id, schedule_date.isoformat(),
+                     json.dumps(lessons, ensure_ascii=False), datetime.now(timezone.utc).isoformat()),
+                )
+                await db.commit()
+            lines = [
+                "<b>Проверь распознанное расписание:</b>",
+                f"<b>Дата:</b> {schedule_date.strftime('%d.%m.%Y')}",
+                f"<b>Найдено уроков:</b> {len(lessons)}",
+                "",
+            ]
+            for lesson in lessons:
+                details = f" — {html.escape(lesson['subject'])}"
+                if lesson.get("room"):
+                    details += f" (каб. {html.escape(lesson['room'])})"
+                lines.append(f"• {lesson['start']}–{lesson['end']}{details}")
+            lines.extend(["", "Проверь данные. В календарь они попадут только после подтверждения."])
+            await status.edit_text("\n".join(lines), parse_mode=ParseMode.HTML,
+                                   reply_markup=confirmation_keyboard(schedule_date))
+            return
+
+        ordered_dates = sorted(days)
+        monday = ordered_dates[0] - timedelta(days=ordered_dates[0].weekday())
+        if any(d < monday or d > monday + timedelta(days=4) for d in ordered_dates):
+            await status.edit_text("На фото обнаружены даты из разных учебных недель. Отправь фото отдельно для каждой недели.")
+            return
+        await stage_week(message.from_user.id, days)
+        lines = ["<b>Проверь распознанное расписание на неделю:</b>"]
+        total = 0
+        for day_date, lessons in sorted(days.items()):
+            lines.append(f"\n<b>{day_date.strftime('%d.%m.%Y')} — {len(lessons)} уроков</b>")
+            for lesson in lessons:
+                room = f" (каб. {html.escape(lesson['room'])})" if lesson.get("room") else ""
+                lines.append(f"• {lesson['start']}–{lesson['end']}  {html.escape(lesson['subject'])}{room}")
+                total += 1
+        lines.append(f"\nВсего уроков: {total}. Суббота и воскресенье не добавляются.")
+        lines.append("Проверь расписание: оно сохранится только после подтверждения.")
+        await status.edit_text("\n".join(lines), parse_mode=ParseMode.HTML,
+                               reply_markup=week_confirmation_keyboard(monday))
+    except Exception as exc:
+        logger.warning("Photo schedule processing failed: %s", type(exc).__name__)
+        text = str(exc) if isinstance(exc, RuntimeError) else "Произошла ошибка при обработке фото. Попробуй ещё раз позже."
+        try:
+            await status.edit_text(html.escape(text))
+        except Exception:
+            await message.answer(html.escape(text))
+
+
+async def flush_photo_album(group_id: str):
+    try:
+        await asyncio.sleep(1.4)
+        album = _photo_albums.pop(group_id, [])
+        _photo_album_tasks.pop(group_id, None)
+        if not album:
+            return
+        first_message = album[0]["message"]
+        photos = [item["photo"] for item in album]
+        captions = [item["caption"] for item in album if item["caption"]]
+        await handle_recognized_photo_batch(first_message, photos, " ".join(captions))
+    except asyncio.CancelledError:
+        raise
+    except Exception:
+        logger.exception("Could not process Telegram photo album")
+
+
+@dp.message(F.photo)
+async def handle_schedule_photo(message: types.Message):
+    if not message.from_user:
+        return
+    if not GEMINI_API_KEY:
+        await message.answer("Распознавание фото пока не настроено. Администратору нужно проверить GEMINI_API_KEY в Railway.")
+        return
+    if message.media_group_id:
+        group_id = str(message.media_group_id)
+        album = _photo_albums.setdefault(group_id, [])
+        if len(album) >= MAX_ALBUM_PHOTOS:
+            await message.answer(f"В одном наборе можно отправить не больше {MAX_ALBUM_PHOTOS} фото.")
+            return
+        album.append({
+            "message": message,
+            "photo": message.photo[-1],
+            "caption": message.caption or "",
+        })
+        old_task = _photo_album_tasks.get(group_id)
+        if old_task:
+            old_task.cancel()
+        _photo_album_tasks[group_id] = asyncio.create_task(flush_photo_album(group_id))
+        return
+    await handle_recognized_photo_batch(message, [message.photo[-1]], message.caption or "")
+
 @dp.message(F.text)
 async def handle_schedule(message: types.Message):
     if re.search(r"Неделя:\s*\d{1,2}\.\d{1,2}", message.text, re.IGNORECASE):
