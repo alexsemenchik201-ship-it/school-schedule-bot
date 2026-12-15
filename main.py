@@ -313,6 +313,14 @@ async def init_db():
                 completed_at TEXT NOT NULL
             )
         """)
+        await db.execute("""
+            CREATE TABLE IF NOT EXISTS photo_usage (
+                id TEXT PRIMARY KEY,
+                request_id TEXT NOT NULL,
+                user_id INTEGER NOT NULL,
+                created_at TEXT NOT NULL
+            )
+        """)
         await db.commit()
 
 
@@ -434,7 +442,7 @@ async def cmd_start(message: types.Message):
         "У каждого пользователя свой отдельный календарь и постоянная ссылка.\n\n"
         "<b>Как пользоваться:</b>\n"
         "1️⃣ <b>Отправь расписание.</b> Перешли сюда сообщение с расписанием на один день "
-        "или на неделю. Также можно отправить фото расписания — таблицу или список уроков (до 7 фото одним альбомом). Фото отправляются Google Gemini для распознавания. Если даты не видны на фото, укажи их в подписи.\n"
+        "или на неделю. Также можно отправить до 3 фото расписания за 24 часа. Фото отправляются Google Gemini для распознавания и могут немного подождать в очереди (максимум 2 часа). Если даты не видны на фото, укажи их в подписи.\n"
         "2️⃣ <b>Проверь распознанные уроки.</b> Я покажу предварительный просмотр. "
         "Если всё верно, нажми «Подтвердить». Если есть ошибка — отмени и отправь исправленный текст.\n"
         "3️⃣ <b>Подключи календарь.</b> После подтверждения нажми кнопку подписки "
@@ -460,7 +468,7 @@ async def cmd_help(message: types.Message):
     url = f"{PUBLIC_BASE_URL}/calendar/{token}.ics"
     await message.answer(
         "📘 <b>Инструкция</b>\n\n"
-        "1️⃣ Отправь текстовое расписание или фото (таблицу/список, до 7 фото одним альбомом). Фото отправляются Google Gemini для распознавания. Если даты не видны на фото, укажи их в подписи.\n"
+        "1️⃣ Отправь текстовое расписание или до 3 фото за 24 часа. Фото отправляются Google Gemini для распознавания и могут подождать в очереди до 2 часов. Если даты не видны на фото, укажи их в подписи.\n"
         "2️⃣ Проверь предварительный просмотр.\n"
         "3️⃣ Нажми «Подтвердить и добавить», чтобы сохранить уроки.\n"
         "4️⃣ Добавь персональную ссылку ниже в Apple Calendar.\n\n"
@@ -550,9 +558,13 @@ def confirmation_keyboard(schedule_date: date):
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "").strip()
 GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-3.8-flash").strip()
 MAX_PHOTO_BYTES = 8 * 1024 * 1024
-MAX_ALBUM_PHOTOS = 7
+MAX_ALBUM_PHOTOS = 3
+MAX_PHOTOS_PER_24H = 3
+PHOTO_QUEUE_MAX_WAIT_SECONDS = 2 * 60 * 60
+PHOTO_WORKER_COUNT = 2
 _photo_albums = {}
 _photo_album_tasks = {}
+_photo_queue = asyncio.Queue()
 
 
 async def recognize_schedule_images(images: list, caption: str = ""):
@@ -658,14 +670,17 @@ def validate_recognized_days(data: dict):
     return days, list(dict.fromkeys(str(x)[:180] for x in missing if x))
 
 
-async def handle_recognized_photo_batch(message: types.Message, photos: list, caption: str = ""):
+async def process_recognized_photo_batch(message: types.Message, photos: list, caption: str = "", status=None):
     if len(photos) > MAX_ALBUM_PHOTOS:
         await message.answer(f"Можно отправить не больше {MAX_ALBUM_PHOTOS} фотографий за раз.")
         return
     if any((p.file_size or 0) > MAX_PHOTO_BYTES for p in photos):
         await message.answer("Одна из фотографий слишком большая. Отправь изображения размером до 8 МБ каждое.")
         return
-    status = await message.answer("🔎 Получил фото. Распознаю расписание, это может занять немного времени…")
+    if status is None:
+        status = await message.answer("🔎 Получил фото. Распознаю расписание, это может занять немного времени…")
+    else:
+        await status.edit_text("🔎 Твоя очередь подошла. Начинаю распознавание расписания…")
     try:
         image_bytes = []
         for photo in photos:
@@ -740,6 +755,127 @@ async def handle_recognized_photo_batch(message: types.Message, photos: list, ca
             await status.edit_text(html.escape(text))
         except Exception:
             await message.answer(html.escape(text))
+
+
+
+
+async def reserve_photo_quota(user_id: int, request_id: str, photo_count: int):
+    """Atomically reserve up to three photos per user in any rolling 24-hour window."""
+    now = datetime.now(timezone.utc)
+    cutoff = (now - timedelta(hours=24)).isoformat()
+    created_at = now.isoformat()
+    async with aiosqlite.connect(DATABASE_PATH) as db:
+        await db.execute("BEGIN IMMEDIATE")
+        cursor = await db.execute(
+            "SELECT COUNT(*) FROM photo_usage WHERE user_id = ? AND created_at > ?",
+            (user_id, cutoff),
+        )
+        used = (await cursor.fetchone())[0]
+        if used + photo_count > MAX_PHOTOS_PER_24H:
+            await db.rollback()
+            return False, used
+        for index in range(photo_count):
+            await db.execute(
+                "INSERT INTO photo_usage (id, request_id, user_id, created_at) VALUES (?, ?, ?, ?)",
+                (f"{request_id}:{index}", request_id, user_id, created_at),
+            )
+        await db.commit()
+        return True, used + photo_count
+
+
+async def release_photo_quota(request_id: str):
+    async with aiosqlite.connect(DATABASE_PATH) as db:
+        await db.execute("DELETE FROM photo_usage WHERE request_id = ?", (request_id,))
+        await db.commit()
+
+
+async def photo_queue_worker():
+    while True:
+        item = await _photo_queue.get()
+        try:
+            if item["cancelled"]:
+                continue
+            if not item["started"].done():
+                item["started"].set_result(True)
+            await process_recognized_photo_batch(
+                item["message"], item["photos"], item["caption"], item["status"]
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("Photo queue worker failed")
+            try:
+                await item["status"].edit_text(
+                    "Не удалось обработать фото из очереди. Попробуй отправить их ещё раз."
+                )
+            except Exception:
+                pass
+        finally:
+            _photo_queue.task_done()
+
+
+async def handle_recognized_photo_batch(message: types.Message, photos: list, caption: str = ""):
+    if len(photos) > MAX_ALBUM_PHOTOS:
+        await message.answer(f"Можно отправить не больше {MAX_ALBUM_PHOTOS} фотографий за один альбом.")
+        return
+    if any((p.file_size or 0) > MAX_PHOTO_BYTES for p in photos):
+        await message.answer("Одна из фотографий слишком большая. Отправь изображения размером до 8 МБ каждое.")
+        return
+
+    request_id = secrets.token_hex(16)
+    reserved, used = await reserve_photo_quota(message.from_user.id, request_id, len(photos))
+    if not reserved:
+        remaining_seconds = 24 * 60 * 60
+        async with aiosqlite.connect(DATABASE_PATH) as db:
+            cursor = await db.execute(
+                "SELECT MIN(created_at) FROM photo_usage WHERE user_id = ?",
+                (message.from_user.id,),
+            )
+            oldest = (await cursor.fetchone())[0]
+        if oldest:
+            oldest_dt = datetime.fromisoformat(oldest)
+            remaining_seconds = max(
+                60, int((oldest_dt + timedelta(hours=24) - datetime.now(timezone.utc)).total_seconds())
+            )
+        hours, remainder = divmod(remaining_seconds, 3600)
+        minutes = remainder // 60
+        await message.answer(
+            f"⏳ Лимит — {MAX_PHOTOS_PER_24H} фото за любые 24 часа. "
+            f"Ты уже использовал(а) {used}. Попробуй снова примерно через {hours} ч. {minutes} мин."
+        )
+        return
+
+    position = _photo_queue.qsize() + 1
+    status = await message.answer(
+        f"⏳ Фото поставлены в очередь. Примерная позиция: {position}. "
+        "Ожидание — не более 2 часов. Я сообщу, когда начну распознавание."
+    )
+    started = asyncio.get_running_loop().create_future()
+    item = {
+        "request_id": request_id,
+        "message": message,
+        "photos": photos,
+        "caption": caption,
+        "status": status,
+        "started": started,
+        "cancelled": False,
+    }
+    _photo_queue.put_nowait(item)
+    try:
+        await asyncio.wait_for(
+            asyncio.shield(started), timeout=PHOTO_QUEUE_MAX_WAIT_SECONDS
+        )
+    except asyncio.TimeoutError:
+        item["cancelled"] = True
+        await release_photo_quota(request_id)
+        try:
+            await status.edit_text(
+                "⌛ Не удалось начать распознавание за 2 часа. Запрос автоматически отменён. "
+                "Лимит фотографий восстановлен — можешь отправить их снова."
+            )
+        except Exception:
+            pass
+
 
 
 async def flush_photo_album(group_id: str):
@@ -1023,9 +1159,16 @@ async def main():
     site = web.TCPSite(runner, "0.0.0.0", PORT)
     await site.start()
     logger.info("HTTP server started on port %s", PORT)
+    photo_workers = [
+        asyncio.create_task(photo_queue_worker(), name=f"photo-worker-{index + 1}")
+        for index in range(PHOTO_WORKER_COUNT)
+    ]
     try:
         await dp.start_polling(bot)
     finally:
+        for worker in photo_workers:
+            worker.cancel()
+        await asyncio.gather(*photo_workers, return_exceptions=True)
         await runner.cleanup()
         await bot.session.close()
 
