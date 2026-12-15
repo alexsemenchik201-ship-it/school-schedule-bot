@@ -1435,12 +1435,6 @@ async def handle_schedule(message: types.Message):
             await db.execute("DELETE FROM support_sessions WHERE user_id = ?", (message.from_user.id,))
             await db.commit()
         return
-    if (message.text or "").strip() == "/cancel":
-        async with aiosqlite.connect(DATABASE_PATH) as db:
-            await db.execute("DELETE FROM support_sessions WHERE user_id = ?", (message.from_user.id,))
-            await db.commit()
-        await message.answer("Режим обращения в поддержку закрыт.")
-        return
     if await handle_edit_text(message):
         return
     if re.search(r"Неделя:\s*\d{1,2}\.\d{1,2}", message.text, re.IGNORECASE):
