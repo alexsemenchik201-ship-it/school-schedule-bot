@@ -382,6 +382,17 @@ async def init_db():
                 started_at TEXT NOT NULL
             )
         """)
+        await db.execute("""
+            CREATE TABLE IF NOT EXISTS photo_archive (
+                request_id TEXT PRIMARY KEY,
+                user_id INTEGER NOT NULL,
+                photo_file_ids_json TEXT NOT NULL,
+                photo_file_sizes_json TEXT NOT NULL,
+                caption TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                expires_at TEXT NOT NULL
+            )
+        """)
         await db.commit()
 
 
@@ -861,6 +872,7 @@ async def cleanup_old_data():
         await db.execute("DELETE FROM photo_usage WHERE created_at < ?", (cutoff,))
         await db.execute("DELETE FROM photo_clarifications WHERE expires_at < ?", (now,))
         await db.execute("DELETE FROM free_photo_retries WHERE expires_at < ?", (now,))
+        await db.execute("DELETE FROM photo_archive WHERE expires_at < ?", (now,))
         await db.commit()
 
 
@@ -919,6 +931,12 @@ async def show_recognized_schedule(user_id: int, days: dict, status):
     lines.append("Проверь расписание: оно сохранится только после подтверждения.")
     await status.edit_text("\n".join(lines), parse_mode=ParseMode.HTML,
                            reply_markup=week_confirmation_keyboard(monday))
+
+
+def photo_retry_keyboard(request_id: str):
+    return InlineKeyboardMarkup(inline_keyboard=[[
+        InlineKeyboardButton(text="🔁 Повторить распознавание этих фото", callback_data=f"photoretry:{request_id}")
+    ]])
 
 
 def clarification_keyboard(clarification_id: str, options: list):
@@ -1062,12 +1080,15 @@ async def process_recognized_photo_batch(message: types.Message, photos: list, c
                 "⚠️ Не хватает точных данных, поэтому я пока не добавил расписание.\n\n"
                 + "\n".join(f"• {html.escape(x)}" for x in missing[:6])
                 + "\n\nДобавь дату/диапазон дат в подпись к фото или пришли более чёткое изображение."
-            , parse_mode=ParseMode.HTML)
+            , parse_mode=ParseMode.HTML, reply_markup=photo_retry_keyboard(request_id) if request_id else None)
             return
         if not days:
             await release_photo_quota(request_id) if request_id else None
             await grant_free_photo_retry(message.from_user.id)
-            await status.edit_text("Не удалось найти уроки с точными датами и временем. Попробуй отправить более чёткое фото.")
+            await status.edit_text(
+                "Не удалось найти уроки с точными датами и временем. Попробуй повторить распознавание.",
+                reply_markup=photo_retry_keyboard(request_id) if request_id else None,
+            )
             return
 
         await clear_free_photo_retry(message.from_user.id)
@@ -1079,7 +1100,10 @@ async def process_recognized_photo_batch(message: types.Message, photos: list, c
         logger.warning("Photo schedule processing failed: %s", type(exc).__name__)
         text = str(exc) if isinstance(exc, RuntimeError) else "Произошла ошибка при обработке фото. Попробуй ещё раз позже."
         try:
-            await status.edit_text(html.escape(text))
+            await status.edit_text(
+                html.escape(text),
+                reply_markup=photo_retry_keyboard(request_id) if request_id and isinstance(exc, RuntimeError) and ("фото покрупнее" in str(exc).lower() or "более чёт" in str(exc).lower()) else None,
+            )
         except Exception:
             await message.answer(html.escape(text))
 
@@ -1163,22 +1187,28 @@ class QueuedPhotoStatus:
 async def persist_photo_queue_item(item):
     message = item["message"]
     status = item["status"]
-    expires_at = (datetime.now(timezone.utc) + timedelta(seconds=PHOTO_QUEUE_MAX_WAIT_SECONDS)).isoformat()
+    now = datetime.now(timezone.utc)
+    expires_at = (now + timedelta(seconds=PHOTO_QUEUE_MAX_WAIT_SECONDS)).isoformat()
+    archive_expires = (now + timedelta(days=7)).isoformat()
     item["expires_at"] = expires_at
     item["was_processing"] = False
+    file_ids_json = json.dumps([p.file_id for p in item["photos"]])
+    file_sizes_json = json.dumps([p.file_size or 0 for p in item["photos"]])
     async with aiosqlite.connect(DATABASE_PATH) as db:
         await db.execute(
             """INSERT INTO photo_queue
                (request_id, user_id, chat_id, status_message_id, photo_file_ids_json,
                 photo_file_sizes_json, caption, queued_at, expires_at, status)
                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued')""",
-            (
-                item["request_id"], message.from_user.id, message.chat.id,
-                status.message_id,
-                json.dumps([p.file_id for p in item["photos"]]),
-                json.dumps([p.file_size or 0 for p in item["photos"]]),
-                item["caption"], datetime.now(timezone.utc).isoformat(), expires_at,
-            ),
+            (item["request_id"], message.from_user.id, message.chat.id, status.message_id,
+             file_ids_json, file_sizes_json, item["caption"], now.isoformat(), expires_at),
+        )
+        await db.execute(
+            """INSERT INTO photo_archive
+               (request_id, user_id, photo_file_ids_json, photo_file_sizes_json, caption, created_at, expires_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?)""",
+            (item["request_id"], message.from_user.id, file_ids_json, file_sizes_json,
+             item["caption"], now.isoformat(), archive_expires),
         )
         await db.commit()
 
@@ -2114,7 +2144,7 @@ async def cmd_delete_data(message: types.Message):
 @dp.callback_query(F.data == "deletedata:confirm")
 async def delete_data_confirm(callback: CallbackQuery):
     async with aiosqlite.connect(DATABASE_PATH) as db:
-        for table in ("schedules", "pending_schedules", "photo_usage", "photo_clarifications", "photo_queue", "schedule_history", "edit_sessions", "free_photo_retries", "user_settings", "support_sessions", "users", "onboarding"):
+        for table in ("schedules", "pending_schedules", "photo_usage", "photo_clarifications", "photo_queue", "schedule_history", "edit_sessions", "free_photo_retries", "user_settings", "support_sessions", "photo_archive", "users", "onboarding"):
             await db.execute(f"DELETE FROM {table} WHERE user_id = ?", (callback.from_user.id,))
         await db.commit()
     await callback.answer("Данные удалены.")
@@ -2157,6 +2187,39 @@ async def cmd_queue(message: types.Message):
         parse_mode=ParseMode.HTML,
         reply_markup=InlineKeyboardMarkup(inline_keyboard=keyboard_rows) if keyboard_rows else None,
     )
+
+
+@dp.callback_query(F.data.startswith("photoretry:"))
+async def retry_archived_photo(callback: CallbackQuery):
+    request_id = callback.data.split(":", 1)[1].strip()
+    if not re.fullmatch(r"[a-f0-9]{32}", request_id):
+        await callback.answer("Некорректный запрос.", show_alert=True)
+        return
+    async with aiosqlite.connect(DATABASE_PATH) as db:
+        cursor = await db.execute(
+            "SELECT photo_file_ids_json, photo_file_sizes_json, caption, expires_at "
+            "FROM photo_archive WHERE request_id = ? AND user_id = ?",
+            (request_id, callback.from_user.id),
+        )
+        row = await cursor.fetchone()
+    if not row or datetime.fromisoformat(row[3]) <= datetime.now(timezone.utc):
+        await callback.answer("Срок хранения фото истёк. Отправь фото ещё раз.", show_alert=True)
+        return
+    try:
+        file_ids, sizes = json.loads(row[0]), json.loads(row[1])
+        if not file_ids or len(file_ids) > MAX_ALBUM_PHOTOS or len(file_ids) != len(sizes):
+            raise ValueError("invalid archive")
+        photos = [SimpleNamespace(file_id=fid, file_size=size) for fid, size in zip(file_ids, sizes)]
+    except Exception:
+        await callback.answer("Не удалось восстановить фотографии. Отправь их ещё раз.", show_alert=True)
+        return
+    await callback.answer("Повторно ставлю фото в очередь.")
+    try:
+        await callback.message.edit_reply_markup(reply_markup=None)
+    except Exception:
+        pass
+    retry_message = QueuedPhotoMessage(callback.from_user.id, callback.message.chat.id)
+    await handle_recognized_photo_batch(retry_message, photos, row[2])
 
 
 @dp.callback_query(F.data.startswith("queuecancel:"))
