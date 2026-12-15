@@ -2196,12 +2196,19 @@ async def retry_archived_photo(callback: CallbackQuery):
         await callback.answer("Некорректный запрос.", show_alert=True)
         return
     async with aiosqlite.connect(DATABASE_PATH) as db:
+        await db.execute("BEGIN IMMEDIATE")
         cursor = await db.execute(
             "SELECT photo_file_ids_json, photo_file_sizes_json, caption, expires_at "
             "FROM photo_archive WHERE request_id = ? AND user_id = ?",
             (request_id, callback.from_user.id),
         )
         row = await cursor.fetchone()
+        if row and datetime.fromisoformat(row[3]) > datetime.now(timezone.utc):
+            await db.execute(
+                "DELETE FROM photo_archive WHERE request_id = ? AND user_id = ?",
+                (request_id, callback.from_user.id),
+            )
+        await db.commit()
     if not row or datetime.fromisoformat(row[3]) <= datetime.now(timezone.utc):
         await callback.answer("Срок хранения фото истёк. Отправь фото ещё раз.", show_alert=True)
         return
