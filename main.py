@@ -11,6 +11,7 @@ from pathlib import Path
 import aiosqlite
 from aiohttp import web
 from aiogram import Bot, Dispatcher, F, types
+from aiogram.types import CallbackQuery
 from aiogram.enums import ParseMode
 from aiogram.filters import Command, CommandStart
 from aiogram.types import BufferedInputFile, InlineKeyboardButton, InlineKeyboardMarkup
@@ -226,6 +227,15 @@ async def init_db():
                 FOREIGN KEY (user_id) REFERENCES users(user_id) ON DELETE CASCADE
             )
         """)
+        await db.execute("""
+            CREATE TABLE IF NOT EXISTS pending_schedules (
+                user_id INTEGER NOT NULL,
+                schedule_date TEXT NOT NULL,
+                lessons_json TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                PRIMARY KEY (user_id, schedule_date)
+            )
+        """)
         await db.commit()
 
 
@@ -342,6 +352,22 @@ async def cmd_subscribe(message: types.Message):
     )
 
 
+def confirmation_keyboard(schedule_date: date):
+    date_key = schedule_date.isoformat()
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [
+            InlineKeyboardButton(
+                text="✅ Подтвердить и добавить",
+                callback_data=f"confirm:{date_key}",
+            ),
+            InlineKeyboardButton(
+                text="❌ Отменить",
+                callback_data=f"cancel:{date_key}",
+            ),
+        ]
+    ])
+
+
 @dp.message(F.text)
 async def handle_schedule(message: types.Message):
     schedule_date, lessons = parse_schedule(message.text)
@@ -351,15 +377,30 @@ async def handle_schedule(message: types.Message):
     if not lessons:
         await message.answer(
             f"Дата: {schedule_date.strftime('%d.%m.%Y')}\nУроки не найдены. "
-            "Проверь, что время указано в формате 08:30–09:15."
+            "Проверь, что время указано в формате 08:00–08:45."
         )
         return
 
-    await save_schedule(message.from_user.id, schedule_date, lessons)
+    async with aiosqlite.connect(DATABASE_PATH) as db:
+        await db.execute(
+            """INSERT INTO pending_schedules (user_id, schedule_date, lessons_json, created_at)
+               VALUES (?, ?, ?, ?)
+               ON CONFLICT(user_id, schedule_date) DO UPDATE SET
+                 lessons_json = excluded.lessons_json,
+                 created_at = excluded.created_at""",
+            (
+                message.from_user.id,
+                schedule_date.isoformat(),
+                json.dumps(lessons, ensure_ascii=False),
+                datetime.now(timezone.utc).isoformat(),
+            ),
+        )
+        await db.commit()
 
     preview = (
+        f"<b>Проверь расписание:</b>\n"
         f"<b>Дата:</b> {schedule_date.strftime('%d.%m.%Y')}\n"
-        f"<b>Уроков:</b> {len(lessons)}\n\n"
+        f"<b>Найдено уроков:</b> {len(lessons)}\n\n"
     )
     for lesson in lessons:
         preview += (
@@ -375,27 +416,93 @@ async def handle_schedule(message: types.Message):
             preview += f"  {' · '.join(details)}\n"
         preview += "\n"
 
-    token = await get_feed_token(message.from_user.id)
-    url = f"{PUBLIC_BASE_URL}/calendar/{token}.ics"
-    await message.answer(preview, parse_mode=ParseMode.HTML)
+    preview += (
+        "Нажми «Подтвердить и добавить», чтобы сохранить этот день "
+        "в твоём календаре. До подтверждения расписание не попадёт в подписку."
+    )
     await message.answer(
-        "Расписание сохранено в твоём личном календаре. Чтобы включить "
-        "автоматическую подписку, добавь эту ссылку в календарь iPhone. "
-        "После этого новые даты будут попадать туда без повторного импорта.",
-        reply_markup=subscription_keyboard(url),
+        preview,
+        parse_mode=ParseMode.HTML,
+        reply_markup=confirmation_keyboard(schedule_date),
     )
 
-    all_schedules = await get_user_schedules(message.from_user.id)
+
+@dp.callback_query(F.data.startswith("confirm:"))
+async def confirm_schedule(callback: CallbackQuery):
+    date_key = callback.data.split(":", 1)[1]
+    try:
+        schedule_date = date.fromisoformat(date_key)
+    except ValueError:
+        await callback.answer("Некорректная дата.", show_alert=True)
+        return
+
+    async with aiosqlite.connect(DATABASE_PATH) as db:
+        cursor = await db.execute(
+            "SELECT lessons_json FROM pending_schedules WHERE user_id = ? AND schedule_date = ?",
+            (callback.from_user.id, date_key),
+        )
+        row = await cursor.fetchone()
+        if not row:
+            await callback.answer("Это расписание уже подтверждено или отменено.", show_alert=True)
+            return
+        lessons = json.loads(row[0])
+        await db.execute(
+            """INSERT INTO schedules (user_id, schedule_date, lessons_json, updated_at)
+               VALUES (?, ?, ?, ?)
+               ON CONFLICT(user_id, schedule_date) DO UPDATE SET
+                 lessons_json = excluded.lessons_json,
+                 updated_at = excluded.updated_at""",
+            (
+                callback.from_user.id,
+                date_key,
+                json.dumps(lessons, ensure_ascii=False),
+                datetime.now(timezone.utc).isoformat(),
+            ),
+        )
+        await db.execute(
+            "DELETE FROM pending_schedules WHERE user_id = ? AND schedule_date = ?",
+            (callback.from_user.id, date_key),
+        )
+        await db.commit()
+
+    token = await get_feed_token(callback.from_user.id)
+    url = f"{PUBLIC_BASE_URL}/calendar/{token}.ics"
+    await callback.answer("Расписание добавлено!")
+    if callback.message:
+        await callback.message.edit_reply_markup(reply_markup=None)
+        await callback.message.answer(
+            f"✅ Расписание на {schedule_date.strftime('%d.%m.%Y')} добавлено в календарь.\n\n"
+            "Если день не появился сразу, подожди обновления подписки Apple Calendar. "
+            "Можно также открыть ссылку подписки заново.",
+            reply_markup=subscription_keyboard(url),
+        )
+
+    all_schedules = await get_user_schedules(callback.from_user.id)
     ics_data = create_ics(all_schedules)
     file = BufferedInputFile(
         ics_data,
         filename=f"raspisanie_{schedule_date.strftime('%d_%m_%Y')}.ics",
     )
-    await message.answer_document(
-        file,
-        caption="Резервная копия календаря .ics — можно импортировать вручную.",
-    )
+    if callback.message:
+        await callback.message.answer_document(
+            file,
+            caption="Резервная копия календаря .ics — все подтверждённые дни.",
+        )
 
+
+@dp.callback_query(F.data.startswith("cancel:"))
+async def cancel_schedule(callback: CallbackQuery):
+    date_key = callback.data.split(":", 1)[1]
+    async with aiosqlite.connect(DATABASE_PATH) as db:
+        await db.execute(
+            "DELETE FROM pending_schedules WHERE user_id = ? AND schedule_date = ?",
+            (callback.from_user.id, date_key),
+        )
+        await db.commit()
+    await callback.answer("Добавление отменено.")
+    if callback.message:
+        await callback.message.edit_reply_markup(reply_markup=None)
+        await callback.message.answer("❌ Расписание не добавлено в календарь.")
 
 async def main():
     await init_db()
