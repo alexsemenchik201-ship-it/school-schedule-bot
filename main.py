@@ -605,7 +605,7 @@ async def recognize_schedule_images(images: list, caption: str = ""):
     try:
         answer = payload["candidates"][0]["content"]["parts"]
         raw_text = "".join(part.get("text", "") for part in answer).strip()
-        raw_text = re.sub(r"^\`\`\`(?:json)?\\s*|\\s*\`\`\`$", "", raw_text, flags=re.IGNORECASE)
+        raw_text = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw_text, flags=re.IGNORECASE)
         data = json.loads(raw_text)
     except (KeyError, IndexError, TypeError, json.JSONDecodeError):
         logger.warning("Gemini returned an unreadable schedule response")
