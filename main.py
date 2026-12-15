@@ -791,6 +791,62 @@ def validate_recognized_days(data: dict):
     return days, list(dict.fromkeys(str(x)[:180] for x in missing if x))
 
 
+def schedule_quality_warnings(lessons: list):
+    warnings = []
+    seen = set()
+    ordered = sorted(lessons, key=lambda x: x.get("start", "00:00"))
+    for index, lesson in enumerate(ordered):
+        key = (lesson.get("start"), lesson.get("end"), lesson.get("subject", "").strip().casefold())
+        if key in seen:
+            warnings.append(f"Повторяется урок «{lesson.get('subject','')}» в одно и то же время.")
+        seen.add(key)
+        try:
+            start = time.fromisoformat(lesson["start"])
+            end = time.fromisoformat(lesson["end"])
+            if end <= start:
+                warnings.append(f"Некорректный интервал у урока «{lesson.get('subject','')}».")
+            if index and time.fromisoformat(ordered[index - 1]["end"]) > start:
+                warnings.append(f"Пересечение уроков около {lesson.get('start','')}.")
+        except (ValueError, KeyError, TypeError):
+            warnings.append("Есть урок с некорректным временем.")
+    return list(dict.fromkeys(warnings))
+
+
+async def notify_schedule_change(user_id: int, day_key: str, old_json: str, new_lessons: list):
+    try:
+        async with aiosqlite.connect(DATABASE_PATH) as db:
+            cursor = await db.execute("SELECT change_notifications FROM user_settings WHERE user_id = ?", (user_id,))
+            setting = await cursor.fetchone()
+        if setting and not setting[0]:
+            return
+        old_lessons = json.loads(old_json)
+        old_set = {(x.get("start"), x.get("end"), x.get("subject")) for x in old_lessons}
+        new_set = {(x.get("start"), x.get("end"), x.get("subject")) for x in new_lessons}
+        added = sorted(new_set - old_set)
+        removed = sorted(old_set - new_set)
+        if not added and not removed:
+            return
+        lines = [f"🔔 <b>Изменилось расписание на {date.fromisoformat(day_key).strftime('%d.%m.%Y')}</b>"]
+        for start, end, subject in added[:8]:
+            lines.append(f"➕ {start}–{end} {html.escape(subject or '')}")
+        for start, end, subject in removed[:8]:
+            lines.append(f"➖ {start}–{end} {html.escape(subject or '')}")
+        await bot.send_message(user_id, "\n".join(lines), parse_mode=ParseMode.HTML)
+    except Exception:
+        logger.exception("Could not notify user about schedule change")
+
+
+async def cleanup_old_data():
+    cutoff = (datetime.now(timezone.utc) - timedelta(days=180)).isoformat()
+    now = datetime.now(timezone.utc).isoformat()
+    async with aiosqlite.connect(DATABASE_PATH) as db:
+        await db.execute("DELETE FROM schedule_history WHERE created_at < ?", (cutoff,))
+        await db.execute("DELETE FROM photo_usage WHERE created_at < ?", (cutoff,))
+        await db.execute("DELETE FROM photo_clarifications WHERE expires_at < ?", (now,))
+        await db.execute("DELETE FROM free_photo_retries WHERE expires_at < ?", (now,))
+        await db.commit()
+
+
 async def show_recognized_schedule(user_id: int, days: dict, status):
     """Stage an unambiguous schedule and show the existing confirmation preview."""
     if len(days) == 1:
@@ -815,6 +871,10 @@ async def show_recognized_schedule(user_id: int, days: dict, status):
             if lesson.get("room"):
                 details += f" (каб. {html.escape(lesson['room'])})"
             lines.append(f"• {lesson['start']}–{lesson['end']}{details}")
+        warnings = schedule_quality_warnings(lessons)
+        if warnings:
+            lines.extend(["", "⚠️ <b>Проверь возможные ошибки:</b>"])
+            lines.extend("• " + html.escape(w) for w in warnings[:5])
         lines.extend(["", "Проверь данные. В календарь они попадут только после подтверждения."])
         await status.edit_text("\n".join(lines), parse_mode=ParseMode.HTML,
                                reply_markup=confirmation_keyboard(schedule_date))
@@ -834,6 +894,10 @@ async def show_recognized_schedule(user_id: int, days: dict, status):
             room = f" (каб. {html.escape(lesson['room'])})" if lesson.get("room") else ""
             lines.append(f"• {lesson['start']}–{lesson['end']}  {html.escape(lesson['subject'])}{room}")
             total += 1
+    warnings = [warning for day_lessons in days.values() for warning in schedule_quality_warnings(day_lessons)]
+    if warnings:
+        lines.append("\n⚠️ <b>Проверь возможные ошибки:</b>")
+        lines.extend("• " + html.escape(w) for w in list(dict.fromkeys(warnings))[:6])
     lines.append(f"\nВсего уроков: {total}. Суббота и воскресенье не добавляются.")
     lines.append("Проверь расписание: оно сохранится только после подтверждения.")
     await status.edit_text("\n".join(lines), parse_mode=ParseMode.HTML,
@@ -1439,7 +1503,13 @@ async def confirm_week(callback: CallbackQuery):
             await callback.answer("Черновик недели уже обработан или отсутствует.", show_alert=True)
             return
         now = datetime.now(timezone.utc).isoformat()
+        changed = []
         for date_key, lessons_json in rows:
+            cursor = await db.execute("SELECT lessons_json FROM schedules WHERE user_id = ? AND schedule_date = ?", (callback.from_user.id, date_key))
+            previous = await cursor.fetchone()
+            if previous and previous[0] != lessons_json:
+                await save_history_snapshot(db, callback.from_user.id, date_key, previous[0])
+                changed.append((date_key, previous[0], json.loads(lessons_json)))
             await db.execute(
                 """INSERT INTO schedules (user_id, schedule_date, lessons_json, updated_at)
                    VALUES (?, ?, ?, ?) ON CONFLICT(user_id, schedule_date) DO UPDATE SET
@@ -1451,6 +1521,8 @@ async def confirm_week(callback: CallbackQuery):
                 (callback.from_user.id, date_key),
             )
         await db.commit()
+    for changed_date, old_json, new_lessons in changed:
+        await notify_schedule_change(callback.from_user.id, changed_date, old_json, new_lessons)
     token = await get_feed_token(callback.from_user.id)
     url = f"{PUBLIC_BASE_URL}/calendar/{token}.ics"
     await callback.answer("Неделя добавлена!")
@@ -1503,6 +1575,13 @@ async def confirm_schedule(callback: CallbackQuery):
             await callback.answer("Это расписание уже подтверждено или отменено.", show_alert=True)
             return
         lessons = json.loads(row[0])
+        cursor = await db.execute(
+            "SELECT lessons_json FROM schedules WHERE user_id = ? AND schedule_date = ?",
+            (callback.from_user.id, date_key),
+        )
+        previous = await cursor.fetchone()
+        if previous and previous[0] != json.dumps(lessons, ensure_ascii=False):
+            await save_history_snapshot(db, callback.from_user.id, date_key, previous[0])
         await db.execute(
             """INSERT INTO schedules (user_id, schedule_date, lessons_json, updated_at)
                VALUES (?, ?, ?, ?)
@@ -1522,6 +1601,8 @@ async def confirm_schedule(callback: CallbackQuery):
         )
         await db.commit()
 
+    if previous and previous[0] != json.dumps(lessons, ensure_ascii=False):
+        await notify_schedule_change(callback.from_user.id, date_key, previous[0], lessons)
     token = await get_feed_token(callback.from_user.id)
     url = f"{PUBLIC_BASE_URL}/calendar/{token}.ics"
     await callback.answer("Расписание добавлено!")
@@ -1954,6 +2035,7 @@ async def delete_data_cancel(callback: CallbackQuery):
 
 async def main():
     await init_db()
+    await cleanup_old_data()
     await restore_photo_queue()
     app = web.Application()
     app.router.add_get("/health", health)
