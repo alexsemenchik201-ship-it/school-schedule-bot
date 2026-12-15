@@ -119,8 +119,8 @@ def parse_schedule(text: str):
 
 def ics_escape(value: str) -> str:
     value = str(value or "")
-    value = value.replace("\\", "\\\\").replace("\r\n", "\\n")
-    value = value.replace("\n", "\\n").replace("\r", "\\n")
+    value = value.replace("\\", "\\\\").replace("\r\n", "\n")
+    value = value.replace("\n", "\n").replace("\r", "\n")
     value = value.replace(";", "\\;").replace(",", "\\,")
     return value
 
@@ -289,10 +289,10 @@ def subscription_keyboard(url: str):
 @dp.message(CommandStart())
 async def cmd_start(message: types.Message):
     await message.answer(
-        "Привет! Я превращаю школьное расписание в календарь iPhone.\\n\\n"
-        "1. Пришли текст расписания с датой и временем уроков.\\n"
-        "2. Я сохраню его в твоём личном календаре и пришлю файл .ics.\\n"
-        "3. Команда /subscribe покажет ссылку для автоматической подписки.\\n\\n"
+        "Привет! Я превращаю школьное расписание в календарь iPhone.\\n\n"
+        "1. Пришли текст расписания с датой и временем уроков.\n"
+        "2. Я сохраню его в твоём личном календаре и пришлю файл .ics.\n"
+        "3. Команда /subscribe покажет ссылку для автоматической подписки.\\n\n"
         "Расписания разных пользователей хранятся отдельно."
     )
 
@@ -309,8 +309,8 @@ async def cmd_subscribe(message: types.Message):
         return
     await message.answer(
         "Это твоя персональная ссылка на календарь. Добавь её на iPhone как "
-        "подписной календарь — новые расписания будут появляться автоматически.\\n\\n"
-        f"<code>{html.escape(url)}</code>\\n\\n"
+        "подписной календарь — новые расписания будут появляться автоматически.\\n\n"
+        f"<code>{html.escape(url)}</code>\\n\n"
         "Не пересылай ссылку другим: она даёт доступ к твоему расписанию.",
         parse_mode=ParseMode.HTML,
         reply_markup=subscription_keyboard(url),
@@ -333,13 +333,13 @@ async def handle_schedule(message: types.Message):
     await save_schedule(message.from_user.id, schedule_date, lessons)
 
     preview = (
-        f"<b>Дата:</b> {schedule_date.strftime('%d.%m.%Y')}\\n"
-        f"<b>Уроков:</b> {len(lessons)}\\n\\n"
+        f"<b>Дата:</b> {schedule_date.strftime('%d.%m.%Y')}\n"
+        f"<b>Уроков:</b> {len(lessons)}\\n\n"
     )
     for lesson in lessons:
         preview += (
             f"• {lesson['start']}–{lesson['end']}  "
-            f"<b>{html.escape(lesson['subject'])}</b>\\n"
+            f"<b>{html.escape(lesson['subject'])}</b>\n"
         )
         details = []
         if lesson["teacher"]:
@@ -347,8 +347,8 @@ async def handle_schedule(message: types.Message):
         if lesson["room"]:
             details.append(f"каб. {html.escape(lesson['room'])}")
         if details:
-            preview += f"  {' · '.join(details)}\\n"
-        preview += "\\n"
+            preview += f"  {' · '.join(details)}\n"
+        preview += "\n"
 
     token = await get_feed_token(message.from_user.id)
     url = f"{PUBLIC_BASE_URL}/calendar/{token}.ics"
