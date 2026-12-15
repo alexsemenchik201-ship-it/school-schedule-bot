@@ -766,6 +766,10 @@ async def reserve_photo_quota(user_id: int, request_id: str, photo_count: int):
     created_at = now.isoformat()
     async with aiosqlite.connect(DATABASE_PATH) as db:
         await db.execute("BEGIN IMMEDIATE")
+        await db.execute(
+            "DELETE FROM photo_usage WHERE user_id = ? AND created_at <= ?",
+            (user_id, cutoff),
+        )
         cursor = await db.execute(
             "SELECT COUNT(*) FROM photo_usage WHERE user_id = ? AND created_at > ?",
             (user_id, cutoff),
@@ -828,8 +832,8 @@ async def handle_recognized_photo_batch(message: types.Message, photos: list, ca
         remaining_seconds = 24 * 60 * 60
         async with aiosqlite.connect(DATABASE_PATH) as db:
             cursor = await db.execute(
-                "SELECT MIN(created_at) FROM photo_usage WHERE user_id = ?",
-                (message.from_user.id,),
+                "SELECT MIN(created_at) FROM photo_usage WHERE user_id = ? AND created_at > ?",
+                (message.from_user.id, (datetime.now(timezone.utc) - timedelta(hours=24)).isoformat()),
             )
             oldest = (await cursor.fetchone())[0]
         if oldest:
