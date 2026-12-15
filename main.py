@@ -146,12 +146,12 @@ def parse_schedule(text: str):
 
 def parse_week_schedule(text: str):
     """Parse weekly school timetable; import weekdays Monday-Friday only."""
-    header = re.search(r"Неделя:\\s*(\\d{1,2})\\.(\\d{1,2})\\s*[—–-]\\s*(\\d{1,2})\\.(\\d{1,2})\\.(\\d{4})", text, re.IGNORECASE)
+    header = re.search(r"Неделя:\s*(\d{1,2})\.(\d{1,2})\s*[—–-]\s*(\d{1,2})\.(\d{1,2})\.(\d{4})", text, re.IGNORECASE)
     if not header:
         return None, {}
     week_start = date(int(header.group(5)), int(header.group(2)), int(header.group(1)))
-    day_pattern = re.compile(r"^\\s*(ПН|ВТ|СР|ЧТ|ПТ|СБ)\\s+(\\d{1,2})\\.(\\d{1,2})\\s*[—–-](.*)$", re.IGNORECASE)
-    lesson_pattern = re.compile(r"^\\s*\\d+\\.\\s*(\\d{1,2}):(\\d{2})\\s+(.+?)\\s*$")
+    day_pattern = re.compile(r"^\s*(ПН|ВТ|СР|ЧТ|ПТ|СБ)\s+(\d{1,2})\.(\d{1,2})\s*[—–-](.*)$", re.IGNORECASE)
+    lesson_pattern = re.compile(r"^\s*\d+\.\s*(\d{1,2}):(\d{2})\s+(.+?)\s*$")
     day_codes = {"ПН": 0, "ВТ": 1, "СР": 2, "ЧТ": 3, "ПТ": 4, "СБ": 5}
     parsed = {}
     current_date = None
@@ -197,7 +197,7 @@ def parse_week_schedule(text: str):
         except ValueError:
             continue
         subject = lm.group(3).strip()
-        room_match = re.search(r"\\(([^()]*)\\)\\s*$", subject)
+        room_match = re.search(r"\(([^()]*)\)\s*$", subject)
         room = room_match.group(1).strip() if room_match else ""
         if room_match:
             subject = subject[:room_match.start()].strip()
@@ -439,7 +439,7 @@ def confirmation_keyboard(schedule_date: date):
 
 @dp.message(F.text)
 async def handle_schedule(message: types.Message):
-    if re.search(r"Неделя:\\s*\\d{1,2}\\.\\d{1,2}", message.text, re.IGNORECASE):
+    if re.search(r"Неделя:\s*\d{1,2}\.\d{1,2}", message.text, re.IGNORECASE):
         week_start, week_schedules = parse_week_schedule(message.text)
         if not week_start or not week_schedules:
             await message.answer("Не удалось распознать расписание недели. Проверь заголовок и строки дней.")
@@ -448,13 +448,13 @@ async def handle_schedule(message: types.Message):
         preview = ["<b>Проверь расписание на неделю (понедельник–пятница):</b>"]
         total = 0
         for day_date, lessons in sorted(week_schedules.items()):
-            preview.append(f"\\n<b>{day_date.strftime('%d.%m.%Y')} — {len(lessons)} событий</b>")
+            preview.append(f"\n<b>{day_date.strftime('%d.%m.%Y')} — {len(lessons)} событий</b>")
             for lesson in lessons:
                 preview.append(f"• {lesson['start']}–{lesson['end']}  {html.escape(lesson['subject'])}" +
                                (f" (каб. {html.escape(lesson['room'])})" if lesson.get('room') else ""))
                 total += 1
-        preview.append(f"\\nВсего событий: {total}. Суббота не добавляется.\\nУроки по 40 минут, дистант — 08:00–12:00.")
-        await message.answer("\\n".join(preview), parse_mode=ParseMode.HTML,
+        preview.append(f"\nВсего событий: {total}. Суббота не добавляется.\nУроки по 40 минут, дистант — 08:00–12:00.")
+        await message.answer("\n".join(preview), parse_mode=ParseMode.HTML,
                              reply_markup=week_confirmation_keyboard(week_start))
         return
 
