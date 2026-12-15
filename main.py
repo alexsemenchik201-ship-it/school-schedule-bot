@@ -916,7 +916,7 @@ async def cancel_schedule_clarification(callback: CallbackQuery):
         await callback.message.edit_text("❌ Добавление расписания отменено.")
 
 
-async def process_recognized_photo_batch(message: types.Message, photos: list, caption: str = "", status=None):
+async def process_recognized_photo_batch(message: types.Message, photos: list, caption: str = "", status=None, request_id: str = ""):
     if len(photos) > MAX_ALBUM_PHOTOS:
         await message.answer(f"Можно отправить не больше {MAX_ALBUM_PHOTOS} фотографий за раз.")
         return
@@ -975,7 +975,7 @@ async def process_recognized_photo_batch(message: types.Message, photos: list, c
             return
         days, missing = validate_recognized_days(data)
         if missing:
-            await release_photo_quota_for_user_request(message.from_user.id)
+            await release_photo_quota(request_id) if request_id else None
             await grant_free_photo_retry(message.from_user.id)
             await status.edit_text(
                 "⚠️ Не хватает точных данных, поэтому я пока не добавил расписание.\n\n"
@@ -1056,16 +1056,6 @@ async def clear_free_photo_retry(user_id: int):
 async def release_photo_quota(request_id: str):
     async with aiosqlite.connect(DATABASE_PATH) as db:
         await db.execute("DELETE FROM photo_usage WHERE request_id = ?", (request_id,))
-        await db.commit()
-
-
-async def release_photo_quota_for_user_request(user_id: int):
-    # Failed/unclear recognition should not consume the rolling photo allowance.
-    async with aiosqlite.connect(DATABASE_PATH) as db:
-        await db.execute(
-            "DELETE FROM photo_usage WHERE user_id = ? AND created_at >= ?",
-            (user_id, (datetime.now(timezone.utc) - timedelta(minutes=30)).isoformat()),
-        )
         await db.commit()
 
 
@@ -1190,7 +1180,7 @@ async def photo_queue_worker():
                 )
                 await db.commit()
             await process_recognized_photo_batch(
-                item["message"], item["photos"], item["caption"], item["status"]
+                item["message"], item["photos"], item["caption"], item["status"], item["request_id"]
             )
             async with aiosqlite.connect(DATABASE_PATH) as db:
                 await db.execute("DELETE FROM photo_queue WHERE request_id = ?", (item["request_id"],))
