@@ -17,7 +17,7 @@ from aiogram import Bot, Dispatcher, F, types
 from aiogram.types import CallbackQuery
 from aiogram.enums import ParseMode
 from aiogram.filters import Command, CommandStart
-from aiogram.types import BufferedInputFile, InlineKeyboardButton, InlineKeyboardMarkup
+from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
@@ -306,6 +306,12 @@ async def init_db():
                 PRIMARY KEY (user_id, schedule_date)
             )
         """)
+        await db.execute("""
+            CREATE TABLE IF NOT EXISTS onboarding (
+                user_id INTEGER PRIMARY KEY,
+                completed_at TEXT NOT NULL
+            )
+        """)
         await db.commit()
 
 
@@ -399,12 +405,65 @@ def subscription_keyboard(url: str):
 
 @dp.message(CommandStart())
 async def cmd_start(message: types.Message):
+    user_id = message.from_user.id
+    async with aiosqlite.connect(DATABASE_PATH) as db:
+        cursor = await db.execute(
+            "SELECT 1 FROM onboarding WHERE user_id = ?", (user_id,)
+        )
+        already_seen = await cursor.fetchone()
+        if not already_seen:
+            await db.execute(
+                "INSERT INTO onboarding (user_id, completed_at) VALUES (?, ?)",
+                (user_id, datetime.now(timezone.utc).isoformat()),
+            )
+            await db.commit()
+
+    if already_seen:
+        await message.answer(
+            "С возвращением! 😊\n\n"
+            "Пришли новое расписание, чтобы добавить его в календарь.\n"
+            "/subscribe — получить свою постоянную ссылку на календарь.\n"
+            "/help — посмотреть инструкцию."
+        )
+        return
+
     await message.answer(
-        "Привет! Я превращаю школьное расписание в календарь iPhone.\n\n"
-        "1. Пришли текст расписания с датой и временем уроков.\n"
-        "2. Я сохраню его в твоём личном календаре и пришлю файл .ics.\n"
-        "3. Команда /subscribe покажет ссылку для автоматической подписки.\n\n"
-        "Расписания разных пользователей хранятся отдельно."
+        "👋 <b>Добро пожаловать в школьный календарь!</b>\n\n"
+        "Я помогу перенести расписание уроков в календарь iPhone. "
+        "У каждого пользователя свой отдельный календарь и постоянная ссылка.\n\n"
+        "<b>Как пользоваться:</b>\n"
+        "1️⃣ <b>Отправь расписание.</b> Перешли сюда сообщение с расписанием на один день "
+        "или на неделю. В сообщении должны быть даты и время уроков.\n"
+        "2️⃣ <b>Проверь распознанные уроки.</b> Я покажу предварительный просмотр. "
+        "Если всё верно, нажми «Подтвердить». Если есть ошибка — отмени и отправь исправленный текст.\n"
+        "3️⃣ <b>Подключи календарь.</b> После подтверждения нажми кнопку подписки "
+        "или отправь команду /subscribe.\n"
+        "4️⃣ <b>Добавь подписку на iPhone.</b> Открой ссылку на iPhone и подтверди "
+        "добавление календаря, если iOS предложит это. Если открылось не то приложение: "
+        "Настройки → Приложения → Календарь → Учётные записи календарей → "
+        "Добавить учётную запись → Другое → Добавить подписной календарь, "
+        "затем вставь свою ссылку.\n\n"
+        "<b>Важно:</b> ссылка личная — не пересылай её другим. Она не меняется "
+        "при обновлении расписания. Новые подтверждённые события появятся в календаре "
+        "после очередного обновления подписки Apple Calendar.\n\n"
+        "<b>Команды:</b>\n"
+        "/start — начать работу\n"
+        "/subscribe — получить свою ссылку на календарь\n"
+        "/help — открыть эту инструкцию"
+    , parse_mode=ParseMode.HTML)
+
+
+@dp.message(Command("help"))
+async def cmd_help(message: types.Message):
+    await message.answer(
+        "📘 <b>Инструкция</b>\n\n"
+        "• Отправь сообщение с расписанием на день или неделю.\n"
+        "• Проверь предварительный просмотр.\n"
+        "• Нажми «Подтвердить», чтобы сохранить уроки.\n"
+        "• Отправь /subscribe и добавь персональную ссылку в Apple Calendar.\n\n"
+        "Ссылка постоянная и предназначена только для твоего профиля. "
+        "Новые события появляются после обновления подписки календаря.",
+        parse_mode=ParseMode.HTML,
     )
 
 
@@ -584,9 +643,7 @@ async def confirm_week(callback: CallbackQuery):
             "Apple Calendar обновит подписку автоматически при следующем обновлении.",
             reply_markup=subscription_keyboard(url),
         )
-        all_schedules = await get_user_schedules(callback.from_user.id)
-        file = BufferedInputFile(create_ics(all_schedules), filename="raspisanie_nedelya.ics")
-        await callback.message.answer_document(file, caption="Резервная копия календаря — все подтверждённые дни.")
+
 
 
 @dp.callback_query(F.data.startswith("cancelweek:"))
@@ -659,17 +716,6 @@ async def confirm_schedule(callback: CallbackQuery):
             reply_markup=subscription_keyboard(url),
         )
 
-    all_schedules = await get_user_schedules(callback.from_user.id)
-    ics_data = create_ics(all_schedules)
-    file = BufferedInputFile(
-        ics_data,
-        filename=f"raspisanie_{schedule_date.strftime('%d_%m_%Y')}.ics",
-    )
-    if callback.message:
-        await callback.message.answer_document(
-            file,
-            caption="Резервная копия календаря .ics — все подтверждённые дни.",
-        )
 
 
 @dp.callback_query(F.data.startswith("cancel:"))
