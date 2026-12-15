@@ -883,7 +883,7 @@ async def restore_photo_queue():
 
     for row in rows:
         request_id, user_id, chat_id, status_message_id, file_ids_json, sizes_json, caption, expires_at, previous_status = row
-        if datetime.fromisoformat(expires_at) <= now:
+        if previous_status != "processing" and datetime.fromisoformat(expires_at) <= now:
             try:
                 await bot.send_message(
                     chat_id,
