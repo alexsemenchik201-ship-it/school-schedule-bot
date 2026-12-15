@@ -67,9 +67,13 @@ def parse_schedule(text: str):
     lessons = []
     lines = text.splitlines()
     i = 0
+    time_pattern = re.compile(
+        r"(?<!\d)(\d{1,2}):(\d{2})\s*[–—-]\s*(\d{1,2}):(\d{2})(?!\d)"
+    )
+
     while i < len(lines):
         line = lines[i].strip()
-        match = re.search(r"(\d{1,2}):(\d{2})\s*[–-]\s*(\d{1,2}):(\d{2})", line)
+        match = time_pattern.search(line)
         if not match:
             i += 1
             continue
@@ -85,37 +89,58 @@ def parse_schedule(text: str):
             i += 1
             continue
 
-        after_time = line[match.end():].strip()
-        after_time = re.sub(r"[^\w\sа-яА-ЯёЁ·.\-№]", " ", after_time).strip()
-        subject, room, teacher = after_time, "", ""
+        # Some timetable feeds put the subject and teacher on following lines.
+        subject_line = line[match.end():].strip()
+        subject_line = re.sub(r"^[\W_]+", "", subject_line, flags=re.UNICODE).strip()
+        if not subject_line:
+            j = i + 1
+            while j < len(lines) and not lines[j].strip():
+                j += 1
+            if j < len(lines) and not time_pattern.search(lines[j]):
+                subject_line = lines[j].strip()
+                i = j
 
+        subject_line = re.sub(r"^[^\wА-Яа-яЁё]+", "", subject_line).strip()
+        subject_line = re.sub(r"^\d+\s*(?:-й|й|ый)?\s*урок\s*[·.]?\s*", "", subject_line, flags=re.IGNORECASE)
+        subject_line = re.sub(r"\s+", " ", subject_line).strip()
+
+        room = ""
         room_match = re.search(
-            r"(.+?)\s*[·.]\s*каб\.?\s*(\S+)", after_time, re.IGNORECASE
+            r"(.+?)\s*[·.]?\s*каб\.?\s*(\S+)", subject_line, re.IGNORECASE
         )
         if room_match:
-            subject = room_match.group(1).strip()
+            subject_line = room_match.group(1).strip()
             room = room_match.group(2).strip().rstrip(".")
 
-        if i + 1 < len(lines):
-            next_line = lines[i + 1].strip()
-            if re.search(r"[А-ЯЁ][а-яё]+\s+[А-ЯЁ]\.[А-ЯЁ]\.?", next_line):
-                teacher = next_line
-                i += 1
+        teacher = ""
+        j = i + 1
+        while j < len(lines) and not lines[j].strip():
+            j += 1
+        if j < len(lines) and not time_pattern.search(lines[j]):
+            candidate = lines[j].strip()
+            candidate = re.sub(r"^[^\wА-Яа-яЁё]+", "", candidate).strip()
+            # Teacher lines commonly contain initials and/or a classroom marker.
+            if re.search(r"[А-ЯЁ]\.\s*[А-ЯЁ]\.", candidate) or re.search(
+                r"\bкаб\.?\s*\d+", candidate, re.IGNORECASE
+            ):
+                teacher = candidate
+                teacher_room = re.search(r"\bкаб\.?\s*(\S+)", teacher, re.IGNORECASE)
+                if teacher_room and not room:
+                    room = teacher_room.group(1).rstrip(".")
+                teacher = re.sub(r"\s*[·.]?\s*каб\.?\s*\S+", "", teacher, flags=re.IGNORECASE).strip()
+                i = j
 
-        subject = re.sub(r"\s+", " ", subject).strip()
-        subject = re.sub(r"^\d+\s*", "", subject)
-        if len(subject) > 1:
+        if len(subject_line) > 1:
             lessons.append({
                 "start": start_time.strftime("%H:%M"),
                 "end": end_time.strftime("%H:%M"),
-                "subject": subject,
+                "subject": subject_line,
                 "teacher": teacher,
                 "room": room,
             })
         i += 1
 
     return schedule_date, lessons
-
 
 def ics_escape(value: str) -> str:
     value = str(value or "")
