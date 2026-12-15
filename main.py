@@ -671,7 +671,10 @@ async def recognize_schedule_images(images: list, caption: str = ""):
                 },
                 json={
                     "model": GROQ_MODEL,
-                    "messages": [\n                        {"role": "system", "content": system_prompt},\n                        {"role": "user", "content": content},\n                    ],
+                    "messages": [
+                        {"role": "system", "content": system_prompt},
+                        {"role": "user", "content": content},
+                    ],
                     "temperature": 0.1,
                     "max_completion_tokens": 8192,
                     "response_format": {"type": "json_object"},
