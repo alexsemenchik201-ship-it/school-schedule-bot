@@ -6,7 +6,7 @@ from aiogram.filters import CommandStart
 from aiogram.types import BufferedInputFile
 from aiogram.enums import ParseMode
 
-BOT_TOKEN = "9002275236:AAHORyBxoXedM-i3bxRCQkDg5lTGT-vth6Y"
+BOT_TOKEN = "9002275236:AAHWAFfyZRpwPeRAReveAcuJtxuxMDGCR4I"
 
 logging.basicConfig(level=logging.INFO)
 bot = Bot(token=BOT_TOKEN)
