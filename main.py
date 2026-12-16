@@ -828,16 +828,7 @@ def subscription_keyboard(url: str):
 
 @dp.message(F.text == "🏠 Главное меню")
 async def handle_main_menu_button(message: types.Message):
-    async with database_connection() as db:
-        cursor = await db.execute("SELECT 1 FROM onboarding WHERE user_id = ?", (message.from_user.id,))
-        already_seen = await cursor.fetchone()
-    if not already_seen:
-        await message.answer(
-            "👋 Добро пожаловать! Отправь фото расписания или текстовое расписание, "
-            "а я помогу добавить уроки в твой календарь.",
-            reply_markup=main_menu_reply_keyboard(),
-        )
-    await show_cabinet(message)
+    await show_main_menu(message)
 
 @dp.message(CommandStart())
 async def cmd_start(message: types.Message):
@@ -2906,6 +2897,7 @@ def dashboard_keyboard():
         [InlineKeyboardButton(text="✏️ Редактировать расписание", callback_data="cabinet:edit")],
         [InlineKeyboardButton(text="🕘 История и восстановление", callback_data="cabinet:history")],
         [InlineKeyboardButton(text="⚙️ Настройки", callback_data="cabinet:settings")],
+        [InlineKeyboardButton(text="👤 Личный кабинет", callback_data="cabinet:open")],
     ])
 
 
@@ -2924,6 +2916,17 @@ async def save_history_snapshot(db, user_id: int, schedule_date: str, lessons_js
         "INSERT INTO schedule_history (user_id, schedule_date, lessons_json, created_at) VALUES (?, ?, ?, ?)",
         (user_id, schedule_date, lessons_json, datetime.now(timezone.utc).isoformat()),
     )
+
+
+async def show_main_menu(message: types.Message):
+    await message.answer(
+        "🏠 <b>Главное меню</b>\n\n"
+        "Отправь фото или текст расписания, чтобы добавить уроки в календарь.\n\n"
+        "Выбери нужный раздел:",
+        parse_mode=ParseMode.HTML,
+        reply_markup=main_menu_reply_keyboard(),
+    )
+    await message.answer("Разделы бота:", reply_markup=dashboard_keyboard())
 
 
 async def show_cabinet(message: types.Message):
@@ -3080,7 +3083,7 @@ async def handle_edit_text(message: types.Message) -> bool:
 
 @dp.message(Command("menu"))
 async def cmd_menu(message: types.Message):
-    await show_cabinet(message)
+    await show_main_menu(message)
 
 
 @dp.message(Command("cabinet"))
@@ -3111,6 +3114,12 @@ async def cmd_schedule(message: types.Message):
 @dp.message(Command("edit"))
 async def cmd_edit(message: types.Message):
     await show_edit_dates(message, message.from_user.id)
+
+
+@dp.callback_query(F.data == "cabinet:open")
+async def cabinet_open_callback(callback: CallbackQuery):
+    await callback.answer()
+    await show_cabinet(callback.message)
 
 
 @dp.callback_query(F.data == "cabinet:view")
