@@ -1483,7 +1483,7 @@ async def process_recognized_photo_batch(message: types.Message, photos: list, c
         await clear_free_photo_retry(message.from_user.id)
         await show_recognized_schedule(message.from_user.id, days, status)
     except Exception as exc:
-        if isinstance(exc, RuntimeError) and ("фото покрупнее" in str(exc).lower() or "более чёт" in str(exc).lower()):
+        if isinstance(exc, RuntimeError) and ("фото покрупнее" in str(exc).lower() or "более чёт" in str(exc).lower() or "подготовить фотографию" in str(exc).lower()):
             await release_photo_quota(request_id) if request_id else None
             await grant_free_photo_retry(message.from_user.id)
         logger.warning("Photo schedule processing failed: %s", type(exc).__name__)
@@ -1491,7 +1491,7 @@ async def process_recognized_photo_batch(message: types.Message, photos: list, c
         try:
             await status.edit_text(
                 html.escape(text),
-                reply_markup=photo_retry_keyboard(request_id) if request_id and isinstance(exc, RuntimeError) and ("фото покрупнее" in str(exc).lower() or "более чёт" in str(exc).lower()) else None,
+                reply_markup=photo_retry_keyboard(request_id) if request_id and isinstance(exc, RuntimeError) and ("фото покрупнее" in str(exc).lower() or "более чёт" in str(exc).lower() or "подготовить фотографию" in str(exc).lower()) else None,
             )
         except Exception:
             await message.answer(html.escape(text))
