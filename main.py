@@ -531,6 +531,20 @@ async def init_db():
             )
         """)
         await db.execute("""
+            CREATE TABLE IF NOT EXISTS timetable_period_clarifications (
+                user_id INTEGER PRIMARY KEY,
+                weekdays_json TEXT NOT NULL,
+                phase TEXT NOT NULL,
+                expires_at TEXT NOT NULL
+            )
+        """)
+        await db.execute("""
+            CREATE TABLE IF NOT EXISTS pending_period_imports (
+                token TEXT PRIMARY KEY, user_id INTEGER NOT NULL,
+                schedules_json TEXT NOT NULL, expires_at TEXT NOT NULL
+            )
+        """)
+        await db.execute("""
             CREATE TABLE IF NOT EXISTS photo_queue (
                 request_id TEXT PRIMARY KEY,
                 user_id INTEGER NOT NULL,
@@ -1517,9 +1531,9 @@ async def recognize_schedule_images(images: list, caption: str = ""):
         "Используй clarification только для выбора между реально видимыми вариантами. "
         "Если проблема не решается выбором из вариантов (например, дата или время не читаются), "
         "оставь clarification null и объясни это в missing_info. "
-        "Не выдумывай даты, время, предметы и кабинеты. Если дата не указана и её нельзя "
-        "однозначно вывести из подписи пользователя, date оставь пустой строкой и добавь "
-        "в missing_info текст 'Нужна дата или диапазон дат'. Для урока без чёткого времени "
+        "Не выдумывай даты, время, предметы и кабинеты. Если расписание оформлено как "
+        "шаблон по дням недели без календарных дат, верни каждый день с weekday и date "
+        "пустой строкой и НЕ добавляй отсутствие дат в missing_info. Для урока без чёткого времени "
         "или предмета не угадывай: добавь краткое описание проблемы в missing_info. "
         "Если указано только время начала, не придумывай время окончания — добавь проблему "
         "в missing_info. Для каждого сомнительного или частично неразборчивого поля добавь "
@@ -2181,6 +2195,55 @@ async def process_recognized_photo_batch(message: types.Message, photos: list, c
                 await clear_free_photo_retry(message.from_user.id)
                 await ask_next_field_clarification(message.from_user.id, clarification_id, status)
                 return
+        raw_days = data.get("days") if isinstance(data.get("days"), list) else []
+        weekday_map = {"пн": 0, "понедельник": 0, "вт": 1, "вторник": 1,
+                       "ср": 2, "среда": 2, "чт": 3, "четверг": 3, "пт": 4, "пятница": 4}
+        has_dates = any(str(x.get("date", "")).strip() for x in raw_days if isinstance(x, dict))
+        if raw_days and not has_dates and not (data.get("missing_info") or []):
+            template, errors = {}, []
+            for item in raw_days:
+                if not isinstance(item, dict):
+                    continue
+                wd = weekday_map.get(str(item.get("weekday", "")).strip().casefold())
+                if wd is None:
+                    errors.append("Не удалось определить день недели.")
+                    continue
+                fake = date(2026, 1, 5) + timedelta(days=wd)
+                checked, problems = validate_recognized_days({
+                    "days": [{**item, "date": fake.isoformat(), "weekday": ("ПН","ВТ","СР","ЧТ","ПТ")[wd]}],
+                    "missing_info": [],
+                })
+                if problems or not checked:
+                    errors.extend(problems or ["Не удалось прочитать уроки дня."])
+                else:
+                    template[str(wd)] = next(iter(checked.values()))
+            if template and not errors:
+                now = datetime.now(timezone.utc)
+                async with database_connection() as db:
+                    await db.execute(
+                        "INSERT INTO timetable_period_clarifications(user_id,weekdays_json,phase,expires_at) "
+                        "VALUES(?,?, 'choose_mode', ?) ON CONFLICT(user_id) DO UPDATE SET "
+                        "weekdays_json=excluded.weekdays_json,phase='choose_mode',expires_at=excluded.expires_at",
+                        (message.from_user.id, json.dumps(template, ensure_ascii=False),
+                         (now + timedelta(hours=2)).isoformat()),
+                    )
+                    await db.commit()
+                await clear_free_photo_retry(message.from_user.id)
+                kb = InlineKeyboardMarkup(inline_keyboard=[
+                    [InlineKeyboardButton(text="📅 Только на одну неделю", callback_data="periodmode:once")],
+                    [InlineKeyboardButton(text="🔁 Повторяется каждую неделю", callback_data="periodmode:repeat")],
+                    [InlineKeyboardButton(text="❌ Отменить", callback_data="periodmode:cancel")],
+                ])
+                await status.edit_text(
+                    "✅ Я распознал расписание по дням недели. Оно действует только на одну неделю "
+                    "или повторяется каждую неделю?", reply_markup=kb)
+                return
+            if errors:
+                await release_photo_quota(request_id) if request_id else None
+                await grant_free_photo_retry(message.from_user.id)
+                await status.edit_text("⚠️ Не удалось точно прочитать расписание:\\n" +
+                    "\\n".join("• " + html.escape(x) for x in errors[:5]))
+                return
         days, missing = validate_recognized_days(data)
         if missing:
             await release_photo_quota(request_id) if request_id else None
@@ -2609,9 +2672,159 @@ async def handle_schedule_photo(message: types.Message):
         return
     await handle_recognized_photo_batch(message, [message.photo[-1]], (message.caption or "")[:MAX_PHOTO_CAPTION_CHARS])
 
+async def receive_period_date_answer(message: types.Message) -> bool:
+    if not message.from_user or not message.text:
+        return False
+    uid = message.from_user.id
+    async with database_connection() as db:
+        cur = await db.execute("SELECT weekdays_json,phase,expires_at FROM timetable_period_clarifications WHERE user_id=?", (uid,))
+        row = await cur.fetchone()
+    if not row:
+        return False
+    raw, phase, expires = row
+    if datetime.fromisoformat(expires) <= datetime.now(timezone.utc):
+        async with database_connection() as db:
+            await db.execute("DELETE FROM timetable_period_clarifications WHERE user_id=?", (uid,))
+            await db.commit()
+        await message.answer("⌛ Уточнение истекло. Отправь фото расписания ещё раз.")
+        return True
+    if phase not in {"await_once_date", "await_repeat_dates"}:
+        return False
+    found = re.findall(r"\\d{1,2}[./]\\d{1,2}[./]\\d{4}", message.text)
+    dates = [parse_date(x) for x in found[:2]]
+    dates = [x for x in dates if x]
+    needed = 1 if phase == "await_once_date" else 2
+    if len(dates) != needed:
+        await message.answer("Укажи дату понедельника ДД.ММ.ГГГГ." if needed == 1 else
+            "Укажи начало и конец периода через дефис, например 01.09.2026–30.09.2026.")
+        return True
+    if needed == 1:
+        start = dates[0]
+        if start.weekday() != 0:
+            await message.answer("Для одной недели нужна дата понедельника.")
+            return True
+        end = start + timedelta(days=4)
+    else:
+        start, end = dates
+        if end < start or (end-start).days > 90:
+            await message.answer("Проверь диапазон: конечная дата должна быть позже начальной, максимум 90 дней.")
+            return True
+    template = json.loads(raw)
+    generated, current = {}, start
+    while current <= end:
+        if current.weekday() <= 4 and str(current.weekday()) in template:
+            generated[current.isoformat()] = template[str(current.weekday())]
+        current += timedelta(days=1)
+    if not generated:
+        await message.answer("В этом периоде нет дней из распознанного расписания.")
+        return True
+    token = secrets.token_hex(8)
+    async with database_connection() as db:
+        await db.execute("INSERT INTO pending_period_imports(token,user_id,schedules_json,expires_at) VALUES(?,?,?,?)",
+            (token, uid, json.dumps(generated, ensure_ascii=False),
+             (datetime.now(timezone.utc)+timedelta(hours=2)).isoformat()))
+        await db.execute("DELETE FROM timetable_period_clarifications WHERE user_id=?", (uid,))
+        await db.commit()
+    total = sum(len(v) for v in generated.values())
+    lines = ["<b>Проверь расписание:</b>", f"Период: {start:%d.%m.%Y}–{end:%d.%m.%Y}",
+             f"Учебных дней: {len(generated)} · уроков: {total}", ""]
+    for key, lessons in list(sorted(generated.items()))[:15]:
+        day = date.fromisoformat(key)
+        lines.append(f"<b>{day:%d.%m.%Y} ({('ПН','ВТ','СР','ЧТ','ПТ')[day.weekday()]})</b>")
+        lines.extend(f"• {x['start']}–{x['end']} {html.escape(x['subject'])}" for x in lessons)
+    if len(generated) > 15:
+        lines.append(f"… и ещё {len(generated)-15} дней.")
+    kb = InlineKeyboardMarkup(inline_keyboard=[[
+        InlineKeyboardButton(text="✅ Подтвердить", callback_data=f"periodconfirm:{token}"),
+        InlineKeyboardButton(text="❌ Отменить", callback_data=f"periodcancel:{token}")]])
+    await message.answer("\\n".join(lines), parse_mode=ParseMode.HTML, reply_markup=kb)
+    return True
+
+
+@dp.callback_query(F.data.startswith("periodmode:"))
+async def choose_period_mode(callback: CallbackQuery):
+    mode = callback.data.split(":",1)[1]
+    if mode == "cancel":
+        async with database_connection() as db:
+            await db.execute("DELETE FROM timetable_period_clarifications WHERE user_id=?", (callback.from_user.id,))
+            await db.commit()
+        await callback.answer("Отменено.")
+        if callback.message: await callback.message.edit_text("❌ Добавление отменено.")
+        return
+    if mode not in {"once","repeat"}:
+        await callback.answer("Некорректный выбор.", show_alert=True)
+        return
+    phase = "await_once_date" if mode == "once" else "await_repeat_dates"
+    async with database_connection() as db:
+        cur = await db.execute("UPDATE timetable_period_clarifications SET phase=? WHERE user_id=? AND phase='choose_mode'",
+            (phase, callback.from_user.id))
+        await db.commit()
+    if not cur.rowcount:
+        await callback.answer("Запрос устарел.", show_alert=True)
+        return
+    await callback.answer()
+    if callback.message:
+        await callback.message.edit_text("📅 Укажи дату понедельника в формате ДД.ММ.ГГГГ." if mode=="once"
+            else "🔁 Укажи начало и конец периода через дефис, например 01.09.2026–30.09.2026.")
+
+
+@dp.callback_query(F.data.startswith("periodconfirm:"))
+async def confirm_period_import(callback: CallbackQuery):
+    token = callback.data.split(":",1)[1]
+    async with database_connection() as db:
+        await db.execute("BEGIN IMMEDIATE")
+        cur = await db.execute("SELECT schedules_json,expires_at FROM pending_period_imports WHERE token=? AND user_id=?",
+            (token, callback.from_user.id))
+        row = await cur.fetchone()
+        if not row or datetime.fromisoformat(row[1]) <= datetime.now(timezone.utc):
+            await db.execute("DELETE FROM pending_period_imports WHERE token=?", (token,))
+            await db.commit()
+            await callback.answer("Черновик истёк. Отправь фото ещё раз.", show_alert=True)
+            return
+        schedules = json.loads(row[0])
+        now = datetime.now(timezone.utc).isoformat()
+        changed = []
+        for key, lessons in schedules.items():
+            cur = await db.execute("SELECT lessons_json FROM schedules WHERE user_id=? AND schedule_date=?", (callback.from_user.id,key))
+            old = await cur.fetchone()
+            encoded = json.dumps(lessons, ensure_ascii=False)
+            if old and old[0] != encoded:
+                await save_history_snapshot(db, callback.from_user.id, key, old[0])
+                changed.append((key, old[0], lessons))
+            await db.execute("INSERT INTO schedules(user_id,schedule_date,lessons_json,updated_at) VALUES(?,?,?,?) "
+                "ON CONFLICT(user_id,schedule_date) DO UPDATE SET lessons_json=excluded.lessons_json,updated_at=excluded.updated_at",
+                (callback.from_user.id,key,encoded,now))
+        await db.execute("DELETE FROM pending_period_imports WHERE token=?", (token,))
+        await db.commit()
+    for key, old_json, lessons in changed:
+        await notify_schedule_change(callback.from_user.id,key,old_json,lessons)
+    feed = await get_feed_token(callback.from_user.id)
+    url = f"{PUBLIC_BASE_URL}/calendar/{feed}.ics"
+    await callback.answer("Расписание добавлено!")
+    if callback.message:
+        await callback.message.edit_reply_markup(reply_markup=None)
+        await callback.message.answer(f"✅ Добавлено учебных дней: {len(schedules)}. Календарь обновится автоматически.",
+            reply_markup=subscription_keyboard(url))
+
+
+@dp.callback_query(F.data.startswith("periodcancel:"))
+async def cancel_period_import(callback: CallbackQuery):
+    token = callback.data.split(":",1)[1]
+    async with database_connection() as db:
+        await db.execute("DELETE FROM pending_period_imports WHERE token=? AND user_id=?", (token,callback.from_user.id))
+        await db.commit()
+    await callback.answer("Отменено.")
+    if callback.message: await callback.message.edit_text("❌ Добавление расписания отменено.")
+
+
 @dp.message(F.text, ~F.text.startswith("/"))
 async def handle_schedule(message: types.Message):
     if await try_receive_field_clarification(message):
+        return
+    if await receive_period_date_answer(message):
+        return
+
+
         return
     async with database_connection() as db:
         cursor = await db.execute("SELECT 1 FROM support_sessions WHERE user_id = ?", (message.from_user.id,))
@@ -3391,7 +3604,7 @@ async def delete_data_confirm(callback: CallbackQuery):
             await callback.answer("Подтверждение уже использовано или устарело.", show_alert=True)
             return
         await db.execute("DELETE FROM delete_confirmations WHERE user_id = ?", (owner_id,))
-        for table in ("schedules", "pending_schedules", "photo_usage", "photo_clarifications", "photo_queue", "schedule_history", "edit_sessions", "free_photo_retries", "user_settings", "support_sessions", "photo_archive", "photo_field_clarifications", "calendar_link_rotations", "users", "onboarding"):
+        for table in ("schedules", "pending_schedules", "photo_usage", "photo_clarifications", "photo_queue", "schedule_history", "edit_sessions", "free_photo_retries", "user_settings", "support_sessions", "photo_archive", "photo_field_clarifications", "timetable_period_clarifications", "pending_period_imports", "calendar_link_rotations", "users", "onboarding"):
             await db.execute(f"DELETE FROM {table} WHERE user_id = ?", (owner_id,))
         await db.commit()
     await callback.answer("Данные удалены.")
