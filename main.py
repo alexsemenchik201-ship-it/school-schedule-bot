@@ -315,6 +315,13 @@ async def init_db():
             )
         """)
         await db.execute("""
+            CREATE TABLE IF NOT EXISTS delete_confirmations (
+                user_id INTEGER PRIMARY KEY,
+                token TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            )
+        """)
+        await db.execute("""
             CREATE TABLE IF NOT EXISTS photo_usage (
                 id TEXT PRIMARY KEY,
                 request_id TEXT NOT NULL,
@@ -504,7 +511,8 @@ async def cmd_start(message: types.Message):
             "С возвращением! 😊\n\n"
             "Пришли новое расписание, чтобы добавить его в календарь.\n"
             "/subscribe — получить свою постоянную ссылку на календарь.\n"
-            "/help — посмотреть инструкцию."
+            "/help — посмотреть инструкцию.",
+            reply_markup=dashboard_keyboard(),
         )
         return
 
@@ -531,7 +539,7 @@ async def cmd_start(message: types.Message):
         "/start — начать работу\n"
         "/subscribe — получить свою ссылку на календарь\n"
         "/help — открыть эту инструкцию"
-    , parse_mode=ParseMode.HTML)
+    , parse_mode=ParseMode.HTML, reply_markup=dashboard_keyboard())
 
 
 @dp.message(Command("help"))
@@ -550,6 +558,7 @@ async def cmd_help(message: types.Message):
         "только для твоего профиля — не пересылай её другим. "
         "Новые подтверждённые события появляются после обновления подписки календаря.\n\n"
         "<b>Дополнительные команды:</b>\n"
+        "/menu — главное меню\n"
         "/cabinet — личный кабинет\n"
         "/today — расписание на сегодня\n"
         "/tomorrow — расписание на завтра\n"
@@ -559,7 +568,8 @@ async def cmd_help(message: types.Message):
         "/queue — статус обработки фото\n"
         "/settings — настройки уведомлений\n"
         "/delete_data — удалить мои данные\n"
-        "/support — помощь",
+        "/support — помощь\n"
+        "/cancel — отменить обращение в поддержку",
         parse_mode=ParseMode.HTML,
     )
 
@@ -1900,8 +1910,14 @@ async def handle_edit_text(message: types.Message) -> bool:
         await db.execute("UPDATE schedules SET lessons_json = ?, updated_at = ? WHERE user_id = ? AND schedule_date = ?", (json.dumps(lessons, ensure_ascii=False), datetime.now(timezone.utc).isoformat(), user_id, day_key))
         await db.execute("DELETE FROM edit_sessions WHERE user_id = ?", (user_id,))
         await db.commit()
+    await notify_schedule_change(user_id, day_key, row[0], lessons)
     await message.answer("✅ Изменения сохранены. Подписка календаря обновится автоматически.")
     return True
+
+
+@dp.message(Command("menu"))
+async def cmd_menu(message: types.Message):
+    await show_cabinet(message)
 
 
 @dp.message(Command("cabinet"))
@@ -2025,6 +2041,7 @@ async def lesson_delete_callback(callback: CallbackQuery):
         removed = lessons.pop(index)
         await db.execute("UPDATE schedules SET lessons_json = ?, updated_at = ? WHERE user_id = ? AND schedule_date = ?", (json.dumps(lessons, ensure_ascii=False), datetime.now(timezone.utc).isoformat(), callback.from_user.id, day_key))
         await db.commit()
+    await notify_schedule_change(callback.from_user.id, day_key, row[0], lessons)
     await callback.answer("Урок удалён.")
     await callback.message.answer(f"🗑 Удалён: {html.escape(removed.get('subject',''))}. Календарь обновится автоматически.")
     await show_edit_day(callback.message, callback.from_user.id, day_key)
@@ -2063,6 +2080,7 @@ async def restore_history_callback(callback: CallbackQuery):
             await save_history_snapshot(db, callback.from_user.id, day_key, current[0])
         await db.execute("INSERT INTO schedules (user_id, schedule_date, lessons_json, updated_at) VALUES (?, ?, ?, ?) ON CONFLICT(user_id, schedule_date) DO UPDATE SET lessons_json=excluded.lessons_json, updated_at=excluded.updated_at", (callback.from_user.id, day_key, old_json, datetime.now(timezone.utc).isoformat()))
         await db.commit()
+    await notify_schedule_change(callback.from_user.id, day_key, current[0] if current else "[]", json.loads(old_json))
     await callback.answer("Версия восстановлена.")
     await callback.message.answer("✅ Предыдущая версия восстановлена. Календарь обновится автоматически.")
 
@@ -2144,24 +2162,73 @@ async def cmd_settings(message: types.Message):
 
 @dp.message(Command("delete_data"))
 async def cmd_delete_data(message: types.Message):
-    kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Да, удалить мои данные", callback_data="deletedata:confirm"), InlineKeyboardButton(text="Отмена", callback_data="deletedata:cancel")]])
+    user_id = message.from_user.id
+    token = secrets.token_hex(8)
+    async with aiosqlite.connect(DATABASE_PATH) as db:
+        await db.execute(
+            "INSERT INTO delete_confirmations (user_id, token, created_at) VALUES (?, ?, ?) "
+            "ON CONFLICT(user_id) DO UPDATE SET token=excluded.token, created_at=excluded.created_at",
+            (user_id, token, datetime.now(timezone.utc).isoformat()),
+        )
+        await db.commit()
+    kb = InlineKeyboardMarkup(inline_keyboard=[[
+        InlineKeyboardButton(text="Да, удалить мои данные", callback_data=f"deletedata:confirm:{user_id}:{token}"),
+        InlineKeyboardButton(text="Отмена", callback_data=f"deletedata:cancel:{user_id}:{token}"),
+    ]])
     await message.answer("⚠️ Это удалит расписание, историю, очередь и персональную ссылку календаря. Подтверди действие:", reply_markup=kb)
 
 
-@dp.callback_query(F.data == "deletedata:confirm")
+@dp.callback_query(F.data.startswith("deletedata:confirm:"))
 async def delete_data_confirm(callback: CallbackQuery):
+    try:
+        _, _, raw_user_id, token = callback.data.split(":")
+        owner_id = int(raw_user_id)
+    except (ValueError, AttributeError):
+        await callback.answer("Подтверждение некорректно.", show_alert=True)
+        return
+    if owner_id != callback.from_user.id:
+        await callback.answer("Это подтверждение принадлежит другому пользователю.", show_alert=True)
+        return
     async with aiosqlite.connect(DATABASE_PATH) as db:
+        await db.execute("BEGIN IMMEDIATE")
+        cursor = await db.execute(
+            "SELECT token FROM delete_confirmations WHERE user_id = ?",
+            (owner_id,),
+        )
+        row = await cursor.fetchone()
+        if not row or not secrets.compare_digest(row[0], token):
+            await callback.answer("Подтверждение уже использовано или устарело.", show_alert=True)
+            return
+        await db.execute("DELETE FROM delete_confirmations WHERE user_id = ?", (owner_id,))
         for table in ("schedules", "pending_schedules", "photo_usage", "photo_clarifications", "photo_queue", "schedule_history", "edit_sessions", "free_photo_retries", "user_settings", "support_sessions", "photo_archive", "users", "onboarding"):
-            await db.execute(f"DELETE FROM {table} WHERE user_id = ?", (callback.from_user.id,))
+            await db.execute(f"DELETE FROM {table} WHERE user_id = ?", (owner_id,))
         await db.commit()
     await callback.answer("Данные удалены.")
-    await callback.message.answer("🗑 Твои данные удалены. Чтобы начать заново, отправь /start.")
+    if callback.message:
+        await callback.message.edit_reply_markup(reply_markup=None)
+        await callback.message.answer("🗑 Твои данные удалены. Чтобы начать заново, отправь /start.")
 
 
-@dp.callback_query(F.data == "deletedata:cancel")
+@dp.callback_query(F.data.startswith("deletedata:cancel:"))
 async def delete_data_cancel(callback: CallbackQuery):
+    try:
+        _, _, raw_user_id, token = callback.data.split(":")
+        owner_id = int(raw_user_id)
+    except (ValueError, AttributeError):
+        await callback.answer("Отмена не распознана.", show_alert=True)
+        return
+    if owner_id != callback.from_user.id:
+        await callback.answer("Это подтверждение принадлежит другому пользователю.", show_alert=True)
+        return
+    async with aiosqlite.connect(DATABASE_PATH) as db:
+        await db.execute(
+            "DELETE FROM delete_confirmations WHERE user_id = ? AND token = ?",
+            (owner_id, token),
+        )
+        await db.commit()
     await callback.answer("Отменено.")
-    await callback.message.edit_text("Удаление данных отменено.")
+    if callback.message:
+        await callback.message.edit_text("Удаление данных отменено.")
 
 
 
