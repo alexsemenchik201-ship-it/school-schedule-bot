@@ -1542,12 +1542,25 @@ async def ask_next_field_clarification(user_id: int, clarification_id: str, mess
             await target.edit_text("⌛ Время уточнения истекло. Отправь фото расписания ещё раз.")
         return
     if index >= len(fields):
-        days = {date.fromisoformat(key): value for key, value in draft.items()}
+        draft_days = [
+            {"date": key, "weekday": date.fromisoformat(key).strftime("%a").upper(),
+             "lessons": lessons}
+            for key, lessons in draft.items()
+        ]
+        checked_days, validation_errors = validate_recognized_days(
+            {"days": draft_days, "missing_info": []}
+        )
         async with aiosqlite.connect(DATABASE_PATH) as db:
             await db.execute("DELETE FROM photo_field_clarifications WHERE clarification_id = ?", (clarification_id,))
             await db.commit()
-        target = message or await bot.send_message(user_id, "✅ Все неразборчивые поля уточнены. Проверь итоговое расписание.")
-        await show_recognized_schedule(user_id, days, target)
+        target = message or await bot.send_message(user_id, "✅ Все неразборчивые поля уточнены. Проверяю расписание.")
+        if validation_errors or not checked_days:
+            await target.answer(
+                "⚠️ После уточнения обнаружилась несогласованность. "
+                "Не сохраняю расписание — отправь более чёткое фото или проверь время уроков."
+            )
+            return
+        await show_recognized_schedule(user_id, checked_days, target)
         return
     item = fields[index]
     day = date.fromisoformat(item["date"]).strftime("%d.%m.%Y")
