@@ -629,7 +629,7 @@ async def cmd_start(message: types.Message):
         "/start — начать работу\n"
         "/subscribe — получить свою ссылку на календарь\n"
         "/help — открыть эту инструкцию"
-    , parse_mode=ParseMode.HTML, reply_markup=dashboard_keyboard())
+    , parse_mode=ParseMode.HTML, reply_markup=main_menu_reply_keyboard())
 
 
 @dp.message(Command("help"))
