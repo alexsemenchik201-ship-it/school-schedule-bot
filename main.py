@@ -1,5 +1,6 @@
 import asyncio
 import html
+import io
 import base64
 import hashlib
 import hmac
@@ -12,6 +13,7 @@ from datetime import date, datetime, time, timezone, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 
+from PIL import Image, ImageEnhance, ImageOps
 import aiosqlite
 from aiohttp import web
 from aiogram import Bot, Dispatcher, F, types
@@ -956,6 +958,38 @@ _photo_album_tasks = {}
 _photo_queue = asyncio.Queue()
 
 
+def prepare_image_for_ocr(raw: bytes) -> bytes:
+    """Normalize orientation, contrast and resolution without an extra AI request."""
+    try:
+        with Image.open(io.BytesIO(raw)) as source:
+            image = ImageOps.exif_transpose(source)
+            if image.mode in ("RGBA", "LA") or "transparency" in image.info:
+                rgba = image.convert("RGBA")
+                background = Image.new("RGB", rgba.size, "white")
+                background.paste(rgba, mask=rgba.getchannel("A"))
+                image = background
+            else:
+                image = image.convert("RGB")
+
+            max_edge = 2800
+            if max(image.size) > max_edge:
+                scale = max_edge / max(image.size)
+                new_size = (max(1, round(image.width * scale)), max(1, round(image.height * scale)))
+                image = image.resize(new_size, Image.Resampling.LANCZOS)
+
+            # Mild enhancement helps printed text while avoiding aggressive filters.
+            image = ImageOps.autocontrast(image, cutoff=0.5)
+            image = ImageEnhance.Contrast(image).enhance(1.08)
+            image = ImageEnhance.Sharpness(image).enhance(1.15)
+
+            output = io.BytesIO()
+            image.save(output, format="JPEG", quality=94, optimize=True)
+            return output.getvalue()
+    except Exception as exc:
+        logger.warning("Could not preprocess timetable image: %s", type(exc).__name__)
+        raise RuntimeError("Не удалось подготовить фотографию для распознавания. Попробуй отправить её ещё раз в формате JPG или PNG.") from exc
+
+
 async def recognize_schedule_images(images: list, caption: str = ""):
     """Send in-memory Telegram photos to Groq and return validated schedule JSON."""
     if not GROQ_API_KEY:
@@ -988,6 +1022,12 @@ async def recognize_schedule_images(images: list, caption: str = ""):
         "в missing_info. Для таблицы сопоставь каждый столбец правильному дню и дате. "
         "Если подпись содержит диапазон недели, используй его для дат дней недели. "
         "Не добавляй субботу и воскресенье. Учитывай только уроки, явно видимые на фото. "
+        "Если отправлено несколько фотографий, рассматривай их совместно как части одного запроса. "
+        "Объединяй сведения только если они явно относятся к одному классу и периоду; не теряй строки и столбцы, "
+        "но не смешивай разные классы, группы или недели. Если фрагмент таблицы обрезан и связь ячейки с днём "
+        "или временем неясна, не угадывай — добавь это в missing_info. Проверяй соответствие каждой ячейки "
+        "своему дню, времени и предмету. Если хотя бы одно обязательное поле урока неразборчиво, "
+        "не заполняй его догадкой и укажи, что именно нужно уточнить. "
         "Все даты возвращай в ISO YYYY-MM-DD. Для каждого дня укажи weekday как ПН, ВТ, СР, ЧТ или ПТ "
         "по заголовку таблицы; если заголовок не виден, оставь weekday пустым. Не выводи день недели из догадки. "
         "Время в 24-часовом формате HH:MM. Пустые teacher и room допустимы. "
@@ -1383,7 +1423,7 @@ async def process_recognized_photo_batch(message: types.Message, photos: list, c
             raw = stream.getvalue() if hasattr(stream, "getvalue") else stream.read()
             if len(raw) > MAX_PHOTO_BYTES:
                 raise RuntimeError("Одна из фотографий слишком большая. Лимит — 8 МБ.")
-            image_bytes.append(raw)
+            image_bytes.append(prepare_image_for_ocr(raw))
         data = await recognize_schedule_images(image_bytes, caption)
         clarification = data.get("clarification")
         if isinstance(clarification, dict):
