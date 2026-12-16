@@ -1,5 +1,6 @@
 import asyncio
 import html
+from contextlib import asynccontextmanager
 import io
 import base64
 import hashlib
@@ -344,7 +345,7 @@ ADMIN_ROLES = {
 
 
 async def get_admin_role(user_id: int):
-    async with aiosqlite.connect(DATABASE_PATH) as db:
+    async with database_connection() as db:
         cursor = await db.execute(
             "SELECT role FROM admin_users WHERE user_id = ?", (user_id,)
         )
@@ -357,7 +358,7 @@ async def admin_has_access(user_id: int, allowed_roles):
 
 
 async def get_support_admin_ids():
-    async with aiosqlite.connect(DATABASE_PATH) as db:
+    async with database_connection() as db:
         cursor = await db.execute(
             "SELECT user_id FROM admin_users WHERE role IN ('owner', 'admin', 'moderator') ORDER BY "
             "CASE role WHEN 'owner' THEN 0 WHEN 'admin' THEN 1 ELSE 2 END, user_id"
@@ -366,7 +367,7 @@ async def get_support_admin_ids():
 
 
 async def write_admin_audit(actor_id: int, action: str, target_user_id=None, details=""):
-    async with aiosqlite.connect(DATABASE_PATH) as db:
+    async with database_connection() as db:
         await db.execute(
             "INSERT INTO admin_audit_log (actor_id, action, target_user_id, details, created_at) "
             "VALUES (?, ?, ?, ?, ?)",
@@ -414,9 +415,25 @@ def admin_panel_keyboard(role: str, user_id: int):
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
+@asynccontextmanager
+async def database_connection(timeout: float = 10.0):
+    """Open SQLite with consistent per-connection safety and durability settings."""
+    db = await aiosqlite.connect(DATABASE_PATH, timeout=timeout)
+    try:
+        await db.execute("PRAGMA foreign_keys = ON")
+        await db.execute("PRAGMA busy_timeout = 10000")
+        await db.execute("PRAGMA synchronous = FULL")
+        await db.execute("PRAGMA secure_delete = ON")
+        yield db
+    finally:
+        await db.close()
+
+
 async def init_db():
     Path(DATABASE_PATH).parent.mkdir(parents=True, exist_ok=True)
-    async with aiosqlite.connect(DATABASE_PATH) as db:
+    async with database_connection() as db:
+        await db.execute("PRAGMA journal_mode = WAL")
+        await db.execute("PRAGMA wal_autocheckpoint = 1000")
         await db.execute("""
             CREATE TABLE IF NOT EXISTS users (
                 user_id INTEGER PRIMARY KEY,
@@ -565,6 +582,13 @@ async def init_db():
                 created_at TEXT NOT NULL
             )
         """)
+        await db.execute("""
+            CREATE TABLE IF NOT EXISTS calendar_link_rotations (
+                user_id INTEGER PRIMARY KEY,
+                token TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            )
+        """)
         if ADMIN_USER_ID.isdigit():
             owner_id = int(ADMIN_USER_ID)
             await db.execute(
@@ -573,10 +597,14 @@ async def init_db():
                 (owner_id, owner_id, datetime.now(timezone.utc).isoformat()),
             )
         await db.commit()
+    try:
+        os.chmod(DATABASE_PATH, 0o600)
+    except OSError:
+        logger.warning("Could not restrict database file permissions")
 
 
 async def get_feed_token(user_id: int) -> str:
-    async with aiosqlite.connect(DATABASE_PATH) as db:
+    async with database_connection() as db:
         cursor = await db.execute(
             "SELECT feed_token FROM users WHERE user_id = ?", (user_id,)
         )
@@ -584,13 +612,8 @@ async def get_feed_token(user_id: int) -> str:
         if row:
             return row[0]
 
-        # Stable per Telegram user even if SQLite is temporarily recreated.
-        digest = hmac.new(
-            BOT_TOKEN.encode("utf-8"),
-            str(user_id).encode("utf-8"),
-            hashlib.sha256,
-        ).digest()
-        token = base64.urlsafe_b64encode(digest).decode("ascii").rstrip("=")
+        # New links use independent random bearer secrets. Existing links are preserved.
+        token = secrets.token_urlsafe(32)
         await db.execute(
             "INSERT INTO users (user_id, feed_token, created_at) VALUES (?, ?, ?)",
             (user_id, token, datetime.now(timezone.utc).isoformat()),
@@ -601,7 +624,7 @@ async def get_feed_token(user_id: int) -> str:
 
 async def save_schedule(user_id: int, schedule_date: date, lessons: list):
     await get_feed_token(user_id)
-    async with aiosqlite.connect(DATABASE_PATH) as db:
+    async with database_connection() as db:
         await db.execute(
             """INSERT INTO schedules (user_id, schedule_date, lessons_json, updated_at)
                VALUES (?, ?, ?, ?)
@@ -619,7 +642,7 @@ async def save_schedule(user_id: int, schedule_date: date, lessons: list):
 
 
 async def get_user_schedules(user_id: int):
-    async with aiosqlite.connect(DATABASE_PATH) as db:
+    async with database_connection() as db:
         cursor = await db.execute(
             "SELECT schedule_date, lessons_json FROM schedules "
             "WHERE user_id = ? ORDER BY schedule_date",
@@ -631,7 +654,10 @@ async def get_user_schedules(user_id: int):
 
 async def calendar_feed(request: web.Request):
     token = request.match_info["token"]
-    async with aiosqlite.connect(DATABASE_PATH) as db:
+    # Existing SHA-256-derived links and new random links are both 43 URL-safe chars.
+    if not re.fullmatch(r"[A-Za-z0-9_-]{43}", token):
+        raise web.HTTPNotFound(text="Calendar feed not found")
+    async with database_connection() as db:
         cursor = await db.execute(
             "SELECT user_id FROM users WHERE feed_token = ?", (token,)
         )
@@ -648,7 +674,11 @@ async def calendar_feed(request: web.Request):
         charset="utf-8",
         headers={
             "Content-Disposition": 'inline; filename="school-schedule.ics"',
-            "Cache-Control": "no-cache, no-store, must-revalidate",
+            "Cache-Control": "no-store, no-cache, must-revalidate, max-age=0",
+            "Pragma": "no-cache",
+            "Expires": "0",
+            "Referrer-Policy": "no-referrer",
+            "X-Content-Type-Options": "nosniff",
         },
     )
 
@@ -677,6 +707,7 @@ async def create_database_backup():
             destination.close()
             source.close()
         os.replace(temp_path, final_path)
+        os.chmod(final_path, 0o600)
 
     try:
         await asyncio.to_thread(_backup)
@@ -744,7 +775,7 @@ async def database_backup_worker():
 
 async def health(request: web.Request):
     try:
-        async with aiosqlite.connect(DATABASE_PATH, timeout=5) as db:
+        async with database_connection(timeout=5) as db:
             await db.execute("SELECT 1")
             await db.execute("SELECT COUNT(*) FROM schedules")
             await db.execute("SELECT COUNT(*) FROM photo_queue")
@@ -768,7 +799,7 @@ def subscription_keyboard(url: str):
 
 @dp.message(F.text == "🏠 Главное меню")
 async def handle_main_menu_button(message: types.Message):
-    async with aiosqlite.connect(DATABASE_PATH) as db:
+    async with database_connection() as db:
         cursor = await db.execute("SELECT 1 FROM onboarding WHERE user_id = ?", (message.from_user.id,))
         already_seen = await cursor.fetchone()
     if not already_seen:
@@ -782,7 +813,7 @@ async def handle_main_menu_button(message: types.Message):
 @dp.message(CommandStart())
 async def cmd_start(message: types.Message):
     user_id = message.from_user.id
-    async with aiosqlite.connect(DATABASE_PATH) as db:
+    async with database_connection() as db:
         cursor = await db.execute(
             "SELECT 1 FROM onboarding WHERE user_id = ?", (user_id,)
         )
@@ -856,6 +887,7 @@ async def cmd_help(message: types.Message):
         "/queue — статус обработки фото\n"
         "/settings — настройки уведомлений\n"
         "/delete_data — удалить мои данные\n"
+        "/rotate_link — заменить ссылку календаря\n"
         "/support — помощь\n"
         "/cancel — отменить обращение в поддержку",
         parse_mode=ParseMode.HTML,
@@ -873,7 +905,7 @@ async def cmd_stats(message: types.Message):
         await message.answer("Команда доступна только владельцу или администратору.")
         return
 
-    async with aiosqlite.connect(DATABASE_PATH) as db:
+    async with database_connection() as db:
         cursor = await db.execute("SELECT COUNT(*) FROM onboarding")
         started_users = (await cursor.fetchone())[0]
         cursor = await db.execute("SELECT COUNT(*) FROM users")
@@ -937,7 +969,7 @@ async def cmd_admin_add(message: types.Message):
     if ADMIN_USER_ID.isdigit() and target_id == int(ADMIN_USER_ID):
         await message.answer("Главному владельцу нельзя изменить роль.")
         return
-    async with aiosqlite.connect(DATABASE_PATH) as db:
+    async with database_connection() as db:
         await db.execute("BEGIN IMMEDIATE")
         actor = await db.execute("SELECT role FROM admin_users WHERE user_id = ?", (message.from_user.id,))
         actor_row = await actor.fetchone()
@@ -981,7 +1013,7 @@ async def cmd_admin_remove(message: types.Message):
     if ADMIN_USER_ID.isdigit() and target_id == int(ADMIN_USER_ID):
         await message.answer("Нельзя удалить главного владельца из настроек бота.")
         return
-    async with aiosqlite.connect(DATABASE_PATH) as db:
+    async with database_connection() as db:
         await db.execute("BEGIN IMMEDIATE")
         actor = await db.execute("SELECT role FROM admin_users WHERE user_id = ?", (message.from_user.id,))
         actor_row = await actor.fetchone()
@@ -1011,7 +1043,7 @@ async def cmd_admin_list(message: types.Message):
     if await get_admin_role(message.from_user.id) != "owner":
         await message.answer("⛔ Список команды доступен только владельцу.")
         return
-    async with aiosqlite.connect(DATABASE_PATH) as db:
+    async with database_connection() as db:
         cursor = await db.execute("SELECT user_id, role, created_at FROM admin_users ORDER BY CASE role WHEN 'owner' THEN 0 WHEN 'admin' THEN 1 ELSE 2 END, user_id")
         rows = await cursor.fetchall()
     if not rows:
@@ -1044,7 +1076,7 @@ async def admin_panel_callback(callback: CallbackQuery):
         if role not in ("owner", "admin"):
             await callback.answer("Нет доступа.", show_alert=True)
             return
-        async with aiosqlite.connect(DATABASE_PATH) as db:
+        async with database_connection() as db:
             cursor = await db.execute("SELECT status, COUNT(*) FROM photo_queue GROUP BY status")
             counts = {row[0]: row[1] for row in await cursor.fetchall()}
         await callback.answer()
@@ -1068,7 +1100,7 @@ async def admin_panel_callback(callback: CallbackQuery):
         if role != "owner":
             await callback.answer("Журнал доступен только владельцу.", show_alert=True)
             return
-        async with aiosqlite.connect(DATABASE_PATH) as db:
+        async with database_connection() as db:
             cursor = await db.execute(
                 "SELECT actor_id, action, target_user_id, details, created_at "
                 "FROM admin_audit_log ORDER BY id DESC LIMIT 20"
@@ -1093,7 +1125,7 @@ async def admin_panel_callback(callback: CallbackQuery):
 
 
 async def cmd_stats_from_callback(callback: CallbackQuery):
-    async with aiosqlite.connect(DATABASE_PATH) as db:
+    async with database_connection() as db:
         cursor = await db.execute("SELECT COUNT(*) FROM onboarding")
         started_users = (await cursor.fetchone())[0]
         cursor = await db.execute("SELECT COUNT(*) FROM users")
@@ -1119,13 +1151,128 @@ async def cmd_stats_from_callback(callback: CallbackQuery):
 
 
 async def cmd_admin_list_from_callback(callback: CallbackQuery):
-    async with aiosqlite.connect(DATABASE_PATH) as db:
+    async with database_connection() as db:
         cursor = await db.execute("SELECT user_id, role, created_at FROM admin_users ORDER BY CASE role WHEN 'owner' THEN 0 WHEN 'admin' THEN 1 ELSE 2 END, user_id")
         rows = await cursor.fetchall()
     lines = ["👥 <b>Команда бота</b>"]
     for user_id, role, created_at in rows:
         lines.append(f"\n{ADMIN_ROLES[role]} · <code>{user_id}</code> · {html.escape(created_at[:10])}")
     await callback.message.answer("\n".join(lines), parse_mode=ParseMode.HTML)
+
+
+@dp.message(Command("rotate_link"))
+async def cmd_rotate_calendar_link(message: types.Message):
+    user_id = message.from_user.id
+    await get_feed_token(user_id)
+    confirmation_token = secrets.token_hex(8)
+    async with database_connection() as db:
+        await db.execute(
+            "INSERT INTO calendar_link_rotations (user_id, token, created_at) VALUES (?, ?, ?) "
+            "ON CONFLICT(user_id) DO UPDATE SET token=excluded.token, created_at=excluded.created_at",
+            (user_id, confirmation_token, datetime.now(timezone.utc).isoformat()),
+        )
+        await db.commit()
+    keyboard = InlineKeyboardMarkup(inline_keyboard=[[
+        InlineKeyboardButton(
+            text="🔐 Да, заменить ссылку",
+            callback_data=f"calendarrotate:confirm:{user_id}:{confirmation_token}",
+        ),
+        InlineKeyboardButton(
+            text="Отмена",
+            callback_data=f"calendarrotate:cancel:{user_id}:{confirmation_token}",
+        ),
+    ]])
+    await message.answer(
+        "⚠️ <b>Замена ссылки календаря</b>\n\n"
+        "После подтверждения старая ссылка сразу перестанет работать. "
+        "Потребуется заново добавить новую ссылку в Apple Calendar. "
+        "Твоё расписание и события не удалятся.\n\n"
+        "Подтверди замену в течение 10 минут:",
+        parse_mode=ParseMode.HTML,
+        reply_markup=keyboard,
+    )
+
+
+@dp.callback_query(F.data.startswith("calendarrotate:confirm:"))
+async def confirm_calendar_link_rotation(callback: CallbackQuery):
+    try:
+        prefix, action, raw_user_id, confirmation_token = callback.data.split(":")
+        owner_id = int(raw_user_id)
+        if prefix != "calendarrotate" or action != "confirm":
+            raise ValueError("Invalid callback action")
+    except (ValueError, AttributeError):
+        await callback.answer("Подтверждение некорректно.", show_alert=True)
+        return
+    if owner_id != callback.from_user.id:
+        await callback.answer("Это подтверждение принадлежит другому пользователю.", show_alert=True)
+        return
+    async with database_connection() as db:
+        await db.execute("BEGIN IMMEDIATE")
+        cursor = await db.execute(
+            "SELECT token, created_at FROM calendar_link_rotations WHERE user_id = ?",
+            (owner_id,),
+        )
+        row = await cursor.fetchone()
+        valid = False
+        if row and secrets.compare_digest(row[0], confirmation_token):
+            try:
+                created = datetime.fromisoformat(row[1])
+                if created.tzinfo is None:
+                    created = created.replace(tzinfo=timezone.utc)
+                valid = timedelta(0) <= datetime.now(timezone.utc) - created <= timedelta(minutes=10)
+            except (TypeError, ValueError):
+                valid = False
+        if not valid:
+            await db.rollback()
+            await callback.answer("Подтверждение уже использовано или истекло. Запусти /rotate_link заново.", show_alert=True)
+            return
+        new_token = secrets.token_urlsafe(32)
+        cursor = await db.execute(
+            "UPDATE users SET feed_token = ? WHERE user_id = ?",
+            (new_token, owner_id),
+        )
+        if cursor.rowcount != 1:
+            await db.rollback()
+            await callback.answer("Не удалось найти твой календарь. Напиши /subscribe.", show_alert=True)
+            return
+        await db.execute("DELETE FROM calendar_link_rotations WHERE user_id = ?", (owner_id,))
+        await db.commit()
+    new_url = f"{PUBLIC_BASE_URL}/calendar/{new_token}.ics"
+    await callback.answer("Ссылка заменена. Старая больше не работает.")
+    if callback.message:
+        await callback.message.edit_reply_markup(reply_markup=None)
+        await callback.message.answer(
+            "✅ <b>Новая ссылка календаря создана</b>\n\n"
+            f"<code>{html.escape(new_url)}</code>\n\n"
+            "Добавь её заново в Apple Calendar. Старая ссылка отозвана, "
+            "а расписание осталось на месте. Не пересылай ссылку другим.",
+            parse_mode=ParseMode.HTML,
+            reply_markup=subscription_keyboard(new_url),
+        )
+
+
+@dp.callback_query(F.data.startswith("calendarrotate:cancel:"))
+async def cancel_calendar_link_rotation(callback: CallbackQuery):
+    try:
+        prefix, action, raw_user_id, confirmation_token = callback.data.split(":")
+        owner_id = int(raw_user_id)
+        if prefix != "calendarrotate" or action != "cancel":
+            raise ValueError("Invalid callback action")
+    except (ValueError, AttributeError):
+        await callback.answer("Отмена не распознана.", show_alert=True)
+        return
+    if owner_id != callback.from_user.id:
+        await callback.answer("Это подтверждение принадлежит другому пользователю.", show_alert=True)
+        return
+    async with database_connection() as db:
+        await db.execute(
+            "DELETE FROM calendar_link_rotations WHERE user_id = ? AND token = ?",
+            (owner_id, confirmation_token),
+        )
+        await db.commit()
+    await callback.answer("Замена ссылки отменена.")
+    if callback.message:
+        await callback.message.edit_text("Замена ссылки календаря отменена.")
 
 
 @dp.message(Command("subscribe"))
@@ -1576,7 +1723,7 @@ def schedule_quality_warnings(lessons: list):
 
 async def notify_schedule_change(user_id: int, day_key: str, old_json: str, new_lessons: list):
     try:
-        async with aiosqlite.connect(DATABASE_PATH) as db:
+        async with database_connection() as db:
             cursor = await db.execute("SELECT change_notifications FROM user_settings WHERE user_id = ?", (user_id,))
             setting = await cursor.fetchone()
         if setting and not setting[0]:
@@ -1608,7 +1755,7 @@ async def notify_schedule_change(user_id: int, day_key: str, old_json: str, new_
 async def cleanup_old_data():
     cutoff = (datetime.now(timezone.utc) - timedelta(days=180)).isoformat()
     now = datetime.now(timezone.utc).isoformat()
-    async with aiosqlite.connect(DATABASE_PATH) as db:
+    async with database_connection() as db:
         await db.execute("DELETE FROM schedule_history WHERE created_at < ?", (cutoff,))
         await db.execute("DELETE FROM photo_usage WHERE created_at < ?", (cutoff,))
         await db.execute("DELETE FROM photo_clarifications WHERE expires_at < ?", (now,))
@@ -1623,7 +1770,7 @@ async def show_recognized_schedule(user_id: int, days: dict, status, quality_war
     quality_warnings = quality_warnings or []
     if len(days) == 1:
         schedule_date, lessons = next(iter(days.items()))
-        async with aiosqlite.connect(DATABASE_PATH) as db:
+        async with database_connection() as db:
             await db.execute(
                 """INSERT INTO pending_schedules (user_id, schedule_date, lessons_json, created_at)
                    VALUES (?, ?, ?, ?) ON CONFLICT(user_id, schedule_date) DO UPDATE SET
@@ -1683,7 +1830,7 @@ async def show_recognized_schedule(user_id: int, days: dict, status, quality_war
 
 
 async def ask_next_field_clarification(user_id: int, clarification_id: str, message=None):
-    async with aiosqlite.connect(DATABASE_PATH) as db:
+    async with database_connection() as db:
         cursor = await db.execute(
             "SELECT draft_json, fields_json, current_index, expires_at FROM photo_field_clarifications "
             "WHERE clarification_id = ? AND user_id = ?",
@@ -1696,7 +1843,7 @@ async def ask_next_field_clarification(user_id: int, clarification_id: str, mess
     fields = json.loads(row[1])
     index = int(row[2])
     if datetime.fromisoformat(row[3]) <= datetime.now(timezone.utc):
-        async with aiosqlite.connect(DATABASE_PATH) as db:
+        async with database_connection() as db:
             await db.execute("DELETE FROM photo_field_clarifications WHERE clarification_id = ?", (clarification_id,))
             await db.commit()
         target = message
@@ -1712,7 +1859,7 @@ async def ask_next_field_clarification(user_id: int, clarification_id: str, mess
         checked_days, validation_errors = validate_recognized_days(
             {"days": draft_days, "missing_info": []}
         )
-        async with aiosqlite.connect(DATABASE_PATH) as db:
+        async with database_connection() as db:
             await db.execute("DELETE FROM photo_field_clarifications WHERE clarification_id = ?", (clarification_id,))
             await db.commit()
         target = message or await bot.send_message(user_id, "✅ Все неразборчивые поля уточнены. Проверяю расписание.")
@@ -1741,7 +1888,7 @@ async def ask_next_field_clarification(user_id: int, clarification_id: str, mess
         "Если значение отсутствует, напиши «нет»."
     )
     sent = await bot.send_message(user_id, text, reply_markup=ForceReply(selective=True))
-    async with aiosqlite.connect(DATABASE_PATH) as db:
+    async with database_connection() as db:
         await db.execute(
             "UPDATE photo_field_clarifications SET prompt_message_id = ? WHERE clarification_id = ? AND user_id = ?",
             (sent.message_id, clarification_id, user_id),
@@ -1752,7 +1899,7 @@ async def ask_next_field_clarification(user_id: int, clarification_id: str, mess
 async def try_receive_field_clarification(message: types.Message):
     if not message.from_user or not message.reply_to_message:
         return
-    async with aiosqlite.connect(DATABASE_PATH) as db:
+    async with database_connection() as db:
         cursor = await db.execute(
             "SELECT clarification_id,draft_json,fields_json,current_index,expires_at,prompt_message_id "
             "FROM photo_field_clarifications WHERE user_id = ?",
@@ -1763,7 +1910,7 @@ async def try_receive_field_clarification(message: types.Message):
         return False
     clarification_id, draft_json, fields_json, index, expires_at, _ = row
     if datetime.fromisoformat(expires_at) <= datetime.now(timezone.utc):
-        async with aiosqlite.connect(DATABASE_PATH) as db:
+        async with database_connection() as db:
             await db.execute("DELETE FROM photo_field_clarifications WHERE user_id = ?", (message.from_user.id,))
             await db.commit()
         await message.answer("⌛ Время уточнения истекло. Отправь фото расписания ещё раз.")
@@ -1795,7 +1942,7 @@ async def try_receive_field_clarification(message: types.Message):
         await message.answer("Название предмета обязательно. Укажи его ещё раз.")
         return True
     next_index = index + 1
-    async with aiosqlite.connect(DATABASE_PATH) as db:
+    async with database_connection() as db:
         await db.execute(
             "UPDATE photo_field_clarifications SET draft_json=?,current_index=?,prompt_message_id=NULL "
             "WHERE user_id=?",
@@ -1836,7 +1983,7 @@ async def choose_schedule_variant(callback: CallbackQuery):
     except (ValueError, AttributeError):
         await callback.answer("Не удалось определить выбранный вариант.", show_alert=True)
         return
-    async with aiosqlite.connect(DATABASE_PATH) as db:
+    async with database_connection() as db:
         cursor = await db.execute(
             "SELECT question, options_json, expires_at FROM photo_clarifications "
             "WHERE clarification_id = ? AND user_id = ?",
@@ -1878,7 +2025,7 @@ async def choose_schedule_variant(callback: CallbackQuery):
 @dp.callback_query(F.data.startswith("clarifycancel:"))
 async def cancel_schedule_clarification(callback: CallbackQuery):
     clarification_id = callback.data.split(":", 1)[1]
-    async with aiosqlite.connect(DATABASE_PATH) as db:
+    async with database_connection() as db:
         await db.execute(
             "DELETE FROM photo_clarifications WHERE clarification_id = ? AND user_id = ?",
             (clarification_id, callback.from_user.id),
@@ -1940,7 +2087,7 @@ async def process_recognized_photo_batch(message: types.Message, photos: list, c
             if question and 2 <= len(valid_options) <= 8:
                 clarification_id = secrets.token_hex(6)
                 now = datetime.now(timezone.utc)
-                async with aiosqlite.connect(DATABASE_PATH) as db:
+                async with database_connection() as db:
                     await db.execute(
                         "INSERT INTO photo_clarifications "
                         "(clarification_id, user_id, question, options_json, created_at, expires_at) "
@@ -1995,7 +2142,7 @@ async def process_recognized_photo_batch(message: types.Message, photos: list, c
                 expires_at = (datetime.now(timezone.utc) + timedelta(hours=2)).isoformat()
                 draft_json = json.dumps({d.isoformat(): lessons for d, lessons in days.items()}, ensure_ascii=False)
                 fields_json = json.dumps(normalized_fields, ensure_ascii=False)
-                async with aiosqlite.connect(DATABASE_PATH) as db:
+                async with database_connection() as db:
                     await db.execute(
                         "DELETE FROM photo_field_clarifications WHERE user_id = ?",
                         (message.from_user.id,),
@@ -2060,7 +2207,7 @@ async def reserve_photo_quota(user_id: int, request_id: str, photo_count: int):
     now = datetime.now(timezone.utc)
     cutoff = (now - timedelta(hours=24)).isoformat()
     created_at = now.isoformat()
-    async with aiosqlite.connect(DATABASE_PATH) as db:
+    async with database_connection() as db:
         await db.execute("BEGIN IMMEDIATE")
         await db.execute("DELETE FROM photo_usage WHERE user_id = ? AND created_at <= ?", (user_id, cutoff))
         cursor = await db.execute("SELECT expires_at FROM free_photo_retries WHERE user_id = ?", (user_id,))
@@ -2088,7 +2235,7 @@ async def reserve_photo_quota(user_id: int, request_id: str, photo_count: int):
 
 async def grant_free_photo_retry(user_id: int):
     expires = (datetime.now(timezone.utc) + timedelta(hours=2)).isoformat()
-    async with aiosqlite.connect(DATABASE_PATH) as db:
+    async with database_connection() as db:
         await db.execute(
             "INSERT INTO free_photo_retries (user_id, expires_at) VALUES (?, ?) "
             "ON CONFLICT(user_id) DO UPDATE SET expires_at=excluded.expires_at",
@@ -2098,13 +2245,13 @@ async def grant_free_photo_retry(user_id: int):
 
 
 async def clear_free_photo_retry(user_id: int):
-    async with aiosqlite.connect(DATABASE_PATH) as db:
+    async with database_connection() as db:
         await db.execute("DELETE FROM free_photo_retries WHERE user_id = ?", (user_id,))
         await db.commit()
 
 
 async def release_photo_quota(request_id: str):
-    async with aiosqlite.connect(DATABASE_PATH) as db:
+    async with database_connection() as db:
         await db.execute("DELETE FROM photo_usage WHERE request_id = ?", (request_id,))
         await db.commit()
 
@@ -2143,7 +2290,7 @@ async def persist_photo_queue_item(item):
     item["was_processing"] = False
     file_ids_json = json.dumps([p.file_id for p in item["photos"]])
     file_sizes_json = json.dumps([p.file_size or 0 for p in item["photos"]])
-    async with aiosqlite.connect(DATABASE_PATH) as db:
+    async with database_connection() as db:
         await db.execute("BEGIN IMMEDIATE")
         cursor = await db.execute(
             "SELECT COUNT(*) FROM photo_queue WHERE user_id = ? AND status IN ('queued', 'processing')",
@@ -2180,7 +2327,7 @@ async def persist_photo_queue_item(item):
 
 async def restore_photo_queue():
     now = datetime.now(timezone.utc)
-    async with aiosqlite.connect(DATABASE_PATH) as db:
+    async with database_connection() as db:
         cursor = await db.execute(
             "SELECT request_id, user_id, chat_id, status_message_id, photo_file_ids_json, "
             "photo_file_sizes_json, caption, expires_at, status FROM photo_queue ORDER BY queued_at"
@@ -2200,7 +2347,7 @@ async def restore_photo_queue():
             except Exception:
                 pass
             await release_photo_quota(request_id)
-            async with aiosqlite.connect(DATABASE_PATH) as db:
+            async with database_connection() as db:
                 await db.execute("DELETE FROM photo_queue WHERE request_id = ?", (request_id,))
                 await db.commit()
             continue
@@ -2236,7 +2383,7 @@ async def photo_queue_worker():
                 and datetime.fromisoformat(item["expires_at"]) <= datetime.now(timezone.utc)
             ):
                 await release_photo_quota(item["request_id"])
-                async with aiosqlite.connect(DATABASE_PATH) as db:
+                async with database_connection() as db:
                     await db.execute("DELETE FROM photo_queue WHERE request_id = ?", (item["request_id"],))
                     await db.commit()
                 try:
@@ -2247,7 +2394,7 @@ async def photo_queue_worker():
                 except Exception:
                     pass
                 continue
-            async with aiosqlite.connect(DATABASE_PATH) as db:
+            async with database_connection() as db:
                 cursor = await db.execute(
                     "SELECT status FROM photo_queue WHERE request_id = ? AND user_id = ?",
                     (item["request_id"], item["message"].from_user.id),
@@ -2265,7 +2412,7 @@ async def photo_queue_worker():
             await process_recognized_photo_batch(
                 item["message"], item["photos"], item["caption"], item["status"], item["request_id"]
             )
-            async with aiosqlite.connect(DATABASE_PATH) as db:
+            async with database_connection() as db:
                 await db.execute("DELETE FROM photo_queue WHERE request_id = ?", (item["request_id"],))
                 await db.commit()
         except asyncio.CancelledError:
@@ -2279,7 +2426,7 @@ async def photo_queue_worker():
             except Exception:
                 pass
             await release_photo_quota(item["request_id"])
-            async with aiosqlite.connect(DATABASE_PATH) as db:
+            async with database_connection() as db:
                 await db.execute("DELETE FROM photo_queue WHERE request_id = ?", (item["request_id"],))
                 await db.commit()
         finally:
@@ -2298,7 +2445,7 @@ async def handle_recognized_photo_batch(message: types.Message, photos: list, ca
     reserved, used = await reserve_photo_quota(message.from_user.id, request_id, len(photos))
     if not reserved:
         remaining_seconds = 24 * 60 * 60
-        async with aiosqlite.connect(DATABASE_PATH) as db:
+        async with database_connection() as db:
             cursor = await db.execute(
                 "SELECT MIN(created_at) FROM photo_usage WHERE user_id = ? AND created_at > ?",
                 (message.from_user.id, (datetime.now(timezone.utc) - timedelta(hours=24)).isoformat()),
@@ -2353,7 +2500,7 @@ async def handle_recognized_photo_batch(message: types.Message, photos: list, ca
     except asyncio.TimeoutError:
         item["cancelled"] = True
         await release_photo_quota(request_id)
-        async with aiosqlite.connect(DATABASE_PATH) as db:
+        async with database_connection() as db:
             await db.execute("DELETE FROM photo_queue WHERE request_id = ?", (request_id,))
             await db.commit()
         try:
@@ -2426,7 +2573,7 @@ async def handle_schedule_photo(message: types.Message):
 async def handle_schedule(message: types.Message):
     if await try_receive_field_clarification(message):
         return
-    async with aiosqlite.connect(DATABASE_PATH) as db:
+    async with database_connection() as db:
         cursor = await db.execute("SELECT 1 FROM support_sessions WHERE user_id = ?", (message.from_user.id,))
         support_active = await cursor.fetchone()
     if support_active and not (message.text or "").startswith("/"):
@@ -2455,7 +2602,7 @@ async def handle_schedule(message: types.Message):
                 await write_admin_audit(user.id, "support_message_forwarded", details=f"delivered_to={delivered}")
             else:
                 await message.answer("Не удалось доставить обращение команде поддержки. Попробуй позже.")
-        async with aiosqlite.connect(DATABASE_PATH) as db:
+        async with database_connection() as db:
             await db.execute("DELETE FROM support_sessions WHERE user_id = ?", (message.from_user.id,))
             await db.commit()
         return
@@ -2495,7 +2642,7 @@ async def handle_schedule(message: types.Message):
         )
         return
 
-    async with aiosqlite.connect(DATABASE_PATH) as db:
+    async with database_connection() as db:
         await db.execute(
             """INSERT INTO pending_schedules (user_id, schedule_date, lessons_json, created_at)
                VALUES (?, ?, ?, ?)
@@ -2553,7 +2700,7 @@ def week_confirmation_keyboard(week_start: date):
 
 
 async def stage_week(user_id: int, schedules: dict):
-    async with aiosqlite.connect(DATABASE_PATH) as db:
+    async with database_connection() as db:
         for schedule_date, lessons in schedules.items():
             await db.execute(
                 """INSERT INTO pending_schedules (user_id, schedule_date, lessons_json, created_at)
@@ -2574,7 +2721,7 @@ async def confirm_week(callback: CallbackQuery):
         await callback.answer("Некорректная неделя.", show_alert=True)
         return
     end = start + timedelta(days=4)
-    async with aiosqlite.connect(DATABASE_PATH) as db:
+    async with database_connection() as db:
         cursor = await db.execute(
             "SELECT schedule_date, lessons_json FROM pending_schedules WHERE user_id = ? AND schedule_date BETWEEN ? AND ? ORDER BY schedule_date",
             (callback.from_user.id, start.isoformat(), end.isoformat()),
@@ -2625,7 +2772,7 @@ async def cancel_week(callback: CallbackQuery):
         await callback.answer("Некорректная неделя.", show_alert=True)
         return
     end = start + timedelta(days=4)
-    async with aiosqlite.connect(DATABASE_PATH) as db:
+    async with database_connection() as db:
         await db.execute(
             "DELETE FROM pending_schedules WHERE user_id = ? AND schedule_date BETWEEN ? AND ?",
             (callback.from_user.id, start.isoformat(), end.isoformat()),
@@ -2646,7 +2793,7 @@ async def confirm_schedule(callback: CallbackQuery):
         await callback.answer("Некорректная дата.", show_alert=True)
         return
 
-    async with aiosqlite.connect(DATABASE_PATH) as db:
+    async with database_connection() as db:
         cursor = await db.execute(
             "SELECT lessons_json FROM pending_schedules WHERE user_id = ? AND schedule_date = ?",
             (callback.from_user.id, date_key),
@@ -2701,7 +2848,7 @@ async def confirm_schedule(callback: CallbackQuery):
 @dp.callback_query(F.data.startswith("cancel:"))
 async def cancel_schedule(callback: CallbackQuery):
     date_key = callback.data.split(":", 1)[1]
-    async with aiosqlite.connect(DATABASE_PATH) as db:
+    async with database_connection() as db:
         await db.execute(
             "DELETE FROM pending_schedules WHERE user_id = ? AND schedule_date = ?",
             (callback.from_user.id, date_key),
@@ -2733,7 +2880,7 @@ def dashboard_keyboard():
 
 async def get_photo_usage(user_id: int):
     cutoff = (datetime.now(timezone.utc) - timedelta(hours=24)).isoformat()
-    async with aiosqlite.connect(DATABASE_PATH) as db:
+    async with database_connection() as db:
         cursor = await db.execute(
             "SELECT COUNT(*) FROM photo_usage WHERE user_id = ? AND created_at > ?",
             (user_id, cutoff),
@@ -2753,7 +2900,7 @@ async def show_cabinet(message: types.Message):
     token = await get_feed_token(user_id)
     url = f"{PUBLIC_BASE_URL}/calendar/{token}.ics"
     used = await get_photo_usage(user_id)
-    async with aiosqlite.connect(DATABASE_PATH) as db:
+    async with database_connection() as db:
         cursor = await db.execute("SELECT COUNT(*) FROM photo_queue WHERE user_id = ? AND status = 'queued'", (user_id,))
         queued = (await cursor.fetchone())[0]
         cursor = await db.execute(
@@ -2792,7 +2939,7 @@ async def send_schedule_view(target, user_id: int, mode: str):
         end, title = start + timedelta(days=4), "Эта учебная неделя"
     else:
         start, end, title = date.min, date.max, "Все расписание"
-    async with aiosqlite.connect(DATABASE_PATH) as db:
+    async with database_connection() as db:
         cursor = await db.execute(
             "SELECT schedule_date, lessons_json FROM schedules WHERE user_id = ? AND schedule_date BETWEEN ? AND ? ORDER BY schedule_date",
             (user_id, start.isoformat(), end.isoformat()),
@@ -2816,7 +2963,7 @@ async def send_schedule_view(target, user_id: int, mode: str):
 
 
 async def show_edit_dates(target, user_id: int):
-    async with aiosqlite.connect(DATABASE_PATH) as db:
+    async with database_connection() as db:
         cursor = await db.execute("SELECT schedule_date FROM schedules WHERE user_id = ? ORDER BY schedule_date", (user_id,))
         days = [r[0] for r in await cursor.fetchall()]
     if not days:
@@ -2827,7 +2974,7 @@ async def show_edit_dates(target, user_id: int):
 
 
 async def show_edit_day(target, user_id: int, day_key: str):
-    async with aiosqlite.connect(DATABASE_PATH) as db:
+    async with database_connection() as db:
         cursor = await db.execute("SELECT lessons_json FROM schedules WHERE user_id = ? AND schedule_date = ?", (user_id, day_key))
         row = await cursor.fetchone()
     if not row:
@@ -2847,14 +2994,14 @@ async def show_edit_day(target, user_id: int, day_key: str):
 
 async def handle_edit_text(message: types.Message) -> bool:
     user_id = message.from_user.id
-    async with aiosqlite.connect(DATABASE_PATH) as db:
+    async with database_connection() as db:
         cursor = await db.execute("SELECT schedule_date, lesson_index, action, expires_at FROM edit_sessions WHERE user_id = ?", (user_id,))
         session = await cursor.fetchone()
     if not session:
         return False
     day_key, lesson_index, action, expires = session
     if datetime.fromisoformat(expires) <= datetime.now(timezone.utc):
-        async with aiosqlite.connect(DATABASE_PATH) as db:
+        async with database_connection() as db:
             await db.execute("DELETE FROM edit_sessions WHERE user_id = ?", (user_id,))
             await db.commit()
         await message.answer("Сеанс редактирования истёк. Открой /edit и начни снова.")
@@ -2871,7 +3018,7 @@ async def handle_edit_text(message: types.Message) -> bool:
     except ValueError:
         await message.answer("Проверь предмет и время. Используй ЧЧ:ММ, окончание должно быть позже начала.")
         return True
-    async with aiosqlite.connect(DATABASE_PATH) as db:
+    async with database_connection() as db:
         cursor = await db.execute("SELECT lessons_json FROM schedules WHERE user_id = ? AND schedule_date = ?", (user_id, day_key))
         row = await cursor.fetchone()
         if not row:
@@ -2968,7 +3115,7 @@ async def lesson_edit_callback(callback: CallbackQuery):
     except ValueError:
         await callback.answer("Некорректный урок.", show_alert=True)
         return
-    async with aiosqlite.connect(DATABASE_PATH) as db:
+    async with database_connection() as db:
         cursor = await db.execute("SELECT lessons_json FROM schedules WHERE user_id = ? AND schedule_date = ?", (callback.from_user.id, day_key))
         row = await cursor.fetchone()
         if not row or index < 0 or index >= len(json.loads(row[0])):
@@ -2993,7 +3140,7 @@ async def lesson_add_callback(callback: CallbackQuery):
     except ValueError:
         await callback.answer("Некорректная дата.", show_alert=True)
         return
-    async with aiosqlite.connect(DATABASE_PATH) as db:
+    async with database_connection() as db:
         await db.execute(
             "INSERT INTO edit_sessions (user_id, schedule_date, lesson_index, action, expires_at) VALUES (?, ?, -1, 'add', ?) ON CONFLICT(user_id) DO UPDATE SET schedule_date=excluded.schedule_date, lesson_index=-1, action='add', expires_at=excluded.expires_at",
             (callback.from_user.id, day_key, (datetime.now(timezone.utc)+timedelta(minutes=15)).isoformat()),
@@ -3012,7 +3159,7 @@ async def lesson_delete_callback(callback: CallbackQuery):
     except ValueError:
         await callback.answer("Некорректный урок.", show_alert=True)
         return
-    async with aiosqlite.connect(DATABASE_PATH) as db:
+    async with database_connection() as db:
         cursor = await db.execute("SELECT lessons_json FROM schedules WHERE user_id = ? AND schedule_date = ?", (callback.from_user.id, day_key))
         row = await cursor.fetchone()
         if not row:
@@ -3034,7 +3181,7 @@ async def lesson_delete_callback(callback: CallbackQuery):
 
 @dp.callback_query(F.data == "cabinet:history")
 async def cabinet_history_callback(callback: CallbackQuery):
-    async with aiosqlite.connect(DATABASE_PATH) as db:
+    async with database_connection() as db:
         cursor = await db.execute("SELECT id, schedule_date, created_at FROM schedule_history WHERE user_id = ? ORDER BY id DESC LIMIT 20", (callback.from_user.id,))
         rows = await cursor.fetchall()
     await callback.answer()
@@ -3052,7 +3199,7 @@ async def restore_history_callback(callback: CallbackQuery):
     except ValueError:
         await callback.answer("Некорректная версия.", show_alert=True)
         return
-    async with aiosqlite.connect(DATABASE_PATH) as db:
+    async with database_connection() as db:
         cursor = await db.execute("SELECT schedule_date, lessons_json FROM schedule_history WHERE id = ? AND user_id = ?", (history_id, callback.from_user.id))
         old = await cursor.fetchone()
         if not old:
@@ -3072,7 +3219,7 @@ async def restore_history_callback(callback: CallbackQuery):
 
 @dp.callback_query(F.data == "cabinet:settings")
 async def cabinet_settings_callback(callback: CallbackQuery):
-    async with aiosqlite.connect(DATABASE_PATH) as db:
+    async with database_connection() as db:
         cursor = await db.execute("SELECT change_notifications FROM user_settings WHERE user_id = ?", (callback.from_user.id,))
         row = await cursor.fetchone()
         enabled = bool(row[0]) if row else True
@@ -3083,7 +3230,7 @@ async def cabinet_settings_callback(callback: CallbackQuery):
 
 @dp.callback_query(F.data == "settings:toggle")
 async def toggle_settings_callback(callback: CallbackQuery):
-    async with aiosqlite.connect(DATABASE_PATH) as db:
+    async with database_connection() as db:
         cursor = await db.execute("SELECT change_notifications FROM user_settings WHERE user_id = ?", (callback.from_user.id,))
         row = await cursor.fetchone()
         enabled = not (bool(row[0]) if row else True)
@@ -3095,7 +3242,7 @@ async def toggle_settings_callback(callback: CallbackQuery):
 
 @dp.message(Command("cancel"))
 async def cmd_cancel(message: types.Message):
-    async with aiosqlite.connect(DATABASE_PATH) as db:
+    async with database_connection() as db:
         cursor = await db.execute("DELETE FROM support_sessions WHERE user_id = ?", (message.from_user.id,))
         await db.commit()
     if cursor.rowcount:
@@ -3109,7 +3256,7 @@ async def cmd_support(message: types.Message):
     if not await get_support_admin_ids():
         await message.answer("Поддержка пока не подключена. Владелец должен проверить настройку ADMIN_USER_ID в Railway.")
         return
-    async with aiosqlite.connect(DATABASE_PATH) as db:
+    async with database_connection() as db:
         await db.execute(
             "INSERT INTO support_sessions (user_id, started_at) VALUES (?, ?) "
             "ON CONFLICT(user_id) DO UPDATE SET started_at=excluded.started_at",
@@ -3138,7 +3285,7 @@ async def cmd_support_reply(message: types.Message):
 
 @dp.message(Command("settings"))
 async def cmd_settings(message: types.Message):
-    async with aiosqlite.connect(DATABASE_PATH) as db:
+    async with database_connection() as db:
         cursor = await db.execute("SELECT change_notifications FROM user_settings WHERE user_id = ?", (message.from_user.id,))
         row = await cursor.fetchone()
         enabled = bool(row[0]) if row else True
@@ -3150,7 +3297,7 @@ async def cmd_settings(message: types.Message):
 async def cmd_delete_data(message: types.Message):
     user_id = message.from_user.id
     token = secrets.token_hex(8)
-    async with aiosqlite.connect(DATABASE_PATH) as db:
+    async with database_connection() as db:
         await db.execute(
             "INSERT INTO delete_confirmations (user_id, token, created_at) VALUES (?, ?, ?) "
             "ON CONFLICT(user_id) DO UPDATE SET token=excluded.token, created_at=excluded.created_at",
@@ -3175,7 +3322,7 @@ async def delete_data_confirm(callback: CallbackQuery):
     if owner_id != callback.from_user.id:
         await callback.answer("Это подтверждение принадлежит другому пользователю.", show_alert=True)
         return
-    async with aiosqlite.connect(DATABASE_PATH) as db:
+    async with database_connection() as db:
         await db.execute("BEGIN IMMEDIATE")
         cursor = await db.execute(
             "SELECT token FROM delete_confirmations WHERE user_id = ?",
@@ -3186,7 +3333,7 @@ async def delete_data_confirm(callback: CallbackQuery):
             await callback.answer("Подтверждение уже использовано или устарело.", show_alert=True)
             return
         await db.execute("DELETE FROM delete_confirmations WHERE user_id = ?", (owner_id,))
-        for table in ("schedules", "pending_schedules", "photo_usage", "photo_clarifications", "photo_queue", "schedule_history", "edit_sessions", "free_photo_retries", "user_settings", "support_sessions", "photo_archive", "photo_field_clarifications", "users", "onboarding"):
+        for table in ("schedules", "pending_schedules", "photo_usage", "photo_clarifications", "photo_queue", "schedule_history", "edit_sessions", "free_photo_retries", "user_settings", "support_sessions", "photo_archive", "photo_field_clarifications", "calendar_link_rotations", "users", "onboarding"):
             await db.execute(f"DELETE FROM {table} WHERE user_id = ?", (owner_id,))
         await db.commit()
     await callback.answer("Данные удалены.")
@@ -3206,7 +3353,7 @@ async def delete_data_cancel(callback: CallbackQuery):
     if owner_id != callback.from_user.id:
         await callback.answer("Это подтверждение принадлежит другому пользователю.", show_alert=True)
         return
-    async with aiosqlite.connect(DATABASE_PATH) as db:
+    async with database_connection() as db:
         await db.execute(
             "DELETE FROM delete_confirmations WHERE user_id = ? AND token = ?",
             (owner_id, token),
@@ -3221,7 +3368,7 @@ async def delete_data_cancel(callback: CallbackQuery):
 
 @dp.message(Command("queue"))
 async def cmd_queue(message: types.Message):
-    async with aiosqlite.connect(DATABASE_PATH) as db:
+    async with database_connection() as db:
         cursor = await db.execute(
             "SELECT request_id, status, queued_at, expires_at FROM photo_queue WHERE user_id = ? ORDER BY queued_at",
             (message.from_user.id,),
@@ -3255,7 +3402,7 @@ async def retry_archived_photo(callback: CallbackQuery):
     if not re.fullmatch(r"[a-f0-9]{32}", request_id):
         await callback.answer("Некорректный запрос.", show_alert=True)
         return
-    async with aiosqlite.connect(DATABASE_PATH) as db:
+    async with database_connection() as db:
         await db.execute("BEGIN IMMEDIATE")
         cursor = await db.execute(
             "SELECT photo_file_ids_json, photo_file_sizes_json, caption, expires_at "
@@ -3295,7 +3442,7 @@ async def cancel_queued_photo(callback: CallbackQuery):
     if not request_id or len(request_id) > 80:
         await callback.answer("Некорректный запрос.", show_alert=True)
         return
-    async with aiosqlite.connect(DATABASE_PATH) as db:
+    async with database_connection() as db:
         cursor = await db.execute(
             "SELECT status FROM photo_queue WHERE request_id = ? AND user_id = ?",
             (request_id, callback.from_user.id),
@@ -3328,7 +3475,8 @@ async def main():
     app = web.Application()
     app.router.add_get("/health", health)
     app.router.add_get("/calendar/{token}.ics", calendar_feed)
-    runner = web.AppRunner(app)
+    # Calendar URLs contain bearer secrets; never write request paths to access logs.
+    runner = web.AppRunner(app, access_log=None)
     await runner.setup()
     site = web.TCPSite(runner, "0.0.0.0", PORT)
     await site.start()
