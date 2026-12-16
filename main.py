@@ -2690,7 +2690,7 @@ async def receive_period_date_answer(message: types.Message) -> bool:
         return True
     if phase not in {"await_once_date", "await_repeat_dates"}:
         return False
-    found = re.findall(r"\\d{1,2}[./]\\d{1,2}[./]\\d{4}", message.text)
+    found = re.findall(r"\d{1,2}[./]\d{1,2}[./]\d{4}", message.text)
     dates = [parse_date(x) for x in found[:2]]
     dates = [x for x in dates if x]
     needed = 1 if phase == "await_once_date" else 2
@@ -2822,9 +2822,6 @@ async def handle_schedule(message: types.Message):
     if await try_receive_field_clarification(message):
         return
     if await receive_period_date_answer(message):
-        return
-
-
         return
     async with database_connection() as db:
         cursor = await db.execute("SELECT 1 FROM support_sessions WHERE user_id = ?", (message.from_user.id,))
