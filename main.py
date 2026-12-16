@@ -11,6 +11,7 @@ import re
 import secrets
 import sqlite3
 import time as monotonic_time
+import warnings
 from collections import deque
 from datetime import date, datetime, time, timezone, timedelta
 from pathlib import Path
@@ -1108,6 +1109,12 @@ def confirmation_keyboard(schedule_date: date):
 GROQ_API_KEY = os.environ.get("GROQ_API_KEY", "").strip()
 GROQ_MODEL = os.environ.get("GROQ_MODEL", "qwen/qwen3.8-27b").strip()
 MAX_PHOTO_BYTES = 8 * 1024 * 1024
+MAX_IMAGE_PIXELS = 25_000_000
+MAX_IMAGE_EDGE = 10_000
+MIN_IMAGE_EDGE = 200
+MAX_BATCH_IMAGE_PIXELS = 50_000_000
+ALLOWED_IMAGE_FORMATS = {"JPEG", "PNG", "WEBP"}
+Image.MAX_IMAGE_PIXELS = MAX_IMAGE_PIXELS
 MAX_ALBUM_PHOTOS = 3
 MAX_PHOTOS_PER_24H = 3
 PHOTO_QUEUE_MAX_WAIT_SECONDS = 2 * 60 * 60
@@ -1186,10 +1193,48 @@ def split_complex_image_for_ocr(raw: bytes) -> list:
         return [raw]
 
 
+class UnsafePhotoError(RuntimeError):
+    """An uploaded file is not a safe, supported timetable image."""
+
+
+def validate_image_bytes(raw: bytes) -> tuple[int, int]:
+    """Validate the actual image container before decoding pixels."""
+    if not isinstance(raw, (bytes, bytearray)) or not raw:
+        raise UnsafePhotoError("Файл пустой или повреждён. Отправь фото ещё раз в формате JPG или PNG.")
+    if len(raw) > MAX_PHOTO_BYTES:
+        raise UnsafePhotoError("Одна из фотографий слишком большая. Лимит — 8 МБ.")
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", Image.DecompressionBombWarning)
+            with Image.open(io.BytesIO(raw)) as source:
+                image_format = (source.format or "").upper()
+                width, height = source.size
+                if image_format not in ALLOWED_IMAGE_FORMATS:
+                    raise UnsafePhotoError("Поддерживаются только обычные изображения JPG, PNG и WEBP. Отправь фото как изображение.")
+                if width < MIN_IMAGE_EDGE or height < MIN_IMAGE_EDGE:
+                    raise UnsafePhotoError("Изображение слишком маленькое для чтения расписания. Отправь фото более высокого качества.")
+                if width > MAX_IMAGE_EDGE or height > MAX_IMAGE_EDGE:
+                    raise UnsafePhotoError("Размер изображения слишком большой. Уменьши фото и отправь его снова.")
+                if width * height > MAX_IMAGE_PIXELS:
+                    raise UnsafePhotoError("Изображение имеет слишком высокое разрешение. Уменьши фото и отправь его снова.")
+                if getattr(source, "n_frames", 1) != 1:
+                    raise UnsafePhotoError("Анимированные изображения не поддерживаются. Отправь обычное фото.")
+                source.verify()
+        return width, height
+    except UnsafePhotoError:
+        raise
+    except (Image.DecompressionBombError, Image.DecompressionBombWarning):
+        raise UnsafePhotoError("Изображение имеет небезопасно большое разрешение. Уменьши фото и отправь его снова.")
+    except Exception as exc:
+        raise UnsafePhotoError("Файл не похож на корректное изображение или повреждён. Отправь фото в формате JPG или PNG.") from exc
+
+
 def prepare_image_for_ocr(raw: bytes) -> bytes:
-    """Normalize orientation, contrast and resolution without an extra AI request."""
+    """Normalize a validated image, strip metadata and bound decoded dimensions."""
+    validate_image_bytes(raw)
     try:
         with Image.open(io.BytesIO(raw)) as source:
+            source.load()
             image = ImageOps.exif_transpose(source)
             if image.mode in ("RGBA", "LA") or "transparency" in image.info:
                 rgba = image.convert("RGBA")
@@ -1798,12 +1843,21 @@ async def process_recognized_photo_batch(message: types.Message, photos: list, c
     try:
         image_bytes = []
         photo_quality_warnings = []
+        batch_pixels = 0
         for photo in photos:
+            if not getattr(photo, "file_id", None):
+                raise UnsafePhotoError("Не удалось получить фотографию из Telegram. Отправь её ещё раз.")
+            if photo.file_size is not None and photo.file_size > MAX_PHOTO_BYTES:
+                raise UnsafePhotoError("Одна из фотографий слишком большая. Лимит — 8 МБ.")
             file = await bot.get_file(photo.file_id)
+            if not file or not file.file_path:
+                raise UnsafePhotoError("Telegram не смог предоставить файл. Отправь фото ещё раз.")
             stream = await bot.download_file(file.file_path)
             raw = stream.getvalue() if hasattr(stream, "getvalue") else stream.read()
-            if len(raw) > MAX_PHOTO_BYTES:
-                raise RuntimeError("Одна из фотографий слишком большая. Лимит — 8 МБ.")
+            width, height = validate_image_bytes(raw)
+            batch_pixels += width * height
+            if batch_pixels > MAX_BATCH_IMAGE_PIXELS:
+                raise UnsafePhotoError("Общее разрешение фотографий слишком большое. Отправь изображения меньшего размера.")
             photo_quality_warnings.extend(assess_photo_quality(raw))
             prepared = prepare_image_for_ocr(raw)
             tiles = split_complex_image_for_ocr(prepared)
@@ -1919,7 +1973,10 @@ async def process_recognized_photo_batch(message: types.Message, photos: list, c
         await clear_free_photo_retry(message.from_user.id)
         await show_recognized_schedule(message.from_user.id, days, status, photo_quality_warnings)
     except Exception as exc:
-        if isinstance(exc, RuntimeError) and ("фото покрупнее" in str(exc).lower() or "более чёт" in str(exc).lower() or "подготовить фотографию" in str(exc).lower()):
+        if isinstance(exc, UnsafePhotoError) or (
+            isinstance(exc, RuntimeError)
+            and ("фото покрупнее" in str(exc).lower() or "более чёт" in str(exc).lower() or "подготовить фотографию" in str(exc).lower())
+        ):
             await release_photo_quota(request_id) if request_id else None
             await grant_free_photo_retry(message.from_user.id)
         logger.warning("Photo schedule processing failed: %s", type(exc).__name__)
@@ -1927,7 +1984,10 @@ async def process_recognized_photo_batch(message: types.Message, photos: list, c
         try:
             await status.edit_text(
                 html.escape(text),
-                reply_markup=photo_retry_keyboard(request_id) if request_id and isinstance(exc, RuntimeError) and ("фото покрупнее" in str(exc).lower() or "более чёт" in str(exc).lower() or "подготовить фотографию" in str(exc).lower()) else None,
+                reply_markup=photo_retry_keyboard(request_id) if request_id and (
+                    isinstance(exc, UnsafePhotoError)
+                    or (isinstance(exc, RuntimeError) and ("фото покрупнее" in str(exc).lower() or "более чёт" in str(exc).lower() or "подготовить фотографию" in str(exc).lower()))
+                ) else None,
             )
         except Exception:
             await message.answer(html.escape(text))
