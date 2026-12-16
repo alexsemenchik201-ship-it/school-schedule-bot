@@ -279,6 +279,56 @@ def create_ics(schedules) -> bytes:
     return ("\r\n".join(fold_ics_line(line) for line in lines) + "\r\n").encode("utf-8")
 
 
+ADMIN_ROLES = {
+    "owner": "👑 Владелец",
+    "admin": "🛠 Администратор",
+    "moderator": "💬 Модератор",
+}
+
+
+async def get_admin_role(user_id: int):
+    async with aiosqlite.connect(DATABASE_PATH) as db:
+        cursor = await db.execute(
+            "SELECT role FROM admin_users WHERE user_id = ?", (user_id,)
+        )
+        row = await cursor.fetchone()
+    return row[0] if row else None
+
+
+async def admin_has_access(user_id: int, allowed_roles):
+    return await get_admin_role(user_id) in allowed_roles
+
+
+async def get_support_admin_ids():
+    async with aiosqlite.connect(DATABASE_PATH) as db:
+        cursor = await db.execute(
+            "SELECT user_id FROM admin_users WHERE role IN ('owner', 'admin', 'moderator') ORDER BY "
+            "CASE role WHEN 'owner' THEN 0 WHEN 'admin' THEN 1 ELSE 2 END, user_id"
+        )
+        return [row[0] for row in await cursor.fetchall()]
+
+
+async def write_admin_audit(actor_id: int, action: str, target_user_id=None, details=""):
+    async with aiosqlite.connect(DATABASE_PATH) as db:
+        await db.execute(
+            "INSERT INTO admin_audit_log (actor_id, action, target_user_id, details, created_at) "
+            "VALUES (?, ?, ?, ?, ?)",
+            (actor_id, action, target_user_id, str(details)[:1000], datetime.now(timezone.utc).isoformat()),
+        )
+        await db.commit()
+
+
+def admin_panel_keyboard(role: str):
+    rows = [
+        [InlineKeyboardButton(text="📊 Статистика", callback_data="admin:stats")],
+    ]
+    if role in ("owner", "admin"):
+        rows.append([InlineKeyboardButton(text="⏳ Очередь фото", callback_data="admin:queue")])
+    if role == "owner":
+        rows.append([InlineKeyboardButton(text="👥 Список команды", callback_data="admin:list")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
 async def init_db():
     Path(DATABASE_PATH).parent.mkdir(parents=True, exist_ok=True)
     async with aiosqlite.connect(DATABASE_PATH) as db:
@@ -400,6 +450,31 @@ async def init_db():
                 expires_at TEXT NOT NULL
             )
         """)
+        await db.execute("""
+            CREATE TABLE IF NOT EXISTS admin_users (
+                user_id INTEGER PRIMARY KEY,
+                role TEXT NOT NULL CHECK(role IN ('owner', 'admin', 'moderator')),
+                added_by INTEGER,
+                created_at TEXT NOT NULL
+            )
+        """)
+        await db.execute("""
+            CREATE TABLE IF NOT EXISTS admin_audit_log (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                actor_id INTEGER NOT NULL,
+                action TEXT NOT NULL,
+                target_user_id INTEGER,
+                details TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL
+            )
+        """)
+        if ADMIN_USER_ID.isdigit():
+            owner_id = int(ADMIN_USER_ID)
+            await db.execute(
+                "INSERT INTO admin_users (user_id, role, added_by, created_at) VALUES (?, 'owner', ?, ?) "
+                "ON CONFLICT(user_id) DO UPDATE SET role='owner'",
+                (owner_id, owner_id, datetime.now(timezone.utc).isoformat()),
+            )
         await db.commit()
 
 
@@ -581,8 +656,8 @@ async def cmd_myid(message: types.Message):
 
 @dp.message(Command("stats"))
 async def cmd_stats(message: types.Message):
-    if not ADMIN_USER_ID or str(message.from_user.id) != ADMIN_USER_ID:
-        await message.answer("Команда доступна только администратору.")
+    if not await admin_has_access(message.from_user.id, ("owner", "admin")):
+        await message.answer("Команда доступна только владельцу или администратору.")
         return
 
     async with aiosqlite.connect(DATABASE_PATH) as db:
@@ -608,6 +683,169 @@ async def cmd_stats(message: types.Message):
         f"🕒 Последнее обновление расписания: <code>{html.escape(last_update or 'пока нет')}</code>"
     )
     await message.answer(text, parse_mode=ParseMode.HTML)
+
+
+
+
+@dp.message(Command("admin"))
+async def cmd_admin(message: types.Message):
+    role = await get_admin_role(message.from_user.id)
+    if not role:
+        await message.answer("⛔ У тебя нет доступа к панели администратора.")
+        return
+    await message.answer(
+        "🛡 <b>Панель управления ботом</b>\n\n"
+        f"Твоя роль: <b>{ADMIN_ROLES[role]}</b>\n\n"
+        "Управление командой доступно только владельцу:\n"
+        "<code>/admin_add USER_ID admin</code> — добавить администратора\n"
+        "<code>/admin_add USER_ID moderator</code> — добавить модератора\n"
+        "<code>/admin_remove USER_ID</code> — убрать доступ\n"
+        "<code>/admin_list</code> — список команды",
+        parse_mode=ParseMode.HTML,
+        reply_markup=admin_panel_keyboard(role),
+    )
+    await write_admin_audit(message.from_user.id, "open_admin_panel")
+
+
+@dp.message(Command("admin_add"))
+async def cmd_admin_add(message: types.Message):
+    if await get_admin_role(message.from_user.id) != "owner":
+        await message.answer("⛔ Добавлять администраторов и модераторов может только владелец.")
+        return
+    parts = (message.text or "").split()
+    if len(parts) != 3 or not parts[1].isdigit() or parts[2].lower() not in ("admin", "moderator"):
+        await message.answer("Формат: /admin_add USER_ID admin\nили /admin_add USER_ID moderator")
+        return
+    target_id, role = int(parts[1]), parts[2].lower()
+    if target_id == message.from_user.id:
+        await message.answer("Ты уже владелец.")
+        return
+    async with aiosqlite.connect(DATABASE_PATH) as db:
+        await db.execute(
+            "INSERT INTO admin_users (user_id, role, added_by, created_at) VALUES (?, ?, ?, ?) "
+            "ON CONFLICT(user_id) DO UPDATE SET role=excluded.role, added_by=excluded.added_by",
+            (target_id, role, message.from_user.id, datetime.now(timezone.utc).isoformat()),
+        )
+        await db.commit()
+    await write_admin_audit(message.from_user.id, "set_admin_role", target_id, role)
+    await message.answer(f"✅ Пользователю <code>{target_id}</code> назначена роль: <b>{ADMIN_ROLES[role]}</b>.", parse_mode=ParseMode.HTML)
+
+
+@dp.message(Command("admin_remove"))
+async def cmd_admin_remove(message: types.Message):
+    if await get_admin_role(message.from_user.id) != "owner":
+        await message.answer("⛔ Управлять доступом может только владелец.")
+        return
+    parts = (message.text or "").split()
+    if len(parts) != 2 or not parts[1].isdigit():
+        await message.answer("Формат: /admin_remove USER_ID")
+        return
+    target_id = int(parts[1])
+    if ADMIN_USER_ID.isdigit() and target_id == int(ADMIN_USER_ID):
+        await message.answer("Нельзя удалить главного владельца из настроек бота.")
+        return
+    async with aiosqlite.connect(DATABASE_PATH) as db:
+        cursor = await db.execute("DELETE FROM admin_users WHERE user_id = ? AND role != 'owner'", (target_id,))
+        await db.commit()
+    if cursor.rowcount:
+        await write_admin_audit(message.from_user.id, "remove_admin_access", target_id)
+        await message.answer(f"✅ Доступ пользователя <code>{target_id}</code> отозван.", parse_mode=ParseMode.HTML)
+    else:
+        await message.answer("Такой администратор или модератор не найден. Владельца удалить нельзя.")
+
+
+@dp.message(Command("admin_list"))
+async def cmd_admin_list(message: types.Message):
+    if await get_admin_role(message.from_user.id) != "owner":
+        await message.answer("⛔ Список команды доступен только владельцу.")
+        return
+    async with aiosqlite.connect(DATABASE_PATH) as db:
+        cursor = await db.execute("SELECT user_id, role, created_at FROM admin_users ORDER BY CASE role WHEN 'owner' THEN 0 WHEN 'admin' THEN 1 ELSE 2 END, user_id")
+        rows = await cursor.fetchall()
+    if not rows:
+        await message.answer("Команда пока не создана.")
+        return
+    lines = ["👥 <b>Команда бота</b>"]
+    for user_id, role, created_at in rows:
+        lines.append(f"\n{ADMIN_ROLES[role]} · <code>{user_id}</code> · {html.escape(created_at[:10])}")
+    await message.answer("\n".join(lines), parse_mode=ParseMode.HTML)
+
+
+@dp.callback_query(F.data.startswith("admin:"))
+async def admin_panel_callback(callback: CallbackQuery):
+    role = await get_admin_role(callback.from_user.id)
+    if not role:
+        await callback.answer("Нет доступа.", show_alert=True)
+        return
+    action = callback.data.split(":", 1)[1]
+    if action == "stats":
+        if role not in ("owner", "admin"):
+            await callback.answer("Статистика доступна администраторам.", show_alert=True)
+            return
+        await callback.answer()
+        await cmd_stats_from_callback(callback)
+        return
+    if action == "queue":
+        if role not in ("owner", "admin"):
+            await callback.answer("Нет доступа.", show_alert=True)
+            return
+        async with aiosqlite.connect(DATABASE_PATH) as db:
+            cursor = await db.execute("SELECT status, COUNT(*) FROM photo_queue GROUP BY status")
+            counts = {row[0]: row[1] for row in await cursor.fetchall()}
+        await callback.answer()
+        await callback.message.answer(
+            "⏳ <b>Очередь распознавания</b>\n"
+            f"Ожидают: <b>{counts.get('queued', 0)}</b>\n"
+            f"Обрабатываются: <b>{counts.get('processing', 0)}</b>\n"
+            f"Всего: <b>{sum(counts.values())}</b>",
+            parse_mode=ParseMode.HTML,
+        )
+        await write_admin_audit(callback.from_user.id, "view_global_queue")
+        return
+    if action == "list":
+        if role != "owner":
+            await callback.answer("Только владелец может просматривать команду.", show_alert=True)
+            return
+        await callback.answer()
+        await cmd_admin_list_from_callback(callback)
+        return
+    await callback.answer("Неизвестное действие.", show_alert=True)
+
+
+async def cmd_stats_from_callback(callback: CallbackQuery):
+    async with aiosqlite.connect(DATABASE_PATH) as db:
+        cursor = await db.execute("SELECT COUNT(*) FROM onboarding")
+        started_users = (await cursor.fetchone())[0]
+        cursor = await db.execute("SELECT COUNT(*) FROM users")
+        calendar_users = (await cursor.fetchone())[0]
+        cursor = await db.execute("SELECT COUNT(DISTINCT user_id), COUNT(*) FROM schedules")
+        schedule_users, schedule_days = await cursor.fetchone()
+        cursor = await db.execute("SELECT lessons_json FROM schedules")
+        rows = await cursor.fetchall()
+        total_events = sum(len(json.loads(row[0])) for row in rows)
+        cursor = await db.execute("SELECT MAX(updated_at) FROM schedules")
+        last_update = (await cursor.fetchone())[0]
+    await callback.message.answer(
+        "📊 <b>Статистика школьного бота</b>\n\n"
+        f"👤 Запустили бота: <b>{started_users}</b>\n"
+        f"📅 Создано персональных календарей: <b>{calendar_users}</b>\n"
+        f"🗓 Пользуются расписанием: <b>{schedule_users}</b>\n"
+        f"📚 Сохранено учебных дней: <b>{schedule_days}</b>\n"
+        f"🔔 Всего событий в календарях: <b>{total_events}</b>\n"
+        f"🕒 Последнее обновление: <code>{html.escape(last_update or 'пока нет')}</code>",
+        parse_mode=ParseMode.HTML,
+    )
+    await write_admin_audit(callback.from_user.id, "view_statistics")
+
+
+async def cmd_admin_list_from_callback(callback: CallbackQuery):
+    async with aiosqlite.connect(DATABASE_PATH) as db:
+        cursor = await db.execute("SELECT user_id, role, created_at FROM admin_users ORDER BY CASE role WHEN 'owner' THEN 0 WHEN 'admin' THEN 1 ELSE 2 END, user_id")
+        rows = await cursor.fetchall()
+    lines = ["👥 <b>Команда бота</b>"]
+    for user_id, role, created_at in rows:
+        lines.append(f"\n{ADMIN_ROLES[role]} · <code>{user_id}</code> · {html.escape(created_at[:10])}")
+    await callback.message.answer("\n".join(lines), parse_mode=ParseMode.HTML)
 
 
 @dp.message(Command("subscribe"))
@@ -1460,24 +1698,31 @@ async def handle_schedule(message: types.Message):
         cursor = await db.execute("SELECT 1 FROM support_sessions WHERE user_id = ?", (message.from_user.id,))
         support_active = await cursor.fetchone()
     if support_active and not (message.text or "").startswith("/"):
-        if not ADMIN_USER_ID.isdigit():
+        admin_ids = await get_support_admin_ids()
+        if not admin_ids:
             await message.answer("Обращения в поддержку пока не настроены. Попробуй позже.")
         else:
-            try:
-                user = message.from_user
-                await bot.send_message(
-                    int(ADMIN_USER_ID),
-                    "🆘 <b>Обращение в поддержку</b>\\n"
-                    f"Пользователь: <code>{user.id}</code>\\n"
-                    f"Имя: {html.escape(user.full_name or 'не указано')}\\n"
-                    f"Username: @{html.escape(user.username or 'нет')}\\n\\n"
-                    f"{html.escape(message.text[:3500])}",
-                    parse_mode=ParseMode.HTML,
-                )
-                await message.answer("✅ Сообщение отправлено в поддержку. Ответ придёт сюда.")
-            except Exception:
-                logger.exception("Could not forward support message")
-                await message.answer("Не удалось отправить обращение. Попробуй позже.")
+            user = message.from_user
+            delivered = 0
+            for admin_id in admin_ids:
+                try:
+                    await bot.send_message(
+                        admin_id,
+                        "🆘 <b>Обращение в поддержку</b>\\n"
+                        f"Пользователь: <code>{user.id}</code>\\n"
+                        f"Имя: {html.escape(user.full_name or 'не указано')}\\n"
+                        f"Username: @{html.escape(user.username or 'нет')}\\n\\n"
+                        f"{html.escape(message.text[:3500])}",
+                        parse_mode=ParseMode.HTML,
+                    )
+                    delivered += 1
+                except Exception:
+                    logger.exception("Could not forward support message to admin %s", admin_id)
+            if delivered:
+                await message.answer("✅ Сообщение отправлено команде поддержки. Ответ придёт сюда.")
+                await write_admin_audit(user.id, "support_message_forwarded", details=f"delivered_to={delivered}")
+            else:
+                await message.answer("Не удалось доставить обращение команде поддержки. Попробуй позже.")
         async with aiosqlite.connect(DATABASE_PATH) as db:
             await db.execute("DELETE FROM support_sessions WHERE user_id = ?", (message.from_user.id,))
             await db.commit()
@@ -2121,8 +2366,8 @@ async def cmd_cancel(message: types.Message):
 
 @dp.message(Command("support"))
 async def cmd_support(message: types.Message):
-    if not ADMIN_USER_ID.isdigit():
-        await message.answer("Поддержка пока не подключена. Администратор должен настроить ADMIN_USER_ID в Railway.")
+    if not await get_support_admin_ids():
+        await message.answer("Поддержка пока не подключена. Владелец должен проверить настройку ADMIN_USER_ID в Railway.")
         return
     async with aiosqlite.connect(DATABASE_PATH) as db:
         await db.execute(
@@ -2136,8 +2381,8 @@ async def cmd_support(message: types.Message):
 
 @dp.message(Command("reply"))
 async def cmd_support_reply(message: types.Message):
-    if not ADMIN_USER_ID.isdigit() or message.from_user.id != int(ADMIN_USER_ID):
-        await message.answer("Команда доступна только администратору.")
+    if not await admin_has_access(message.from_user.id, ("owner", "admin", "moderator")):
+        await message.answer("Команда доступна только команде поддержки.")
         return
     parts = (message.text or "").split(maxsplit=2)
     if len(parts) < 3 or not parts[1].isdigit():
@@ -2145,6 +2390,7 @@ async def cmd_support_reply(message: types.Message):
         return
     try:
         await bot.send_message(int(parts[1]), "💬 <b>Ответ поддержки:</b>\\n" + html.escape(parts[2]), parse_mode=ParseMode.HTML)
+        await write_admin_audit(message.from_user.id, "support_reply_sent", int(parts[1]))
         await message.answer("✅ Ответ отправлен.")
     except Exception:
         await message.answer("Не удалось отправить ответ этому пользователю.")
