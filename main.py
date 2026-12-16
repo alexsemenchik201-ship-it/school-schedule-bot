@@ -2009,6 +2009,10 @@ class QueuedPhotoStatus:
         )
 
 
+class PhotoQueueCapacityError(Exception):
+    pass
+
+
 async def persist_photo_queue_item(item):
     message = item["message"]
     status = item["status"]
@@ -2020,6 +2024,22 @@ async def persist_photo_queue_item(item):
     file_ids_json = json.dumps([p.file_id for p in item["photos"]])
     file_sizes_json = json.dumps([p.file_size or 0 for p in item["photos"]])
     async with aiosqlite.connect(DATABASE_PATH) as db:
+        await db.execute("BEGIN IMMEDIATE")
+        cursor = await db.execute(
+            "SELECT COUNT(*) FROM photo_queue WHERE user_id = ? AND status IN ('queued', 'processing')",
+            (message.from_user.id,),
+        )
+        user_pending = (await cursor.fetchone())[0]
+        cursor = await db.execute(
+            "SELECT COUNT(*) FROM photo_queue WHERE status IN ('queued', 'processing')"
+        )
+        global_pending = (await cursor.fetchone())[0]
+        if user_pending >= MAX_PENDING_PHOTO_REQUESTS_PER_USER:
+            await db.rollback()
+            raise PhotoQueueCapacityError("У тебя уже есть два активных запроса. Дождись завершения одного из них.")
+        if global_pending >= MAX_PENDING_PHOTO_REQUESTS_GLOBAL:
+            await db.rollback()
+            raise PhotoQueueCapacityError("Сейчас очередь переполнена. Попробуй отправить фото немного позже.")
         await db.execute(
             """INSERT INTO photo_queue
                (request_id, user_id, chat_id, status_message_id, photo_file_ids_json,
@@ -2194,9 +2214,15 @@ async def handle_recognized_photo_batch(message: types.Message, photos: list, ca
     }
     try:
         await persist_photo_queue_item(item)
+    except PhotoQueueCapacityError as exc:
+        item["cancelled"] = True
+        await release_photo_quota(request_id)
+        await status.edit_text(str(exc))
+        return
     except Exception:
         item["cancelled"] = True
         await release_photo_quota(request_id)
+        logger.exception("Could not persist photo queue item")
         await status.edit_text("Не удалось добавить фото в очередь. Попробуй отправить их ещё раз.")
         return
     _photo_queue.put_nowait(item)
@@ -2230,7 +2256,7 @@ async def flush_photo_album(group_id: str):
         first_message = album[0]["message"]
         photos = [item["photo"] for item in album]
         captions = [item["caption"] for item in album if item["caption"]]
-        await handle_recognized_photo_batch(first_message, photos, " ".join(captions))
+        await handle_recognized_photo_batch(first_message, photos, " ".join(captions)[:MAX_PHOTO_CAPTION_CHARS])
     except asyncio.CancelledError:
         raise
     except Exception:
@@ -2245,22 +2271,36 @@ async def handle_schedule_photo(message: types.Message):
         await message.answer("Распознавание фото пока не настроено. Администратору нужно проверить GROQ_API_KEY в Railway.")
         return
     if message.media_group_id:
-        group_id = str(message.media_group_id)
-        album = _photo_albums.setdefault(group_id, [])
+        group_id = f"{message.chat.id}:{message.media_group_id}"
+        album = _photo_albums.get(group_id)
+        if album is None:
+            user_album_count = sum(
+                1 for pending_album in _photo_albums.values()
+                if pending_album and pending_album[0]["user_id"] == message.from_user.id
+            )
+            if len(_photo_albums) >= MAX_ACTIVE_ALBUMS_GLOBAL:
+                await message.answer("Сейчас обрабатывается много фотоальбомов. Попробуй отправить фото чуть позже.")
+                return
+            if user_album_count >= MAX_ACTIVE_ALBUMS_PER_USER:
+                await message.answer("У тебя уже собираются два фотоальбома. Дождись их обработки.")
+                return
+            album = []
+            _photo_albums[group_id] = album
         if len(album) >= MAX_ALBUM_PHOTOS:
             await message.answer(f"В одном наборе можно отправить не больше {MAX_ALBUM_PHOTOS} фото.")
             return
         album.append({
             "message": message,
             "photo": message.photo[-1],
-            "caption": message.caption or "",
+            "caption": (message.caption or "")[:MAX_PHOTO_CAPTION_CHARS],
+            "user_id": message.from_user.id,
         })
         old_task = _photo_album_tasks.get(group_id)
         if old_task:
             old_task.cancel()
         _photo_album_tasks[group_id] = asyncio.create_task(flush_photo_album(group_id))
         return
-    await handle_recognized_photo_batch(message, [message.photo[-1]], message.caption or "")
+    await handle_recognized_photo_batch(message, [message.photo[-1]], (message.caption or "")[:MAX_PHOTO_CAPTION_CHARS])
 
 @dp.message(F.text, ~F.text.startswith("/"))
 async def handle_schedule(message: types.Message):
