@@ -326,6 +326,7 @@ def admin_panel_keyboard(role: str):
         rows.append([InlineKeyboardButton(text="⏳ Очередь фото", callback_data="admin:queue")])
     if role == "owner":
         rows.append([InlineKeyboardButton(text="👥 Список команды", callback_data="admin:list")])
+        rows.append([InlineKeyboardButton(text="📜 Журнал действий", callback_data="admin:logs")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
@@ -720,7 +721,15 @@ async def cmd_admin_add(message: types.Message):
     if target_id == message.from_user.id:
         await message.answer("Ты уже владелец.")
         return
+    if ADMIN_USER_ID.isdigit() and target_id == int(ADMIN_USER_ID):
+        await message.answer("Главному владельцу нельзя изменить роль.")
+        return
     async with aiosqlite.connect(DATABASE_PATH) as db:
+        existing = await db.execute("SELECT role FROM admin_users WHERE user_id = ?", (target_id,))
+        existing_row = await existing.fetchone()
+        if existing_row and existing_row[0] == "owner":
+            await message.answer("Нельзя изменить роль владельца.")
+            return
         await db.execute(
             "INSERT INTO admin_users (user_id, role, added_by, created_at) VALUES (?, ?, ?, ?) "
             "ON CONFLICT(user_id) DO UPDATE SET role=excluded.role, added_by=excluded.added_by",
@@ -808,6 +817,31 @@ async def admin_panel_callback(callback: CallbackQuery):
             return
         await callback.answer()
         await cmd_admin_list_from_callback(callback)
+        return
+    if action == "logs":
+        if role != "owner":
+            await callback.answer("Журнал доступен только владельцу.", show_alert=True)
+            return
+        async with aiosqlite.connect(DATABASE_PATH) as db:
+            cursor = await db.execute(
+                "SELECT actor_id, action, target_user_id, details, created_at "
+                "FROM admin_audit_log ORDER BY id DESC LIMIT 20"
+            )
+            logs = await cursor.fetchall()
+        await callback.answer()
+        if not logs:
+            await callback.message.answer("Журнал действий пока пуст.")
+        else:
+            lines = ["📜 <b>Последние действия команды</b>"]
+            for actor, action_name, target, details, created in logs:
+                target_text = f" → <code>{target}</code>" if target else ""
+                detail_text = f" · {html.escape(details)}" if details else ""
+                lines.append(
+                    f"\n<code>{html.escape(created[11:19])}</code> "
+                    f"<code>{actor}</code>: {html.escape(action_name)}{target_text}{detail_text}"
+                )
+            await callback.message.answer("\n".join(lines), parse_mode=ParseMode.HTML)
+        await write_admin_audit(callback.from_user.id, "view_admin_audit_log")
         return
     await callback.answer("Неизвестное действие.", show_alert=True)
 
