@@ -559,7 +559,16 @@ async def calendar_feed(request: web.Request):
 
 
 async def health(request: web.Request):
-    return web.json_response({"status": "ok"})
+    try:
+        async with aiosqlite.connect(DATABASE_PATH, timeout=5) as db:
+            await db.execute("SELECT 1")
+        return web.json_response({"status": "ok", "database": "ok"})
+    except Exception:
+        logger.exception("Health check failed: database is unavailable")
+        return web.json_response(
+            {"status": "unhealthy", "database": "unavailable"},
+            status=503,
+        )
 
 
 def subscription_keyboard(url: str):
@@ -956,7 +965,7 @@ async def recognize_schedule_images(images: list, caption: str = ""):
         "Ты распознаёшь школьное расписание с фотографий. На изображениях могут быть "
         "таблица с днями недели в столбцах и уроками в строках либо список уроков на день. "
         "Поддерживай русский язык. Верни ТОЛЬКО валидный JSON без Markdown по схеме: "
-        '{"days":[{"date":"YYYY-MM-DD","lessons":[{"start":"HH:MM","end":"HH:MM",'
+        '{"days":[{"date":"YYYY-MM-DD","weekday":"ПН","lessons":[{"start":"HH:MM","end":"HH:MM",'
         '"subject":"название","teacher":"","room":""}]}],"missing_info":[],'
         '"clarification":null} . '
         "Если на фото есть несколько возможных классов, параллелей, подгрупп, смен или "
@@ -979,8 +988,10 @@ async def recognize_schedule_images(images: list, caption: str = ""):
         "в missing_info. Для таблицы сопоставь каждый столбец правильному дню и дате. "
         "Если подпись содержит диапазон недели, используй его для дат дней недели. "
         "Не добавляй субботу и воскресенье. Учитывай только уроки, явно видимые на фото. "
-        "Все даты возвращай в ISO YYYY-MM-DD. Время в 24-часовом формате HH:MM. "
-        "Пустые teacher и room допустимы. Если распознать расписание невозможно, верни "
+        "Все даты возвращай в ISO YYYY-MM-DD. Для каждого дня укажи weekday как ПН, ВТ, СР, ЧТ или ПТ "
+        "по заголовку таблицы; если заголовок не виден, оставь weekday пустым. Не выводи день недели из догадки. "
+        "Время в 24-часовом формате HH:MM. Пустые teacher и room допустимы. "
+        "Если распознать расписание невозможно, верни "
         '{"days":[],"missing_info":["Не удалось разобрать расписание на фото"]}.'
         + (f" Подпись пользователя: {caption}" if caption else "")
     )
@@ -1083,13 +1094,32 @@ def validate_recognized_days(data: dict):
             continue
         try:
             day_date = date.fromisoformat(str(item.get("date", "")))
-        except ValueError:
+        except (ValueError, TypeError):
             missing.append("Не удалось определить точную дату расписания.")
             continue
         if day_date.weekday() > 4:
             continue
+        weekday_raw = str(item.get("weekday", "") or "").strip().casefold()
+        weekday_map = {
+            "пн": 0, "понедельник": 0,
+            "вт": 1, "вторник": 1,
+            "ср": 2, "среда": 2,
+            "чт": 3, "четверг": 3,
+            "пт": 4, "пятница": 4,
+        }
+        if weekday_raw:
+            if weekday_raw not in weekday_map:
+                missing.append(f"Не удалось проверить день недели для {day_date.strftime('%d.%m.%Y')}.")
+                continue
+            if weekday_map[weekday_raw] != day_date.weekday():
+                missing.append(f"Дата и день недели не совпадают для {day_date.strftime('%d.%m.%Y')}. Проверь заголовок таблицы.")
+                continue
+        raw_lessons = item.get("lessons", [])
+        if not isinstance(raw_lessons, list):
+            missing.append(f"Не удалось прочитать список уроков на {day_date.strftime('%d.%m.%Y')}.")
+            continue
         lessons = []
-        for lesson in item.get("lessons", []):
+        for lesson in raw_lessons:
             if not isinstance(lesson, dict):
                 continue
             start = str(lesson.get("start", "")).strip()
@@ -1112,7 +1142,22 @@ def validate_recognized_days(data: dict):
                 "room": str(lesson.get("room", "") or "")[:40],
             })
         if lessons:
-            days[day_date] = lessons
+            # Several photos may contain different parts of the same day.
+            # Merge them instead of silently replacing the earlier photo's lessons.
+            merged = days.setdefault(day_date, [])
+            seen = {
+                (x["start"], x["end"], x["subject"].casefold(),
+                 x["teacher"].casefold(), x["room"].casefold())
+                for x in merged
+            }
+            for lesson in lessons:
+                key = (
+                    lesson["start"], lesson["end"], lesson["subject"].casefold(),
+                    lesson["teacher"].casefold(), lesson["room"].casefold(),
+                )
+                if key not in seen:
+                    merged.append(lesson)
+                    seen.add(key)
     return days, list(dict.fromkeys(str(x)[:180] for x in missing if x))
 
 
