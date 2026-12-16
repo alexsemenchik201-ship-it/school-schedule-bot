@@ -404,10 +404,9 @@ def verify_admin_callback(user_id: int, callback_data: str):
 
 
 def admin_panel_keyboard(role: str, user_id: int):
-    rows = [
-        [InlineKeyboardButton(text="📊 Статистика", callback_data=admin_callback_data(user_id, "stats"))],
-    ]
+    rows = []
     if role in ("owner", "admin"):
+        rows.append([InlineKeyboardButton(text="📊 Статистика", callback_data=admin_callback_data(user_id, "stats"))])
         rows.append([InlineKeyboardButton(text="⏳ Очередь фото", callback_data=admin_callback_data(user_id, "queue"))])
     if role == "owner":
         rows.append([InlineKeyboardButton(text="👥 Список команды", callback_data=admin_callback_data(user_id, "list"))])
