@@ -698,6 +698,7 @@ async def cmd_admin(message: types.Message):
         "🛡 <b>Панель управления ботом</b>\n\n"
         f"Твоя роль: <b>{ADMIN_ROLES[role]}</b>\n\n"
         "Управление командой доступно только владельцу:\n"
+        "<code>/admin_add USER_ID owner</code> — добавить владельца\n"
         "<code>/admin_add USER_ID admin</code> — добавить администратора\n"
         "<code>/admin_add USER_ID moderator</code> — добавить модератора\n"
         "<code>/admin_remove USER_ID</code> — убрать доступ\n"
@@ -711,11 +712,11 @@ async def cmd_admin(message: types.Message):
 @dp.message(Command("admin_add"))
 async def cmd_admin_add(message: types.Message):
     if await get_admin_role(message.from_user.id) != "owner":
-        await message.answer("⛔ Добавлять администраторов и модераторов может только владелец.")
+        await message.answer("⛔ Добавлять владельцев, администраторов и модераторов может только владелец.")
         return
     parts = (message.text or "").split()
-    if len(parts) != 3 or not parts[1].isdigit() or parts[2].lower() not in ("admin", "moderator"):
-        await message.answer("Формат: /admin_add USER_ID admin\nили /admin_add USER_ID moderator")
+    if len(parts) != 3 or not parts[1].isdigit() or parts[2].lower() not in ("owner", "admin", "moderator"):
+        await message.answer("Формат: /admin_add USER_ID owner\nили /admin_add USER_ID admin\nили /admin_add USER_ID moderator")
         return
     target_id, role = int(parts[1]), parts[2].lower()
     if target_id == message.from_user.id:
