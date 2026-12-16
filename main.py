@@ -93,6 +93,32 @@ class AntiSpamMiddleware(BaseMiddleware):
 
 
 anti_spam_middleware = AntiSpamMiddleware()
+
+
+class PrivateChatMiddleware(BaseMiddleware):
+    """Keep personal schedules, support messages and calendar links out of group chats."""
+    async def __call__(self, handler, event, data):
+        if isinstance(event, types.Message) and event.chat.type != "private":
+            await event.answer(
+                "🔒 Для защиты персональных расписаний бот работает только в личных сообщениях. "
+                "Открой бота и отправь команду там."
+            )
+            return None
+        if isinstance(event, CallbackQuery):
+            message = event.message
+            chat = getattr(message, "chat", None)
+            if chat is not None and chat.type != "private":
+                await event.answer(
+                    "🔒 Это действие доступно только в личном чате с ботом.",
+                    show_alert=True,
+                )
+                return None
+        return await handler(event, data)
+
+
+private_chat_middleware = PrivateChatMiddleware()
+dp.message.middleware(private_chat_middleware)
+dp.callback_query.middleware(private_chat_middleware)
 dp.message.middleware(anti_spam_middleware)
 dp.callback_query.middleware(anti_spam_middleware)
 
@@ -605,11 +631,13 @@ async def init_db():
 
 async def get_feed_token(user_id: int) -> str:
     async with database_connection() as db:
+        await db.execute("BEGIN IMMEDIATE")
         cursor = await db.execute(
             "SELECT feed_token FROM users WHERE user_id = ?", (user_id,)
         )
         row = await cursor.fetchone()
         if row:
+            await db.commit()
             return row[0]
 
         # New links use independent random bearer secrets. Existing links are preserved.
