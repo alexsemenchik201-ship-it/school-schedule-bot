@@ -608,6 +608,41 @@ async def create_database_backup():
             except OSError:
                 logger.warning("Could not remove an expired database backup")
         logger.info("Verified database backup created: %s", final_path.name)
+
+        # Optional independent S3-compatible destination. Local backups remain available
+        # when remote storage is not configured or temporarily unreachable.
+        bucket = os.environ.get("BACKUP_S3_BUCKET", "").strip()
+        endpoint = os.environ.get("BACKUP_S3_ENDPOINT", "").strip()
+        access_key = os.environ.get("BACKUP_S3_ACCESS_KEY", "").strip()
+        secret_key = os.environ.get("BACKUP_S3_SECRET_KEY", "").strip()
+        if any((bucket, endpoint, access_key, secret_key)):
+            if not all((bucket, endpoint, access_key, secret_key)):
+                logger.error("Remote backup is partially configured; set all BACKUP_S3_* variables.")
+            else:
+                def _upload_remote():
+                    import boto3
+                    client = boto3.client(
+                        "s3",
+                        endpoint_url=endpoint,
+                        aws_access_key_id=access_key,
+                        aws_secret_access_key=secret_key,
+                        region_name=os.environ.get("BACKUP_S3_REGION", "us-east-1"),
+                    )
+                    prefix = os.environ.get("BACKUP_S3_PREFIX", "school-schedule-bot").strip("/")
+                    key = f"{prefix}/{final_path.name}" if prefix else final_path.name
+                    client.upload_file(
+                        str(final_path), bucket, key,
+                        ExtraArgs={
+                            "ServerSideEncryption": "AES256",
+                            "ContentType": "application/vnd.sqlite3",
+                        },
+                    )
+                    return key
+                try:
+                    remote_key = await asyncio.to_thread(_upload_remote)
+                    logger.info("Independent encrypted-at-rest backup uploaded: %s", remote_key)
+                except Exception:
+                    logger.exception("Remote backup upload failed; local verified backup is retained")
         return final_path
     except Exception:
         try:
