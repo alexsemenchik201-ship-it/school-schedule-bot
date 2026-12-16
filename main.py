@@ -375,15 +375,43 @@ async def write_admin_audit(actor_id: int, action: str, target_user_id=None, det
         await db.commit()
 
 
-def admin_panel_keyboard(role: str):
+ADMIN_CALLBACK_TTL_SECONDS = 15 * 60
+
+
+def admin_callback_data(user_id: int, action: str) -> str:
+    issued = int(datetime.now(timezone.utc).timestamp())
+    payload = f"admin|{user_id}|{action}|{issued}"
+    signature = hmac.new(BOT_TOKEN.encode("utf-8"), payload.encode("utf-8"), hashlib.sha256).hexdigest()[:20]
+    return f"admin:{action}:{issued}:{signature}"
+
+
+def verify_admin_callback(user_id: int, callback_data: str):
+    try:
+        prefix, action, raw_issued, signature = callback_data.split(":")
+        issued = int(raw_issued)
+    except (ValueError, AttributeError):
+        return None
+    if prefix != "admin" or action not in {"stats", "queue", "list", "logs"}:
+        return None
+    now = int(datetime.now(timezone.utc).timestamp())
+    if issued > now + 60 or now - issued > ADMIN_CALLBACK_TTL_SECONDS:
+        return None
+    payload = f"admin|{user_id}|{action}|{issued}"
+    expected = hmac.new(BOT_TOKEN.encode("utf-8"), payload.encode("utf-8"), hashlib.sha256).hexdigest()[:20]
+    if not hmac.compare_digest(signature, expected):
+        return None
+    return action
+
+
+def admin_panel_keyboard(role: str, user_id: int):
     rows = [
-        [InlineKeyboardButton(text="📊 Статистика", callback_data="admin:stats")],
+        [InlineKeyboardButton(text="📊 Статистика", callback_data=admin_callback_data(user_id, "stats"))],
     ]
     if role in ("owner", "admin"):
-        rows.append([InlineKeyboardButton(text="⏳ Очередь фото", callback_data="admin:queue")])
+        rows.append([InlineKeyboardButton(text="⏳ Очередь фото", callback_data=admin_callback_data(user_id, "queue"))])
     if role == "owner":
-        rows.append([InlineKeyboardButton(text="👥 Список команды", callback_data="admin:list")])
-        rows.append([InlineKeyboardButton(text="📜 Журнал действий", callback_data="admin:logs")])
+        rows.append([InlineKeyboardButton(text="👥 Список команды", callback_data=admin_callback_data(user_id, "list"))])
+        rows.append([InlineKeyboardButton(text="📜 Журнал действий", callback_data=admin_callback_data(user_id, "logs"))])
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
@@ -889,61 +917,91 @@ async def cmd_admin(message: types.Message):
         "<code>/admin_remove USER_ID</code> — убрать доступ\n"
         "<code>/admin_list</code> — список команды",
         parse_mode=ParseMode.HTML,
-        reply_markup=admin_panel_keyboard(role),
+        reply_markup=admin_panel_keyboard(role, message.from_user.id),
     )
     await write_admin_audit(message.from_user.id, "open_admin_panel")
 
 
 @dp.message(Command("admin_add"))
 async def cmd_admin_add(message: types.Message):
-    if await get_admin_role(message.from_user.id) != "owner":
-        await message.answer("⛔ Добавлять владельцев, администраторов и модераторов может только владелец.")
-        return
     parts = (message.text or "").split()
     if len(parts) != 3 or not parts[1].isdigit() or parts[2].lower() not in ("owner", "admin", "moderator"):
         await message.answer("Формат: /admin_add USER_ID owner\nили /admin_add USER_ID admin\nили /admin_add USER_ID moderator")
         return
     target_id, role = int(parts[1]), parts[2].lower()
+    if target_id <= 0 or target_id > 9_223_372_036_854_775_807:
+        await message.answer("Некорректный Telegram ID.")
+        return
     if target_id == message.from_user.id:
-        await message.answer("Ты уже владелец.")
+        await message.answer("Нельзя менять собственную роль этой командой.")
         return
     if ADMIN_USER_ID.isdigit() and target_id == int(ADMIN_USER_ID):
         await message.answer("Главному владельцу нельзя изменить роль.")
         return
     async with aiosqlite.connect(DATABASE_PATH) as db:
+        await db.execute("BEGIN IMMEDIATE")
+        actor = await db.execute("SELECT role FROM admin_users WHERE user_id = ?", (message.from_user.id,))
+        actor_row = await actor.fetchone()
+        if not actor_row or actor_row[0] != "owner":
+            await db.rollback()
+            await message.answer("⛔ Добавлять владельцев, администраторов и модераторов может только владелец.")
+            return
         existing = await db.execute("SELECT role FROM admin_users WHERE user_id = ?", (target_id,))
         existing_row = await existing.fetchone()
         if existing_row and existing_row[0] == "owner":
-            await message.answer("Нельзя изменить роль владельца.")
+            await db.rollback()
+            await message.answer("Нельзя изменить роль действующего владельца.")
             return
+        now = datetime.now(timezone.utc).isoformat()
         await db.execute(
             "INSERT INTO admin_users (user_id, role, added_by, created_at) VALUES (?, ?, ?, ?) "
             "ON CONFLICT(user_id) DO UPDATE SET role=excluded.role, added_by=excluded.added_by",
-            (target_id, role, message.from_user.id, datetime.now(timezone.utc).isoformat()),
+            (target_id, role, message.from_user.id, now),
+        )
+        await db.execute(
+            "INSERT INTO admin_audit_log (actor_id, action, target_user_id, details, created_at) VALUES (?, ?, ?, ?, ?)",
+            (message.from_user.id, "set_admin_role", target_id, role, now),
         )
         await db.commit()
-    await write_admin_audit(message.from_user.id, "set_admin_role", target_id, role)
     await message.answer(f"✅ Пользователю <code>{target_id}</code> назначена роль: <b>{ADMIN_ROLES[role]}</b>.", parse_mode=ParseMode.HTML)
 
 
 @dp.message(Command("admin_remove"))
 async def cmd_admin_remove(message: types.Message):
-    if await get_admin_role(message.from_user.id) != "owner":
-        await message.answer("⛔ Управлять доступом может только владелец.")
-        return
     parts = (message.text or "").split()
     if len(parts) != 2 or not parts[1].isdigit():
         await message.answer("Формат: /admin_remove USER_ID")
         return
     target_id = int(parts[1])
+    if target_id <= 0 or target_id > 9_223_372_036_854_775_807:
+        await message.answer("Некорректный Telegram ID.")
+        return
+    if target_id == message.from_user.id:
+        await message.answer("Нельзя отозвать собственный доступ этой командой.")
+        return
     if ADMIN_USER_ID.isdigit() and target_id == int(ADMIN_USER_ID):
         await message.answer("Нельзя удалить главного владельца из настроек бота.")
         return
     async with aiosqlite.connect(DATABASE_PATH) as db:
-        cursor = await db.execute("DELETE FROM admin_users WHERE user_id = ? AND role != 'owner'", (target_id,))
+        await db.execute("BEGIN IMMEDIATE")
+        actor = await db.execute("SELECT role FROM admin_users WHERE user_id = ?", (message.from_user.id,))
+        actor_row = await actor.fetchone()
+        if not actor_row or actor_row[0] != "owner":
+            await db.rollback()
+            await message.answer("⛔ Управлять доступом может только владелец.")
+            return
+        cursor = await db.execute(
+            "DELETE FROM admin_users WHERE user_id = ? AND role IN ('admin', 'moderator')",
+            (target_id,),
+        )
+        if cursor.rowcount:
+            now = datetime.now(timezone.utc).isoformat()
+            await db.execute(
+                "INSERT INTO admin_audit_log (actor_id, action, target_user_id, details, created_at) VALUES (?, ?, ?, '', ?)",
+                (message.from_user.id, "remove_admin_access", target_id, now),
+            )
         await db.commit()
     if cursor.rowcount:
-        await write_admin_audit(message.from_user.id, "remove_admin_access", target_id)
         await message.answer(f"✅ Доступ пользователя <code>{target_id}</code> отозван.", parse_mode=ParseMode.HTML)
     else:
         await message.answer("Такой администратор или модератор не найден. Владельца удалить нельзя.")
@@ -972,7 +1030,10 @@ async def admin_panel_callback(callback: CallbackQuery):
     if not role:
         await callback.answer("Нет доступа.", show_alert=True)
         return
-    action = callback.data.split(":", 1)[1]
+    action = verify_admin_callback(callback.from_user.id, callback.data)
+    if action is None:
+        await callback.answer("Эта кнопка устарела или недействительна. Открой /admin заново.", show_alert=True)
+        return
     if action == "stats":
         if role not in ("owner", "admin"):
             await callback.answer("Статистика доступна администраторам.", show_alert=True)
