@@ -10,6 +10,8 @@ import os
 import re
 import secrets
 import sqlite3
+import time as monotonic_time
+from collections import deque
 from datetime import date, datetime, time, timezone, timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -17,7 +19,7 @@ from types import SimpleNamespace
 from PIL import Image, ImageEnhance, ImageOps, ImageStat
 import aiosqlite
 from aiohttp import web
-from aiogram import Bot, Dispatcher, F, types
+from aiogram import BaseMiddleware, Bot, Dispatcher, F, types
 from aiogram.types import CallbackQuery
 from aiogram.enums import ParseMode
 from aiogram.filters import Command, CommandStart
@@ -41,6 +43,56 @@ ADMIN_USER_ID = os.environ.get("ADMIN_USER_ID", "").strip()
 
 bot = Bot(token=BOT_TOKEN)
 dp = Dispatcher()
+
+
+class AntiSpamMiddleware(BaseMiddleware):
+    """Per-user update throttling with bounded in-memory state."""
+    def __init__(self):
+        self.events = {}
+        self.last_notice = {}
+        self.check_count = 0
+
+    async def __call__(self, handler, event, data):
+        user = getattr(event, "from_user", None)
+        if user is None:
+            return await handler(event, data)
+        is_callback = isinstance(event, CallbackQuery)
+        kind = "callback" if is_callback else "message"
+        now = monotonic_time.monotonic()
+        key = (kind, user.id)
+        windows = ((5.0, 15), (60.0, 60)) if is_callback else ((10.0, 8), (60.0, 35))
+        history = self.events.setdefault(key, deque())
+        while history and now - history[0] >= 60.0:
+            history.popleft()
+        allowed = True
+        for seconds, limit in windows:
+            if sum(1 for stamp in history if now - stamp < seconds) >= limit:
+                allowed = False
+                break
+        self.check_count += 1
+        if self.check_count % 256 == 0:
+            stale = [item_key for item_key, stamps in self.events.items() if not stamps or now - stamps[-1] >= 60.0]
+            for item_key in stale:
+                self.events.pop(item_key, None)
+                self.last_notice.pop(item_key, None)
+        if not allowed:
+            if now - self.last_notice.get(key, 0.0) >= 8.0:
+                self.last_notice[key] = now
+                try:
+                    if is_callback:
+                        await event.answer("Слишком много действий подряд. Подожди немного.")
+                    else:
+                        await event.answer("Слишком много сообщений подряд. Подожди немного и попробуй снова.")
+                except Exception:
+                    pass
+            return None
+        history.append(now)
+        return await handler(event, data)
+
+
+anti_spam_middleware = AntiSpamMiddleware()
+dp.message.middleware(anti_spam_middleware)
+dp.callback_query.middleware(anti_spam_middleware)
 
 MONTHS = {
     "января": 1, "февраля": 2, "марта": 3, "апреля": 4,
@@ -1060,6 +1112,11 @@ MAX_ALBUM_PHOTOS = 3
 MAX_PHOTOS_PER_24H = 3
 PHOTO_QUEUE_MAX_WAIT_SECONDS = 2 * 60 * 60
 PHOTO_WORKER_COUNT = 2
+MAX_PENDING_PHOTO_REQUESTS_PER_USER = 2
+MAX_PENDING_PHOTO_REQUESTS_GLOBAL = 80
+MAX_ACTIVE_ALBUMS_PER_USER = 2
+MAX_ACTIVE_ALBUMS_GLOBAL = 100
+MAX_PHOTO_CAPTION_CHARS = 1000
 _photo_albums = {}
 _photo_album_tasks = {}
 _photo_queue = asyncio.Queue()
