@@ -2,3 +2,4 @@ aiogram==3.15.0
 aiohttp>=3.9,<3.11
 aiosqlite==0.21.0
 Pillow>=10.4,<13
+boto3>=1.35,<2
