@@ -26,6 +26,7 @@ from aiogram.types import CallbackQuery
 from aiogram.enums import ParseMode
 from aiogram.filters import Command, CommandStart
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup, ForceReply
+from aiogram.types import BotCommand, BotCommandScopeDefault, BotCommandScopeChat
 from aiogram.types import KeyboardButton, ReplyKeyboardMarkup
 
 logging.basicConfig(level=logging.INFO)
@@ -1022,6 +1023,7 @@ async def cmd_admin_add(message: types.Message):
             (message.from_user.id, "set_admin_role", target_id, role, now),
         )
         await db.commit()
+    await sync_user_command_menu(target_id, role)
     await message.answer(f"✅ Пользователю <code>{target_id}</code> назначена роль: <b>{ADMIN_ROLES[role]}</b>.", parse_mode=ParseMode.HTML)
 
 
@@ -1061,6 +1063,7 @@ async def cmd_admin_remove(message: types.Message):
             )
         await db.commit()
     if cursor.rowcount:
+        await sync_user_command_menu(target_id, None)
         await message.answer(f"✅ Доступ пользователя <code>{target_id}</code> отозван.", parse_mode=ParseMode.HTML)
     else:
         await message.answer("Такой администратор или модератор не найден. Владельца удалить нельзя.")
@@ -3496,8 +3499,77 @@ async def cancel_queued_photo(callback: CallbackQuery):
     await callback.message.answer("✖️ Ожидающий запрос отменён. Лимит фотографий восстановлен — можешь отправить другое фото.")
 
 
+USER_BOT_COMMANDS = [
+    BotCommand(command="start", description="Запустить бота"),
+    BotCommand(command="menu", description="Главное меню"),
+    BotCommand(command="cabinet", description="Личный кабинет"),
+    BotCommand(command="today", description="Расписание на сегодня"),
+    BotCommand(command="tomorrow", description="Расписание на завтра"),
+    BotCommand(command="week", description="Расписание на неделю"),
+    BotCommand(command="schedule", description="Полное расписание"),
+    BotCommand(command="edit", description="Изменить расписание"),
+    BotCommand(command="queue", description="Статус обработки фото"),
+    BotCommand(command="settings", description="Настройки уведомлений"),
+    BotCommand(command="subscribe", description="Ссылка на календарь"),
+    BotCommand(command="rotate_link", description="Заменить ссылку календаря"),
+    BotCommand(command="help", description="Инструкция"),
+    BotCommand(command="support", description="Написать в поддержку"),
+    BotCommand(command="cancel", description="Отменить действие"),
+    BotCommand(command="delete_data", description="Удалить мои данные"),
+]
+
+SUPPORT_BOT_COMMANDS = USER_BOT_COMMANDS + [
+    BotCommand(command="admin", description="Панель команды"),
+    BotCommand(command="reply", description="Ответить пользователю"),
+    BotCommand(command="myid", description="Показать мой Telegram ID"),
+]
+
+ADMIN_BOT_COMMANDS = SUPPORT_BOT_COMMANDS + [
+    BotCommand(command="stats", description="Статистика бота"),
+]
+
+OWNER_BOT_COMMANDS = ADMIN_BOT_COMMANDS + [
+    BotCommand(command="admin_add", description="Добавить участника команды"),
+    BotCommand(command="admin_remove", description="Убрать участника команды"),
+    BotCommand(command="admin_list", description="Список команды"),
+]
+
+
+async def sync_user_command_menu(user_id: int, role: str | None):
+    """Set a private, role-aware Telegram slash-command menu for one user."""
+    if role == "owner":
+        commands = OWNER_BOT_COMMANDS
+    elif role == "admin":
+        commands = ADMIN_BOT_COMMANDS
+    elif role == "moderator":
+        commands = SUPPORT_BOT_COMMANDS
+    else:
+        commands = USER_BOT_COMMANDS
+    try:
+        await bot.set_my_commands(
+            commands=commands,
+            scope=BotCommandScopeChat(chat_id=user_id),
+        )
+    except Exception:
+        logger.exception("Could not update Telegram command menu for user %s", user_id)
+
+
+async def register_bot_commands():
+    """Register default commands and personalized command menus for current staff."""
+    await bot.set_my_commands(
+        commands=USER_BOT_COMMANDS,
+        scope=BotCommandScopeDefault(),
+    )
+    async with database_connection() as db:
+        cursor = await db.execute("SELECT user_id, role FROM admin_users")
+        staff = await cursor.fetchall()
+    for user_id, role in staff:
+        await sync_user_command_menu(user_id, role)
+
+
 async def main():
     await init_db()
+    await register_bot_commands()
     await cleanup_old_data()
     await restore_photo_queue()
     app = web.Application()
