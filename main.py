@@ -21,7 +21,7 @@ from aiogram import Bot, Dispatcher, F, types
 from aiogram.types import CallbackQuery
 from aiogram.enums import ParseMode
 from aiogram.filters import Command, CommandStart
-from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
+from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup, ForceReply
 from aiogram.types import KeyboardButton, ReplyKeyboardMarkup
 
 logging.basicConfig(level=logging.INFO)
@@ -390,6 +390,18 @@ async def init_db():
                 user_id INTEGER NOT NULL,
                 question TEXT NOT NULL,
                 options_json TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                expires_at TEXT NOT NULL
+            )
+        """)
+        await db.execute("""
+            CREATE TABLE IF NOT EXISTS photo_field_clarifications (
+                clarification_id TEXT PRIMARY KEY,
+                user_id INTEGER NOT NULL UNIQUE,
+                draft_json TEXT NOT NULL,
+                fields_json TEXT NOT NULL,
+                current_index INTEGER NOT NULL DEFAULT 0,
+                prompt_message_id INTEGER,
                 created_at TEXT NOT NULL,
                 expires_at TEXT NOT NULL
             )
@@ -1042,6 +1054,46 @@ def assess_photo_quality(raw: bytes) -> list:
     return warnings
 
 
+def split_complex_image_for_ocr(raw: bytes) -> list:
+    """Split only large, dense images into overlapping tiles for more legible OCR."""
+    try:
+        with Image.open(io.BytesIO(raw)) as source:
+            image = ImageOps.exif_transpose(source).convert("RGB")
+            width, height = image.size
+            if max(width, height) < 2200:
+                return [raw]
+            if min(width, height) >= 1500:
+                overlap_x = int(width * 0.06)
+                overlap_y = int(height * 0.06)
+                mid_x, mid_y = width // 2, height // 2
+                boxes = [
+                    (0, 0, min(width, mid_x + overlap_x), min(height, mid_y + overlap_y)),
+                    (max(0, mid_x - overlap_x), 0, width, min(height, mid_y + overlap_y)),
+                    (0, max(0, mid_y - overlap_y), min(width, mid_x + overlap_x), height),
+                    (max(0, mid_x - overlap_x), max(0, mid_y - overlap_y), width, height),
+                ]
+            elif width >= height:
+                mid = width // 2
+                overlap = int(width * 0.07)
+                boxes = [(0, 0, min(width, mid + overlap), height),
+                         (max(0, mid - overlap), 0, width, height)]
+            else:
+                mid = height // 2
+                overlap = int(height * 0.07)
+                boxes = [(0, 0, width, min(height, mid + overlap)),
+                         (0, max(0, mid - overlap), width, height)]
+            tiles = []
+            for box in boxes:
+                tile = image.crop(box)
+                output = io.BytesIO()
+                tile.save(output, format="JPEG", quality=94, optimize=True)
+                tiles.append(output.getvalue())
+            return tiles
+    except Exception as exc:
+        logger.info("Complex-image splitting skipped: %s", type(exc).__name__)
+        return [raw]
+
+
 def prepare_image_for_ocr(raw: bytes) -> bytes:
     """Normalize orientation, contrast and resolution without an extra AI request."""
     try:
@@ -1104,7 +1156,8 @@ async def recognize_schedule_images(images: list, caption: str = ""):
         "или предмета не угадывай: добавь краткое описание проблемы в missing_info. "
         "Если указано только время начала, не придумывай время окончания — добавь проблему "
         "в missing_info. Для каждого сомнительного или частично неразборчивого поля добавь "
-        "элемент в uncertain_fields: объект с date, field и reason. Не указывай проценты уверенности. "
+        "элемент в uncertain_fields: объект с date, lesson_index (номер урока в дне, начиная с 1), "
+        "field (subject, start, end, teacher или room) и reason. Не указывай проценты уверенности. "
         "Если uncertain_fields не пуст, пользователь должен уточнить эти поля до сохранения. "
         "Для таблицы сопоставь каждый столбец правильному дню и дате. "
         "Если подпись содержит диапазон недели, используй его для дат дней недели. "
@@ -1362,6 +1415,7 @@ async def cleanup_old_data():
         await db.execute("DELETE FROM schedule_history WHERE created_at < ?", (cutoff,))
         await db.execute("DELETE FROM photo_usage WHERE created_at < ?", (cutoff,))
         await db.execute("DELETE FROM photo_clarifications WHERE expires_at < ?", (now,))
+        await db.execute("DELETE FROM photo_field_clarifications WHERE expires_at < ?", (now,))
         await db.execute("DELETE FROM free_photo_retries WHERE expires_at < ?", (now,))
         await db.execute("DELETE FROM photo_archive WHERE expires_at < ?", (now,))
         await db.commit()
@@ -1429,6 +1483,120 @@ async def show_recognized_schedule(user_id: int, days: dict, status, quality_war
     lines.append("Проверь расписание: оно сохранится только после подтверждения.")
     await status.edit_text("\n".join(lines), parse_mode=ParseMode.HTML,
                            reply_markup=week_confirmation_keyboard(monday))
+
+
+async def ask_next_field_clarification(user_id: int, clarification_id: str, message=None):
+    async with aiosqlite.connect(DATABASE_PATH) as db:
+        cursor = await db.execute(
+            "SELECT draft_json, fields_json, current_index, expires_at FROM photo_field_clarifications "
+            "WHERE clarification_id = ? AND user_id = ?",
+            (clarification_id, user_id),
+        )
+        row = await cursor.fetchone()
+    if not row:
+        return
+    draft = json.loads(row[0])
+    fields = json.loads(row[1])
+    index = int(row[2])
+    if datetime.fromisoformat(row[3]) <= datetime.now(timezone.utc):
+        async with aiosqlite.connect(DATABASE_PATH) as db:
+            await db.execute("DELETE FROM photo_field_clarifications WHERE clarification_id = ?", (clarification_id,))
+            await db.commit()
+        target = message
+        if target:
+            await target.edit_text("⌛ Время уточнения истекло. Отправь фото расписания ещё раз.")
+        return
+    if index >= len(fields):
+        days = {date.fromisoformat(key): value for key, value in draft.items()}
+        async with aiosqlite.connect(DATABASE_PATH) as db:
+            await db.execute("DELETE FROM photo_field_clarifications WHERE clarification_id = ?", (clarification_id,))
+            await db.commit()
+        if message:
+            await show_recognized_schedule(user_id, days, message)
+        else:
+            await bot.send_message(user_id, "Все неразборчивые поля уточнены. Проверь итоговое расписание.")
+        return
+    item = fields[index]
+    day = date.fromisoformat(item["date"]).strftime("%d.%m.%Y")
+    lesson_number = item["lesson_index"] + 1
+    field_labels = {
+        "subject": "название предмета", "start": "время начала (ЧЧ:ММ)",
+        "end": "время окончания (ЧЧ:ММ)", "teacher": "имя учителя",
+        "room": "номер кабинета",
+    }
+    text = (
+        f"🔎 Уточнение {index + 1} из {len(fields)}\n"
+        f"Дата: {day}, урок №{lesson_number}.\n"
+        f"Не удалось уверенно прочитать: {field_labels[item['field']]}.\n"
+        f"Причина: {item['reason']}\n\n"
+        "Ответь на это сообщение только правильным значением. "
+        "Если значение отсутствует, напиши «нет»."
+    )
+    sent = await bot.send_message(user_id, text, reply_markup=ForceReply(selective=True))
+    async with aiosqlite.connect(DATABASE_PATH) as db:
+        await db.execute(
+            "UPDATE photo_field_clarifications SET prompt_message_id = ? WHERE clarification_id = ? AND user_id = ?",
+            (sent.message_id, clarification_id, user_id),
+        )
+        await db.commit()
+
+
+@dp.message(F.reply_to_message, F.text)
+async def receive_field_clarification(message: types.Message):
+    if not message.from_user or not message.reply_to_message:
+        return
+    async with aiosqlite.connect(DATABASE_PATH) as db:
+        cursor = await db.execute(
+            "SELECT clarification_id,draft_json,fields_json,current_index,expires_at,prompt_message_id "
+            "FROM photo_field_clarifications WHERE user_id = ?",
+            (message.from_user.id,),
+        )
+        row = await cursor.fetchone()
+    if not row or row[5] != message.reply_to_message.message_id:
+        return
+    clarification_id, draft_json, fields_json, index, expires_at, _ = row
+    if datetime.fromisoformat(expires_at) <= datetime.now(timezone.utc):
+        async with aiosqlite.connect(DATABASE_PATH) as db:
+            await db.execute("DELETE FROM photo_field_clarifications WHERE user_id = ?", (message.from_user.id,))
+            await db.commit()
+        await message.answer("⌛ Время уточнения истекло. Отправь фото расписания ещё раз.")
+        return
+    fields = json.loads(fields_json)
+    if index >= len(fields):
+        return
+    item = fields[index]
+    value = (message.text or "").strip()
+    if len(value) > 120 or not value:
+        await message.answer("Ответ пустой или слишком длинный. Отправь одно короткое значение.")
+        return
+    if value.casefold() in {"нет", "не знаю", "—", "-"}:
+        value = ""
+    if item["field"] in {"start", "end"} and value:
+        try:
+            parsed_time = time.fromisoformat(value)
+            value = parsed_time.strftime("%H:%M")
+        except ValueError:
+            await message.answer("Время нужно указать в формате ЧЧ:ММ, например 09:30.")
+            return
+    draft = json.loads(draft_json)
+    lesson = draft[item["date"]][item["lesson_index"]]
+    if item["field"] in {"start", "end"} and not value:
+        await message.answer("Для времени урока нужно точное значение. Попробуй ещё раз.")
+        return
+    lesson[item["field"]] = value
+    if item["field"] == "subject" and not value:
+        await message.answer("Название предмета обязательно. Укажи его ещё раз.")
+        return
+    next_index = index + 1
+    async with aiosqlite.connect(DATABASE_PATH) as db:
+        await db.execute(
+            "UPDATE photo_field_clarifications SET draft_json=?,current_index=?,prompt_message_id=NULL "
+            "WHERE user_id=?",
+            (json.dumps(draft, ensure_ascii=False), next_index, message.from_user.id),
+        )
+        await db.commit()
+    await message.answer("✅ Принято.")
+    await ask_next_field_clarification(message.from_user.id, clarification_id)
 
 
 def photo_retry_keyboard(request_id: str):
@@ -1534,7 +1702,12 @@ async def process_recognized_photo_batch(message: types.Message, photos: list, c
             if len(raw) > MAX_PHOTO_BYTES:
                 raise RuntimeError("Одна из фотографий слишком большая. Лимит — 8 МБ.")
             photo_quality_warnings.extend(assess_photo_quality(raw))
-            image_bytes.append(prepare_image_for_ocr(raw))
+            prepared = prepare_image_for_ocr(raw)
+            tiles = split_complex_image_for_ocr(prepared)
+            if len(image_bytes) + len(tiles) > 8:
+                tiles = [prepared]
+                photo_quality_warnings.append("Часть фото обработана целиком из-за ограничения размера набора.")
+            image_bytes.extend(tiles)
         photo_quality_warnings = list(dict.fromkeys(photo_quality_warnings))
         data = await recognize_schedule_images(image_bytes, caption)
         clarification = data.get("clarification")
@@ -1573,6 +1746,54 @@ async def process_recognized_photo_batch(message: types.Message, photos: list, c
                 "подготовить список для выбора. Напиши класс/группу в подписи к фото и отправь его ещё раз."
             )
             return
+        uncertain_fields = data.get("uncertain_fields") or []
+        if uncertain_fields:
+            safe_data = dict(data)
+            safe_data["uncertain_fields"] = []
+            days, base_missing = validate_recognized_days(safe_data)
+            normalized_fields = []
+            if not base_missing and days:
+                valid_field_names = {"subject", "start", "end", "teacher", "room"}
+                for item in uncertain_fields[:12]:
+                    if not isinstance(item, dict):
+                        continue
+                    day_key = str(item.get("date", "")).strip()
+                    field_name = str(item.get("field", "")).strip()
+                    try:
+                        lesson_index = int(item.get("lesson_index", 0)) - 1
+                    except (TypeError, ValueError):
+                        continue
+                    if day_key not in {d.isoformat() for d in days} or field_name not in valid_field_names:
+                        continue
+                    day_date = date.fromisoformat(day_key)
+                    if lesson_index < 0 or lesson_index >= len(days[day_date]):
+                        continue
+                    normalized_fields.append({
+                        "date": day_key, "lesson_index": lesson_index,
+                        "field": field_name,
+                        "reason": str(item.get("reason", "значение неразборчиво"))[:160],
+                    })
+            if normalized_fields and len(normalized_fields) == len(uncertain_fields):
+                clarification_id = secrets.token_hex(8)
+                expires_at = (datetime.now(timezone.utc) + timedelta(hours=2)).isoformat()
+                draft_json = json.dumps({d.isoformat(): lessons for d, lessons in days.items()}, ensure_ascii=False)
+                fields_json = json.dumps(normalized_fields, ensure_ascii=False)
+                async with aiosqlite.connect(DATABASE_PATH) as db:
+                    await db.execute(
+                        "DELETE FROM photo_field_clarifications WHERE user_id = ?",
+                        (message.from_user.id,),
+                    )
+                    await db.execute(
+                        "INSERT INTO photo_field_clarifications "
+                        "(clarification_id,user_id,draft_json,fields_json,current_index,created_at,expires_at) "
+                        "VALUES (?,?,?,?,0,?,?)",
+                        (clarification_id, message.from_user.id, draft_json, fields_json,
+                         datetime.now(timezone.utc).isoformat(), expires_at),
+                    )
+                    await db.commit()
+                await clear_free_photo_retry(message.from_user.id)
+                await ask_next_field_clarification(message.from_user.id, clarification_id, status)
+                return
         days, missing = validate_recognized_days(data)
         if missing:
             await release_photo_quota(request_id) if request_id else None
@@ -2700,7 +2921,7 @@ async def delete_data_confirm(callback: CallbackQuery):
             await callback.answer("Подтверждение уже использовано или устарело.", show_alert=True)
             return
         await db.execute("DELETE FROM delete_confirmations WHERE user_id = ?", (owner_id,))
-        for table in ("schedules", "pending_schedules", "photo_usage", "photo_clarifications", "photo_queue", "schedule_history", "edit_sessions", "free_photo_retries", "user_settings", "support_sessions", "photo_archive", "users", "onboarding"):
+        for table in ("schedules", "pending_schedules", "photo_usage", "photo_clarifications", "photo_queue", "schedule_history", "edit_sessions", "free_photo_retries", "user_settings", "support_sessions", "photo_archive", "photo_field_clarifications", "users", "onboarding"):
             await db.execute(f"DELETE FROM {table} WHERE user_id = ?", (owner_id,))
         await db.commit()
     await callback.answer("Данные удалены.")
