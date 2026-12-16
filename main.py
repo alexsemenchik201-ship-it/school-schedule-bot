@@ -1511,10 +1511,8 @@ async def ask_next_field_clarification(user_id: int, clarification_id: str, mess
         async with aiosqlite.connect(DATABASE_PATH) as db:
             await db.execute("DELETE FROM photo_field_clarifications WHERE clarification_id = ?", (clarification_id,))
             await db.commit()
-        if message:
-            await show_recognized_schedule(user_id, days, message)
-        else:
-            await bot.send_message(user_id, "Все неразборчивые поля уточнены. Проверь итоговое расписание.")
+        target = message or await bot.send_message(user_id, "✅ Все неразборчивые поля уточнены. Проверь итоговое расписание.")
+        await show_recognized_schedule(user_id, days, target)
         return
     item = fields[index]
     day = date.fromisoformat(item["date"]).strftime("%d.%m.%Y")
@@ -1541,8 +1539,7 @@ async def ask_next_field_clarification(user_id: int, clarification_id: str, mess
         await db.commit()
 
 
-@dp.message(F.reply_to_message, F.text)
-async def receive_field_clarification(message: types.Message):
+async def try_receive_field_clarification(message: types.Message):
     if not message.from_user or not message.reply_to_message:
         return
     async with aiosqlite.connect(DATABASE_PATH) as db:
@@ -1553,22 +1550,22 @@ async def receive_field_clarification(message: types.Message):
         )
         row = await cursor.fetchone()
     if not row or row[5] != message.reply_to_message.message_id:
-        return
+        return False
     clarification_id, draft_json, fields_json, index, expires_at, _ = row
     if datetime.fromisoformat(expires_at) <= datetime.now(timezone.utc):
         async with aiosqlite.connect(DATABASE_PATH) as db:
             await db.execute("DELETE FROM photo_field_clarifications WHERE user_id = ?", (message.from_user.id,))
             await db.commit()
         await message.answer("⌛ Время уточнения истекло. Отправь фото расписания ещё раз.")
-        return
+        return True
     fields = json.loads(fields_json)
     if index >= len(fields):
-        return
+        return True
     item = fields[index]
     value = (message.text or "").strip()
     if len(value) > 120 or not value:
         await message.answer("Ответ пустой или слишком длинный. Отправь одно короткое значение.")
-        return
+        return True
     if value.casefold() in {"нет", "не знаю", "—", "-"}:
         value = ""
     if item["field"] in {"start", "end"} and value:
@@ -1577,16 +1574,16 @@ async def receive_field_clarification(message: types.Message):
             value = parsed_time.strftime("%H:%M")
         except ValueError:
             await message.answer("Время нужно указать в формате ЧЧ:ММ, например 09:30.")
-            return
+            return True
     draft = json.loads(draft_json)
     lesson = draft[item["date"]][item["lesson_index"]]
     if item["field"] in {"start", "end"} and not value:
         await message.answer("Для времени урока нужно точное значение. Попробуй ещё раз.")
-        return
+        return True
     lesson[item["field"]] = value
     if item["field"] == "subject" and not value:
         await message.answer("Название предмета обязательно. Укажи его ещё раз.")
-        return
+        return True
     next_index = index + 1
     async with aiosqlite.connect(DATABASE_PATH) as db:
         await db.execute(
@@ -1597,6 +1594,7 @@ async def receive_field_clarification(message: types.Message):
         await db.commit()
     await message.answer("✅ Принято.")
     await ask_next_field_clarification(message.from_user.id, clarification_id)
+    return True
 
 
 def photo_retry_keyboard(request_id: str):
@@ -2161,6 +2159,8 @@ async def handle_schedule_photo(message: types.Message):
 
 @dp.message(F.text, ~F.text.startswith("/"))
 async def handle_schedule(message: types.Message):
+    if await try_receive_field_clarification(message):
+        return
     async with aiosqlite.connect(DATABASE_PATH) as db:
         cursor = await db.execute("SELECT 1 FROM support_sessions WHERE user_id = ?", (message.from_user.id,))
         support_active = await cursor.fetchone()
