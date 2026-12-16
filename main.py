@@ -1543,7 +1543,7 @@ async def ask_next_field_clarification(user_id: int, clarification_id: str, mess
         return
     if index >= len(fields):
         draft_days = [
-            {"date": key, "weekday": date.fromisoformat(key).strftime("%a").upper(),
+            {"date": key, "weekday": ("ПН", "ВТ", "СР", "ЧТ", "ПТ")[date.fromisoformat(key).weekday()],
              "lessons": lessons}
             for key, lessons in draft.items()
         ]
