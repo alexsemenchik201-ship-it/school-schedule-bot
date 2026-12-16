@@ -3569,7 +3569,10 @@ async def register_bot_commands():
 
 async def main():
     await init_db()
-    await register_bot_commands()
+    try:
+        await register_bot_commands()
+    except Exception:
+        logger.exception("Could not register Telegram slash-command menu")
     await cleanup_old_data()
     await restore_photo_queue()
     app = web.Application()
