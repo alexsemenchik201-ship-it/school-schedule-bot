@@ -19,6 +19,7 @@ from aiogram.types import CallbackQuery
 from aiogram.enums import ParseMode
 from aiogram.filters import Command, CommandStart
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
+from aiogram.types import KeyboardButton, ReplyKeyboardMarkup
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
@@ -567,6 +568,19 @@ def subscription_keyboard(url: str):
     ])
 
 
+@dp.message(F.text == "🏠 Главное меню")
+async def handle_main_menu_button(message: types.Message):
+    async with aiosqlite.connect(DATABASE_PATH) as db:
+        cursor = await db.execute("SELECT 1 FROM onboarding WHERE user_id = ?", (message.from_user.id,))
+        already_seen = await cursor.fetchone()
+    if not already_seen:
+        await message.answer(
+            "👋 Добро пожаловать! Отправь фото расписания или текстовое расписание, "
+            "а я помогу добавить уроки в твой календарь.",
+            reply_markup=main_menu_reply_keyboard(),
+        )
+    await show_cabinet(message)
+
 @dp.message(CommandStart())
 async def cmd_start(message: types.Message):
     user_id = message.from_user.id
@@ -588,7 +602,7 @@ async def cmd_start(message: types.Message):
             "Пришли новое расписание, чтобы добавить его в календарь.\n"
             "/subscribe — получить свою постоянную ссылку на календарь.\n"
             "/help — посмотреть инструкцию.",
-            reply_markup=dashboard_keyboard(),
+            reply_markup=main_menu_reply_keyboard(),
         )
         return
 
@@ -2017,6 +2031,14 @@ async def cancel_schedule(callback: CallbackQuery):
 
 
 
+def main_menu_reply_keyboard():
+    return ReplyKeyboardMarkup(
+        keyboard=[[KeyboardButton(text="🏠 Главное меню")]],
+        resize_keyboard=True,
+        is_persistent=True,
+        input_field_placeholder="Выбери действие или отправь расписание",
+    )
+
 def dashboard_keyboard():
     return InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text="📚 Моё расписание", callback_data="cabinet:view")],
@@ -2071,7 +2093,7 @@ async def show_cabinet(message: types.Message):
         "Твоя персональная ссылка на календарь:\n"
         f"<code>{html.escape(url)}</code>",
         parse_mode=ParseMode.HTML,
-        reply_markup=dashboard_keyboard(),
+        reply_markup=main_menu_reply_keyboard(),
     )
 
 
