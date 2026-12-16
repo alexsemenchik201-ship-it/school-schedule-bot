@@ -1347,6 +1347,7 @@ Image.MAX_IMAGE_PIXELS = MAX_IMAGE_PIXELS
 MAX_ALBUM_PHOTOS = 3
 MAX_PHOTOS_PER_24H = 3
 PHOTO_QUEUE_MAX_WAIT_SECONDS = 2 * 60 * 60
+PHOTO_PROCESSING_MAX_SECONDS = 8 * 60
 PHOTO_WORKER_COUNT = 2
 MAX_PENDING_PHOTO_REQUESTS_PER_USER = 2
 MAX_PENDING_PHOTO_REQUESTS_GLOBAL = 80
@@ -2431,14 +2432,31 @@ async def photo_queue_worker():
                 await db.commit()
             if not item["started"].done():
                 item["started"].set_result(True)
-            await process_recognized_photo_batch(
-                item["message"], item["photos"], item["caption"], item["status"], item["request_id"]
+            await asyncio.wait_for(
+                process_recognized_photo_batch(
+                    item["message"], item["photos"], item["caption"], item["status"], item["request_id"]
+                ),
+                timeout=PHOTO_PROCESSING_MAX_SECONDS,
             )
             async with database_connection() as db:
                 await db.execute("DELETE FROM photo_queue WHERE request_id = ?", (item["request_id"],))
                 await db.commit()
         except asyncio.CancelledError:
             raise
+        except asyncio.TimeoutError:
+            logger.warning("Photo recognition exceeded the %s-second processing limit", PHOTO_PROCESSING_MAX_SECONDS)
+            await release_photo_quota(item["request_id"])
+            await grant_free_photo_retry(item["message"].from_user.id)
+            try:
+                await item["status"].edit_text(
+                    "⌛ Распознавание сложного расписания заняло слишком много времени, поэтому я остановил запрос. "
+                    "Лимит фото восстановлен. Можешь бесплатно повторить распознавание или отправить фото частями."
+                )
+            except Exception:
+                pass
+            async with database_connection() as db:
+                await db.execute("DELETE FROM photo_queue WHERE request_id = ?", (item["request_id"],))
+                await db.commit()
         except Exception:
             logger.exception("Photo queue worker failed")
             try:
