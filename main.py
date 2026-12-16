@@ -9,11 +9,12 @@ import logging
 import os
 import re
 import secrets
+import sqlite3
 from datetime import date, datetime, time, timezone, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 
-from PIL import Image, ImageEnhance, ImageOps
+from PIL import Image, ImageEnhance, ImageOps, ImageStat
 import aiosqlite
 from aiohttp import web
 from aiogram import Bot, Dispatcher, F, types
@@ -560,15 +561,74 @@ async def calendar_feed(request: web.Request):
     )
 
 
+async def create_database_backup():
+    """Create a verified rotating SQLite snapshot on the persistent data volume."""
+    database = Path(DATABASE_PATH)
+    if not database.exists():
+        raise FileNotFoundError("Database file does not exist yet")
+    backup_dir = Path(os.environ.get("BACKUP_DIR", str(database.parent / "backups")))
+    backup_dir.mkdir(parents=True, exist_ok=True)
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    final_path = backup_dir / f"schedules-{stamp}.sqlite3"
+    temp_path = backup_dir / f".{final_path.name}.tmp"
+
+    def _backup():
+        source = sqlite3.connect(str(database), timeout=20)
+        destination = sqlite3.connect(str(temp_path), timeout=20)
+        try:
+            source.backup(destination)
+            result = destination.execute("PRAGMA integrity_check").fetchone()
+            if not result or result[0] != "ok":
+                raise RuntimeError("SQLite backup integrity check failed")
+            destination.commit()
+        finally:
+            destination.close()
+            source.close()
+        os.replace(temp_path, final_path)
+
+    try:
+        await asyncio.to_thread(_backup)
+        keep = max(2, min(30, int(os.environ.get("BACKUP_RETENTION_COUNT", "7"))))
+        snapshots = sorted(backup_dir.glob("schedules-*.sqlite3"), key=lambda p: p.stat().st_mtime, reverse=True)
+        for old in snapshots[keep:]:
+            try:
+                old.unlink()
+            except OSError:
+                logger.warning("Could not remove an expired database backup")
+        logger.info("Verified database backup created: %s", final_path.name)
+        return final_path
+    except Exception:
+        try:
+            temp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        logger.exception("Database backup failed")
+        raise
+
+
+async def database_backup_worker():
+    while True:
+        try:
+            await create_database_backup()
+        except Exception:
+            pass
+        await asyncio.sleep(24 * 60 * 60)
+
+
 async def health(request: web.Request):
     try:
         async with aiosqlite.connect(DATABASE_PATH, timeout=5) as db:
             await db.execute("SELECT 1")
-        return web.json_response({"status": "ok", "database": "ok"})
+            await db.execute("SELECT COUNT(*) FROM schedules")
+            await db.execute("SELECT COUNT(*) FROM photo_queue")
+        free_bytes = __import__("shutil").disk_usage(str(Path(DATABASE_PATH).parent)).free
+        if free_bytes < 100 * 1024 * 1024:
+            raise RuntimeError("Low disk space")
+        return web.json_response({"status": "ok", "database": "ok", "storage": "ok"})
     except Exception:
-        logger.exception("Health check failed: database is unavailable")
+        logger.exception("Health check failed: database or storage is unavailable")
         return web.json_response(
-            {"status": "unhealthy", "database": "unavailable"},
+            {"status": "unhealthy", "dependencies": "unavailable"},
             status=503,
         )
 
@@ -958,6 +1018,30 @@ _photo_album_tasks = {}
 _photo_queue = asyncio.Queue()
 
 
+def assess_photo_quality(raw: bytes) -> list:
+    """Conservative photo-quality hints; never reject an image automatically."""
+    warnings = []
+    try:
+        with Image.open(io.BytesIO(raw)) as source:
+            image = ImageOps.exif_transpose(source).convert("RGB")
+            width, height = image.size
+            if min(width, height) < 650:
+                warnings.append("На фото мало деталей — мелкий текст может распознаться неточно.")
+            gray = ImageOps.grayscale(image)
+            sample_size = (min(256, width), min(256, height))
+            contrast = ImageStat.Stat(gray.resize(sample_size)).stddev[0]
+            if contrast < 18:
+                warnings.append("На фото низкий контраст — проверь, хорошо ли видны надписи.")
+            image_filter = __import__("PIL.ImageFilter", fromlist=["FIND_EDGES"])
+            edges = gray.filter(image_filter.FIND_EDGES)
+            edge_detail = ImageStat.Stat(edges.resize(sample_size)).stddev[0]
+            if edge_detail < 7:
+                warnings.append("Фото может быть размытым — проверь мелкий текст и границы таблицы.")
+    except Exception as exc:
+        logger.info("Photo quality assessment skipped: %s", type(exc).__name__)
+    return warnings
+
+
 def prepare_image_for_ocr(raw: bytes) -> bytes:
     """Normalize orientation, contrast and resolution without an extra AI request."""
     try:
@@ -1000,7 +1084,7 @@ async def recognize_schedule_images(images: list, caption: str = ""):
         "таблица с днями недели в столбцах и уроками в строках либо список уроков на день. "
         "Поддерживай русский язык. Верни ТОЛЬКО валидный JSON без Markdown по схеме: "
         '{"days":[{"date":"YYYY-MM-DD","weekday":"ПН","lessons":[{"start":"HH:MM","end":"HH:MM",'
-        '"subject":"название","teacher":"","room":""}]}],"missing_info":[],'
+        '"subject":"название","teacher":"","room":""}]}],"missing_info":[],"uncertain_fields":[],'
         '"clarification":null} . '
         "Если на фото есть несколько возможных классов, параллелей, подгрупп, смен или "
         "вариантов расписания и нельзя однозначно понять, какой нужен пользователю, НЕ "
@@ -1019,7 +1103,10 @@ async def recognize_schedule_images(images: list, caption: str = ""):
         "в missing_info текст 'Нужна дата или диапазон дат'. Для урока без чёткого времени "
         "или предмета не угадывай: добавь краткое описание проблемы в missing_info. "
         "Если указано только время начала, не придумывай время окончания — добавь проблему "
-        "в missing_info. Для таблицы сопоставь каждый столбец правильному дню и дате. "
+        "в missing_info. Для каждого сомнительного или частично неразборчивого поля добавь "
+        "элемент в uncertain_fields: объект с date, field и reason. Не указывай проценты уверенности. "
+        "Если uncertain_fields не пуст, пользователь должен уточнить эти поля до сохранения. "
+        "Для таблицы сопоставь каждый столбец правильному дню и дате. "
         "Если подпись содержит диапазон недели, используй его для дат дней недели. "
         "Не добавляй субботу и воскресенье. Учитывай только уроки, явно видимые на фото. "
         "Если отправлено несколько фотографий, рассматривай их совместно как части одного запроса. "
@@ -1122,12 +1209,27 @@ async def recognize_schedule_images(images: list, caption: str = ""):
         raise RuntimeError("Не удалось разобрать ответ распознавания. Попробуй фото покрупнее.")
     if not isinstance(data, dict) or not isinstance(data.get("days"), list):
         raise RuntimeError("Распознавание вернуло неожиданный формат.")
+    if not isinstance(data.get("uncertain_fields", []), list):
+        raise RuntimeError("Распознавание вернуло неожиданный формат.")
     return data
 
 def validate_recognized_days(data: dict):
     missing = data.get("missing_info") or []
     if not isinstance(missing, list):
         missing = ["Нужно уточнить данные на фото."]
+    uncertain = data.get("uncertain_fields") or []
+    if not isinstance(uncertain, list):
+        missing.append("Нужно повторно проверить неразборчивые поля.")
+    else:
+        for item in uncertain[:20]:
+            if isinstance(item, dict):
+                field = str(item.get("field", "поле")).strip()[:60]
+                day = str(item.get("date", "")).strip()[:20]
+                reason = str(item.get("reason", "значение неразборчиво")).strip()[:120]
+                location = f" ({day})" if day else ""
+                missing.append(f"Нужно уточнить {field}{location}: {reason}")
+            elif item:
+                missing.append("На фото есть неразборчивые данные — требуется уточнение.")
     days = {}
     for item in data.get("days", []):
         if not isinstance(item, dict):
@@ -1265,8 +1367,9 @@ async def cleanup_old_data():
         await db.commit()
 
 
-async def show_recognized_schedule(user_id: int, days: dict, status):
+async def show_recognized_schedule(user_id: int, days: dict, status, quality_warnings=None):
     """Stage an unambiguous schedule and show the existing confirmation preview."""
+    quality_warnings = quality_warnings or []
     if len(days) == 1:
         schedule_date, lessons = next(iter(days.items()))
         async with aiosqlite.connect(DATABASE_PATH) as db:
@@ -1290,6 +1393,9 @@ async def show_recognized_schedule(user_id: int, days: dict, status):
                 details += f" (каб. {html.escape(lesson['room'])})"
             lines.append(f"• {lesson['start']}–{lesson['end']}{details}")
         warnings = schedule_quality_warnings(lessons)
+        if quality_warnings:
+            lines.extend(["", "📷 <b>Замечания к качеству фото:</b>"])
+            lines.extend("• " + html.escape(w) for w in quality_warnings[:3])
         if warnings:
             lines.extend(["", "⚠️ <b>Проверь возможные ошибки:</b>"])
             lines.extend("• " + html.escape(w) for w in warnings[:5])
@@ -1312,6 +1418,9 @@ async def show_recognized_schedule(user_id: int, days: dict, status):
             room = f" (каб. {html.escape(lesson['room'])})" if lesson.get("room") else ""
             lines.append(f"• {lesson['start']}–{lesson['end']}  {html.escape(lesson['subject'])}{room}")
             total += 1
+    if quality_warnings:
+        lines.append("\n📷 <b>Замечания к качеству фото:</b>")
+        lines.extend("• " + html.escape(w) for w in quality_warnings[:3])
     warnings = [warning for day_lessons in days.values() for warning in schedule_quality_warnings(day_lessons)]
     if warnings:
         lines.append("\n⚠️ <b>Проверь возможные ошибки:</b>")
@@ -1417,13 +1526,16 @@ async def process_recognized_photo_batch(message: types.Message, photos: list, c
         await status.edit_text("🔎 Твоя очередь подошла. Начинаю распознавание расписания…")
     try:
         image_bytes = []
+        photo_quality_warnings = []
         for photo in photos:
             file = await bot.get_file(photo.file_id)
             stream = await bot.download_file(file.file_path)
             raw = stream.getvalue() if hasattr(stream, "getvalue") else stream.read()
             if len(raw) > MAX_PHOTO_BYTES:
                 raise RuntimeError("Одна из фотографий слишком большая. Лимит — 8 МБ.")
+            photo_quality_warnings.extend(assess_photo_quality(raw))
             image_bytes.append(prepare_image_for_ocr(raw))
+        photo_quality_warnings = list(dict.fromkeys(photo_quality_warnings))
         data = await recognize_schedule_images(image_bytes, caption)
         clarification = data.get("clarification")
         if isinstance(clarification, dict):
@@ -1481,7 +1593,7 @@ async def process_recognized_photo_batch(message: types.Message, photos: list, c
             return
 
         await clear_free_photo_retry(message.from_user.id)
-        await show_recognized_schedule(message.from_user.id, days, status)
+        await show_recognized_schedule(message.from_user.id, days, status, photo_quality_warnings)
     except Exception as exc:
         if isinstance(exc, RuntimeError) and ("фото покрупнее" in str(exc).lower() or "более чёт" in str(exc).lower() or "подготовить фотографию" in str(exc).lower()):
             await release_photo_quota(request_id) if request_id else None
@@ -2739,12 +2851,14 @@ async def main():
         asyncio.create_task(photo_queue_worker(), name=f"photo-worker-{index + 1}")
         for index in range(PHOTO_WORKER_COUNT)
     ]
+    backup_worker = asyncio.create_task(database_backup_worker(), name="database-backup-worker")
     try:
         await dp.start_polling(bot)
     finally:
+        backup_worker.cancel()
         for worker in photo_workers:
             worker.cancel()
-        await asyncio.gather(*photo_workers, return_exceptions=True)
+        await asyncio.gather(backup_worker, *photo_workers, return_exceptions=True)
         await runner.cleanup()
         await bot.session.close()
 
