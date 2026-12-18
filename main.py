@@ -2431,6 +2431,9 @@ async def cancel_schedule_clarification(callback: CallbackQuery):
 
 
 async def process_recognized_photo_batch(message: types.Message, photos: list, caption: str = "", status=None, request_id: str = ""):
+    if message.from_user.id in _deleting_users:
+        await message.answer("Удаление данных уже выполняется. Фото не добавлено в очередь.")
+        return False
     if len(photos) > MAX_ALBUM_PHOTOS:
         await message.answer(f"Можно отправить не больше {MAX_ALBUM_PHOTOS} фотографий за раз.")
         return
@@ -2731,6 +2734,10 @@ class PhotoQueueCapacityError(Exception):
     pass
 
 
+class PhotoQueueDeletionInProgress(Exception):
+    pass
+
+
 async def persist_photo_queue_item(item):
     message = item["message"]
     status = item["status"]
@@ -2743,8 +2750,11 @@ async def persist_photo_queue_item(item):
     file_sizes_json = json.dumps([p.file_size or 0 for p in item["photos"]])
     async with database_connection() as db:
         await db.execute("BEGIN IMMEDIATE")
+        if message.from_user.id in _deleting_users:
+            await db.rollback()
+            raise PhotoQueueDeletionInProgress()
         cursor = await db.execute(
-            "SELECT COUNT(*) FROM photo_queue WHERE user_id = ? AND status IN ('queued', 'processing')",
+            "SELECT COUNT(*) FROM photo_queue WHERE user_id = ? AND status IN ('queued', 'processing')", 
             (message.from_user.id,),
         )
         user_pending = (await cursor.fetchone())[0]
@@ -3029,6 +3039,11 @@ async def handle_recognized_photo_batch(
     }
     try:
         await persist_photo_queue_item(item)
+    except PhotoQueueDeletionInProgress:
+        item["cancelled"] = True
+        await release_photo_quota(request_id)
+        await status.edit_text("Удаление данных уже выполняется. Фото не добавлено в очередь.")
+        return False
     except PhotoQueueCapacityError as exc:
         item["cancelled"] = True
         await release_photo_quota(request_id)
