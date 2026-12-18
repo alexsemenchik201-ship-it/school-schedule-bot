@@ -2198,6 +2198,9 @@ async def notify_schedule_change(user_id: int, day_key: str, old_json: str, new_
 
 async def cleanup_old_data():
     cutoff = (datetime.now(timezone.utc) - timedelta(days=180)).isoformat()
+    delete_confirmation_cutoff = (datetime.now(timezone.utc) - timedelta(minutes=15)).isoformat()
+    calendar_rotation_cutoff = (datetime.now(timezone.utc) - timedelta(minutes=10)).isoformat()
+    support_session_cutoff = (datetime.now(timezone.utc) - timedelta(hours=24)).isoformat()
     now = datetime.now(timezone.utc).isoformat()
     async with database_connection() as db:
         await db.execute("DELETE FROM schedule_history WHERE created_at < ?", (cutoff,))
@@ -2205,6 +2208,12 @@ async def cleanup_old_data():
         await db.execute("DELETE FROM photo_usage WHERE created_at < ?", (cutoff,))
         await db.execute("DELETE FROM photo_clarifications WHERE expires_at < ?", (now,))
         await db.execute("DELETE FROM photo_field_clarifications WHERE expires_at < ?", (now,))
+        await db.execute("DELETE FROM timetable_period_clarifications WHERE expires_at < ?", (now,))
+        await db.execute("DELETE FROM pending_period_imports WHERE expires_at < ?", (now,))
+        await db.execute("DELETE FROM edit_sessions WHERE expires_at < ?", (now,))
+        await db.execute("DELETE FROM delete_confirmations WHERE created_at < ?", (delete_confirmation_cutoff,))
+        await db.execute("DELETE FROM calendar_link_rotations WHERE created_at < ?", (calendar_rotation_cutoff,))
+        await db.execute("DELETE FROM support_sessions WHERE started_at < ?", (support_session_cutoff,))
         await db.execute("DELETE FROM free_photo_retries WHERE expires_at < ?", (now,))
         await db.execute("DELETE FROM photo_archive WHERE expires_at < ?", (now,))
         await db.commit()
