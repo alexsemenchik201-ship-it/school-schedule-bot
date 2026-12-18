@@ -119,6 +119,27 @@ class PhotoQueueWorkerStructureTests(unittest.TestCase):
         self.assertIn("DELETE FROM photo_queue", handler_source)
 
 
+class CallbackIdentityTests(unittest.TestCase):
+    def test_cabinet_callback_uses_clicking_user_not_bot_message_author(self):
+        tree = ast.parse(SOURCE.read_text(encoding="utf-8"), filename=str(SOURCE))
+        handler = next(
+            node for node in tree.body
+            if isinstance(node, ast.AsyncFunctionDef)
+            and node.name == "cabinet_open_callback"
+        )
+        calls = [
+            node for node in ast.walk(handler)
+            if isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == "show_cabinet"
+        ]
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(
+            ast.unparse(calls[0].args[1]),
+            "callback.from_user.id",
+        )
+
+
 class BackupSnapshotTests(unittest.TestCase):
     def test_snapshot_metrics_count_application_tables_and_rows(self):
         with tempfile.TemporaryDirectory() as directory:
