@@ -140,6 +140,28 @@ class CallbackIdentityTests(unittest.TestCase):
         )
 
 
+class ScheduleConfirmationConcurrencyTests(unittest.TestCase):
+    def test_single_day_and_week_confirmation_lock_before_reading_drafts(self):
+        tree = ast.parse(SOURCE.read_text(encoding="utf-8"), filename=str(SOURCE))
+        handlers = {
+            node.name: node for node in tree.body
+            if isinstance(node, ast.AsyncFunctionDef)
+            and node.name in {"confirm_schedule", "confirm_week"}
+        }
+        self.assertEqual(set(handlers), {"confirm_schedule", "confirm_week"})
+        for name, handler in handlers.items():
+            calls = [
+                node for node in ast.walk(handler)
+                if isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Attribute)
+                and node.func.attr == "execute"
+                and node.args
+                and isinstance(node.args[0], ast.Constant)
+                and node.args[0].value == "BEGIN IMMEDIATE"
+            ]
+            self.assertEqual(len(calls), 1, f"{name} must acquire a write lock")
+
+
 class BackupSnapshotTests(unittest.TestCase):
     def test_snapshot_metrics_count_application_tables_and_rows(self):
         with tempfile.TemporaryDirectory() as directory:
