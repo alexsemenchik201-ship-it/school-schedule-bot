@@ -300,5 +300,23 @@ class PhotoQueueConcurrencyTests(unittest.TestCase):
         self.assertIn("status = 'queued'", cancel_source)
 
 
+class PhotoQueueRecoveryTests(unittest.TestCase):
+    def test_startup_validates_persisted_photo_payload_before_requeue(self):
+        source = SOURCE.read_text(encoding="utf-8")
+        tree = ast.parse(source, filename=str(SOURCE))
+        restore = next(
+            node for node in tree.body
+            if isinstance(node, ast.AsyncFunctionDef) and node.name == "restore_photo_queue"
+        )
+        restore_source = ast.get_source_segment(source, restore)
+        self.assertIn("json.loads(file_ids_json)", restore_source)
+        self.assertIn("json.loads(sizes_json)", restore_source)
+        self.assertIn("len(file_ids) != len(file_sizes)", restore_source)
+        self.assertIn("len(file_ids) > MAX_ALBUM_PHOTOS", restore_source)
+        self.assertIn("release_photo_quota(request_id)", restore_source)
+        self.assertIn("DELETE FROM photo_queue WHERE request_id = ?", restore_source)
+        self.assertIn("continue", restore_source)
+
+
 if __name__ == "__main__":
     unittest.main()
