@@ -323,3 +323,22 @@ class PhotoQueueRecoveryTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class AccountDeletionPhotoQueueRaceTests(unittest.TestCase):
+    def test_queue_persistence_checks_deletion_guard_inside_write_transaction(self):
+        source = SOURCE.read_text(encoding="utf-8")
+        tree = ast.parse(source, filename=str(SOURCE))
+        nodes = {
+            node.name: node for node in tree.body
+            if isinstance(node, ast.AsyncFunctionDef)
+            and node.name in {"persist_photo_queue_item", "handle_recognized_photo_batch"}
+        }
+        self.assertEqual(set(nodes), {"persist_photo_queue_item", "handle_recognized_photo_batch"})
+        persist_source = ast.get_source_segment(source, nodes["persist_photo_queue_item"])
+        enqueue_source = ast.get_source_segment(source, nodes["handle_recognized_photo_batch"])
+        self.assertLess(persist_source.index('await db.execute("BEGIN IMMEDIATE")'), persist_source.index("in _deleting_users"))
+        self.assertIn("raise PhotoQueueDeletionInProgress()", persist_source)
+        self.assertIn("except PhotoQueueDeletionInProgress:", enqueue_source)
+        self.assertIn("release_photo_quota(request_id)", enqueue_source)
+        self.assertIn("if message.from_user.id in _deleting_users:", enqueue_source)
