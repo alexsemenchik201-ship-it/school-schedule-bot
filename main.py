@@ -3994,56 +3994,58 @@ async def delete_data_confirm(callback: CallbackQuery):
         await callback.answer("Подтверждение уже использовано или устарело.", show_alert=True)
         return
     _deleting_users.add(owner_id)
-    album_tasks = []
-    for group_id, items in list(_photo_albums.items()):
-        if items and items[0].get("message") and items[0]["message"].from_user.id == owner_id:
-            _photo_albums.pop(group_id, None)
-            task = _photo_album_tasks.pop(group_id, None)
-            if task and not task.done():
-                task.cancel()
-                album_tasks.append(task)
-    if album_tasks:
-        await asyncio.gather(*album_tasks, return_exceptions=True)
-    async with database_connection() as db:
-        cursor = await db.execute(
-            "SELECT request_id FROM photo_queue WHERE user_id = ? AND status = 'processing'",
-            (owner_id,),
-        )
-        active_ids = [row[0] for row in await cursor.fetchall()]
-    active_tasks = [_active_photo_tasks.get(request_id) for request_id in active_ids]
-    active_tasks = [task for task in active_tasks if task and not task.done()]
-    for task in active_tasks:
-        task.cancel()
-    if active_tasks:
-        await asyncio.gather(*active_tasks, return_exceptions=True)
+    try:
+        album_tasks = []
+        for group_id, items in list(_photo_albums.items()):
+            if items and items[0].get("message") and items[0]["message"].from_user.id == owner_id:
+                _photo_albums.pop(group_id, None)
+                task = _photo_album_tasks.pop(group_id, None)
+                if task and not task.done():
+                    task.cancel()
+                    album_tasks.append(task)
+        if album_tasks:
+            await asyncio.gather(*album_tasks, return_exceptions=True)
+        async with database_connection() as db:
+            cursor = await db.execute(
+                "SELECT request_id FROM photo_queue WHERE user_id = ? AND status = 'processing'",
+                (owner_id,),
+            )
+            active_ids = [row[0] for row in await cursor.fetchall()]
+        active_tasks = [_active_photo_tasks.get(request_id) for request_id in active_ids]
+        active_tasks = [task for task in active_tasks if task and not task.done()]
+        for task in active_tasks:
+            task.cancel()
+        if active_tasks:
+            await asyncio.gather(*active_tasks, return_exceptions=True)
 
-    async with database_connection() as db:
-        await db.execute("BEGIN IMMEDIATE")
-        cursor = await db.execute(
-            "SELECT token, created_at FROM delete_confirmations WHERE user_id = ?",
-            (owner_id,),
-        )
-        row = await cursor.fetchone()
-        confirmation_valid = False
-        if row:
-            try:
-                created_at = datetime.fromisoformat(row[1])
-                if created_at.tzinfo is None:
-                    created_at = created_at.replace(tzinfo=timezone.utc)
-                age_seconds = (datetime.now(timezone.utc) - created_at.astimezone(timezone.utc)).total_seconds()
-                confirmation_valid = 0 <= age_seconds <= 15 * 60 and secrets.compare_digest(row[0], token)
-            except (TypeError, ValueError):
-                confirmation_valid = False
-        if not confirmation_valid:
-            _deleting_users.discard(owner_id)
-            await callback.answer("Подтверждение уже использовано или устарело.", show_alert=True)
-            return
-        await db.execute("DELETE FROM delete_confirmations WHERE user_id = ?", (owner_id,))
-        for table in ("schedules", "pending_schedules", "photo_usage", "photo_clarifications", "photo_queue", "schedule_history", "edit_sessions", "free_photo_retries", "user_settings", "support_sessions", "photo_archive", "photo_field_clarifications", "timetable_period_clarifications", "pending_period_imports", "calendar_link_rotations", "users", "onboarding"):
-            await db.execute(f"DELETE FROM {table} WHERE user_id = ?", (owner_id,))
-        await db.commit()
-    _deleting_users.discard(owner_id)
-    await callback.answer("Данные удалены.")
+        async with database_connection() as db:
+            await db.execute("BEGIN IMMEDIATE")
+            cursor = await db.execute(
+                "SELECT token, created_at FROM delete_confirmations WHERE user_id = ?",
+                (owner_id,),
+            )
+            row = await cursor.fetchone()
+            confirmation_valid = False
+            if row:
+                try:
+                    created_at = datetime.fromisoformat(row[1])
+                    if created_at.tzinfo is None:
+                        created_at = created_at.replace(tzinfo=timezone.utc)
+                    age_seconds = (datetime.now(timezone.utc) - created_at.astimezone(timezone.utc)).total_seconds()
+                    confirmation_valid = 0 <= age_seconds <= 15 * 60 and secrets.compare_digest(row[0], token)
+                except (TypeError, ValueError):
+                    confirmation_valid = False
+            if not confirmation_valid:
+                await callback.answer("Подтверждение уже использовано или устарело.", show_alert=True)
+                return
+            await db.execute("DELETE FROM delete_confirmations WHERE user_id = ?", (owner_id,))
+            for table in ("schedules", "pending_schedules", "photo_usage", "photo_clarifications", "photo_queue", "schedule_history", "edit_sessions", "free_photo_retries", "user_settings", "support_sessions", "photo_archive", "photo_field_clarifications", "timetable_period_clarifications", "pending_period_imports", "calendar_link_rotations", "users", "onboarding"):
+                await db.execute(f"DELETE FROM {table} WHERE user_id = ?", (owner_id,))
+            await db.commit()
+
+    finally:
+        _deleting_users.discard(owner_id)
+
     if callback.message:
         await callback.message.edit_reply_markup(reply_markup=None)
         await callback.message.answer("🗑 Твои данные удалены. Чтобы начать заново, отправь /start.")
