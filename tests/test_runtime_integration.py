@@ -246,7 +246,7 @@ class RuntimeIntegrationTests(unittest.IsolatedAsyncioTestCase):
                 type(self).last_request = {"url": url, **kwargs}
                 return FakeResponse()
 
-        with patch.object(app, "GROQ_API_KEY", "fake-test-key"), \\
+        with patch.object(app, "GROQ_API_KEY", "fake-test-key"), \
              patch.object(aiohttp, "ClientSession", FakeSession):
             result = await app.recognize_schedule_images([b"fake-image-bytes"], "класс 7А")
 
@@ -293,7 +293,7 @@ class RuntimeIntegrationTests(unittest.IsolatedAsyncioTestCase):
                 type(self).calls += 1
                 return FakeResponse()
 
-        with patch.object(app, "GROQ_API_KEY", "fake-test-key"), \\
+        with patch.object(app, "GROQ_API_KEY", "fake-test-key"), \
              patch.object(aiohttp, "ClientSession", FakeSession):
             with self.assertRaisesRegex(RuntimeError, "Groq не принял API-ключ"):
                 await app.recognize_schedule_images([b"fake-image-bytes"])
@@ -348,8 +348,8 @@ class RuntimeIntegrationTests(unittest.IsolatedAsyncioTestCase):
                 return response
 
         fake_sleep = AsyncMock()
-        with patch.object(app, "GROQ_API_KEY", "fake-test-key"), \\
-             patch.object(aiohttp, "ClientSession", FakeSession), \\
+        with patch.object(app, "GROQ_API_KEY", "fake-test-key"), \
+             patch.object(aiohttp, "ClientSession", FakeSession), \
              patch.object(app.asyncio, "sleep", fake_sleep):
             result = await app.recognize_schedule_images([b"fake-image-bytes"])
 
