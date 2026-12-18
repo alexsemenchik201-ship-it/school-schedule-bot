@@ -342,3 +342,34 @@ class AccountDeletionPhotoQueueRaceTests(unittest.TestCase):
         self.assertIn("except PhotoQueueDeletionInProgress:", enqueue_source)
         self.assertIn("release_photo_quota(request_id)", enqueue_source)
         self.assertIn("if message.from_user.id in _deleting_users:", enqueue_source)
+
+
+class CalendarTokenSecurityTests(unittest.TestCase):
+    def test_calendar_endpoint_treats_token_as_bearer_secret_without_cache_or_access_logs(self):
+        source = SOURCE.read_text(encoding="utf-8")
+        tree = ast.parse(source, filename=str(SOURCE))
+        endpoint = next(
+            node for node in tree.body
+            if isinstance(node, ast.AsyncFunctionDef) and node.name == "calendar_feed"
+        )
+        endpoint_source = ast.get_source_segment(source, endpoint)
+        self.assertIn('re.fullmatch(r"[A-Za-z0-9_-]{43}", token)', endpoint_source)
+        self.assertIn('"SELECT user_id FROM users WHERE feed_token = ?"', endpoint_source)
+        self.assertIn('"Cache-Control": "no-store, no-cache, must-revalidate, max-age=0"', endpoint_source)
+        self.assertIn('"Referrer-Policy": "no-referrer"', endpoint_source)
+        self.assertIn('app = web.Application()', source)
+        self.assertIn('web.AppRunner(app, access_log=None)', source)
+
+    def test_new_calendar_tokens_use_cryptographic_randomness_and_rotation_revokes_old_token(self):
+        source = SOURCE.read_text(encoding="utf-8")
+        self.assertIn('token = secrets.token_urlsafe(32)', source)
+        self.assertIn('new_token = secrets.token_urlsafe(32)', source)
+        tree = ast.parse(source, filename=str(SOURCE))
+        endpoint = next(
+            node for node in tree.body
+            if isinstance(node, ast.AsyncFunctionDef) and node.name == "rotate_calendar_link_confirm"
+        )
+        endpoint_source = ast.get_source_segment(source, endpoint)
+        self.assertIn('UPDATE users SET feed_token = ?', endpoint_source)
+        self.assertIn('DELETE FROM calendar_link_rotations', endpoint_source)
+        self.assertIn('secrets.compare_digest', endpoint_source)
