@@ -240,7 +240,19 @@ def parse_week_schedule(text: str):
     header = re.search(r"Неделя:\s*(\d{1,2})\.(\d{1,2})\s*[—–-]\s*(\d{1,2})\.(\d{1,2})\.(\d{4})", text, re.IGNORECASE)
     if not header:
         return None, {}
-    week_start = date(int(header.group(5)), int(header.group(2)), int(header.group(1)))
+    # The header year belongs to the week end; the start can be in the prior year.
+    week_end = date(int(header.group(5)), int(header.group(4)), int(header.group(3)))
+    start_candidates = []
+    for candidate_year in (week_end.year - 1, week_end.year, week_end.year + 1):
+        try:
+            candidate = date(candidate_year, int(header.group(2)), int(header.group(1)))
+        except ValueError:
+            continue
+        if 0 <= (week_end - candidate).days <= 6:
+            start_candidates.append(candidate)
+    if not start_candidates:
+        return None, {}
+    week_start = min(start_candidates, key=lambda value: (week_end - value).days)
     day_pattern = re.compile(r"^\s*(?:▶\s*)?(ПН|ВТ|СР|ЧТ|ПТ|СБ)\s+(\d{1,2})\.(\d{1,2})\s*[—–-](.*)$", re.IGNORECASE)
     lesson_pattern = re.compile(r"^\s*\d+\.\s*(\d{1,2}):(\d{2})\s+(.+?)\s*$")
     day_codes = {"ПН": 0, "ВТ": 1, "СР": 2, "ЧТ": 3, "ПТ": 4, "СБ": 5}
