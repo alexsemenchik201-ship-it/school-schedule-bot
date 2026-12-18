@@ -474,3 +474,18 @@ class SupportPrivacyRetentionTests(unittest.TestCase):
         cleanup_source = ast.get_source_segment(source, cleanup)
         self.assertIn('timedelta(days=180)', cleanup_source)
         self.assertIn('DELETE FROM admin_audit_log WHERE created_at < ?', cleanup_source)
+
+
+class AccountErasureAdminDataTests(unittest.TestCase):
+    def test_account_erasure_removes_audit_identity_and_revokes_non_primary_staff_role(self):
+        source = SOURCE.read_text(encoding="utf-8")
+        tree = ast.parse(source, filename=str(SOURCE))
+        handler = next(
+            node for node in tree.body
+            if isinstance(node, ast.AsyncFunctionDef) and node.name == "delete_data_confirm"
+        )
+        handler_source = ast.get_source_segment(source, handler)
+        self.assertIn('DELETE FROM admin_audit_log WHERE actor_id = ? OR target_user_id = ?', handler_source)
+        self.assertIn('DELETE FROM admin_users WHERE user_id = ? AND user_id != ?', handler_source)
+        self.assertIn('admin_access_removed = admin_cursor.rowcount > 0', handler_source)
+        self.assertIn('await sync_user_command_menu(owner_id, None)', handler_source)
