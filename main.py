@@ -252,10 +252,16 @@ def parse_week_schedule(text: str):
         if dm:
             code = dm.group(1).upper()
             day_num, month_num = int(dm.group(2)), int(dm.group(3))
-            try:
-                current_date = date(week_start.year, month_num, day_num)
-            except ValueError:
-                current_date = None
+            # Weekly feeds may cross New Year; select the date nearest week_start.
+            candidates = []
+            for candidate_year in (week_start.year - 1, week_start.year, week_start.year + 1):
+                try:
+                    candidate = date(candidate_year, month_num, day_num)
+                except ValueError:
+                    continue
+                if -1 <= (candidate - week_start).days <= 6:
+                    candidates.append(candidate)
+            current_date = min(candidates, key=lambda value: abs((value - week_start).days)) if candidates else None
             current_meta = dm.group(4).lower()
             if code == "СБ" or day_codes.get(code, 99) > 4:
                 current_date = None
@@ -1374,8 +1380,8 @@ async def cmd_admin_remove(message: types.Message):
             await message.answer("⛔ Управлять доступом может только владелец.")
             return
         cursor = await db.execute(
-            "DELETE FROM admin_users WHERE user_id = ? AND role IN ('admin', 'moderator')",
-            (target_id,),
+            "DELETE FROM admin_users WHERE user_id = ? AND user_id != ?",
+            (target_id, int(ADMIN_USER_ID) if ADMIN_USER_ID.isdigit() else -1),
         )
         if cursor.rowcount:
             now = datetime.now(timezone.utc).isoformat()
@@ -1388,7 +1394,7 @@ async def cmd_admin_remove(message: types.Message):
         await sync_user_command_menu(target_id, None)
         await message.answer(f"✅ Доступ пользователя <code>{target_id}</code> отозван.", parse_mode=ParseMode.HTML)
     else:
-        await message.answer("Такой администратор или модератор не найден. Владельца удалить нельзя.")
+        await message.answer("Пользователь не найден или это главный владелец из ADMIN_USER_ID.")
 
 
 @dp.message(Command("admin_list"))
@@ -2121,6 +2127,16 @@ async def cleanup_old_data():
         await db.execute("DELETE FROM free_photo_retries WHERE expires_at < ?", (now,))
         await db.execute("DELETE FROM photo_archive WHERE expires_at < ?", (now,))
         await db.commit()
+
+
+async def cleanup_worker():
+    """Repeat retention cleanup while the bot is running."""
+    while True:
+        await asyncio.sleep(6 * 60 * 60)
+        try:
+            await cleanup_old_data()
+        except Exception:
+            logger.exception("Periodic data-retention cleanup failed")
 
 
 async def show_recognized_schedule(user_id: int, days: dict, status, quality_warnings=None):
@@ -3893,7 +3909,7 @@ async def cmd_settings(message: types.Message):
 @dp.message(Command("delete_data"))
 async def cmd_delete_data(message: types.Message):
     user_id = message.from_user.id
-    token = secrets.token_hex(8)
+    token = secrets.token_hex(16)
     async with database_connection() as db:
         await db.execute(
             "INSERT INTO delete_confirmations (user_id, token, created_at) VALUES (?, ?, ?) "
@@ -3922,11 +3938,21 @@ async def delete_data_confirm(callback: CallbackQuery):
     async with database_connection() as db:
         await db.execute("BEGIN IMMEDIATE")
         cursor = await db.execute(
-            "SELECT token FROM delete_confirmations WHERE user_id = ?",
+            "SELECT token, created_at FROM delete_confirmations WHERE user_id = ?",
             (owner_id,),
         )
         row = await cursor.fetchone()
-        if not row or not secrets.compare_digest(row[0], token):
+        confirmation_valid = False
+        if row:
+            try:
+                created_at = datetime.fromisoformat(row[1])
+                if created_at.tzinfo is None:
+                    created_at = created_at.replace(tzinfo=timezone.utc)
+                age_seconds = (datetime.now(timezone.utc) - created_at.astimezone(timezone.utc)).total_seconds()
+                confirmation_valid = 0 <= age_seconds <= 15 * 60 and secrets.compare_digest(row[0], token)
+            except (TypeError, ValueError):
+                confirmation_valid = False
+        if not confirmation_valid:
             await callback.answer("Подтверждение уже использовано или устарело.", show_alert=True)
             return
         await db.execute("DELETE FROM delete_confirmations WHERE user_id = ?", (owner_id,))
@@ -4156,13 +4182,15 @@ async def main():
         for index in range(PHOTO_WORKER_COUNT)
     ]
     backup_worker = asyncio.create_task(database_backup_worker(), name="database-backup-worker")
+    cleanup_task = asyncio.create_task(cleanup_worker(), name="data-retention-cleanup-worker")
     try:
         await dp.start_polling(bot)
     finally:
         backup_worker.cancel()
+        cleanup_task.cancel()
         for worker in photo_workers:
             worker.cancel()
-        await asyncio.gather(backup_worker, *photo_workers, return_exceptions=True)
+        await asyncio.gather(backup_worker, cleanup_task, *photo_workers, return_exceptions=True)
         await runner.cleanup()
         await bot.session.close()
 
