@@ -367,7 +367,7 @@ class CalendarTokenSecurityTests(unittest.TestCase):
         tree = ast.parse(source, filename=str(SOURCE))
         endpoint = next(
             node for node in tree.body
-            if isinstance(node, ast.AsyncFunctionDef) and node.name == "rotate_calendar_link_confirm"
+            if isinstance(node, ast.AsyncFunctionDef) and node.name == "confirm_calendar_link_rotation"
         )
         endpoint_source = ast.get_source_segment(source, endpoint)
         self.assertIn('UPDATE users SET feed_token = ?', endpoint_source)
