@@ -1713,6 +1713,7 @@ _photo_albums = {}
 _photo_album_tasks = {}
 _photo_queue = asyncio.Queue()
 _active_photo_tasks = {}  # request_id -> cancellable OCR task
+_deleting_users = set()  # blocks late queue starts while account deletion runs
 
 
 def assess_photo_quality(raw: bytes) -> list:
@@ -2853,6 +2854,12 @@ async def photo_queue_worker():
                     (item["request_id"],),
                 )
                 await db.commit()
+            if item["message"].from_user.id in _deleting_users:
+                await release_photo_quota(item["request_id"])
+                async with database_connection() as db:
+                    await db.execute("DELETE FROM photo_queue WHERE request_id = ?", (item["request_id"],))
+                    await db.commit()
+                continue
             if not item["started"].done():
                 item["started"].set_result(True)
             processing_task = asyncio.create_task(
@@ -3966,6 +3973,7 @@ async def delete_data_confirm(callback: CallbackQuery):
     if owner_id != callback.from_user.id:
         await callback.answer("Это подтверждение принадлежит другому пользователю.", show_alert=True)
         return
+    _deleting_users.add(owner_id)
     album_tasks = []
     for group_id, items in list(_photo_albums.items()):
         if items and items[0].get("message") and items[0]["message"].from_user.id == owner_id:
@@ -4013,6 +4021,7 @@ async def delete_data_confirm(callback: CallbackQuery):
         for table in ("schedules", "pending_schedules", "photo_usage", "photo_clarifications", "photo_queue", "schedule_history", "edit_sessions", "free_photo_retries", "user_settings", "support_sessions", "photo_archive", "photo_field_clarifications", "timetable_period_clarifications", "pending_period_imports", "calendar_link_rotations", "users", "onboarding"):
             await db.execute(f"DELETE FROM {table} WHERE user_id = ?", (owner_id,))
         await db.commit()
+    _deleting_users.discard(owner_id)
     await callback.answer("Данные удалены.")
     if callback.message:
         await callback.message.edit_reply_markup(reply_markup=None)
