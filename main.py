@@ -948,6 +948,20 @@ async def create_database_backup():
                             f"unexpected_tables={sorted(actual_names - expected_names)}, "
                             f"row_count_mismatches={differing_counts}"
                         )
+
+                    logger.info(
+                        "Remote backup data verification passed: tables=%s rows=%s core_counts=%s",
+                        len(restored_metrics),
+                        sum(restored_metrics.values()),
+                        {
+                            name: restored_metrics[name]
+                            for name in (
+                                "users", "schedules", "photo_queue",
+                                "onboarding", "admin_users", "photo_usage"
+                            )
+                            if name in restored_metrics
+                        },
+                    )
                 finally:
                     if download_path is not None:
                         download_path.unlink(missing_ok=True)
