@@ -3973,6 +3973,26 @@ async def delete_data_confirm(callback: CallbackQuery):
     if owner_id != callback.from_user.id:
         await callback.answer("Это подтверждение принадлежит другому пользователю.", show_alert=True)
         return
+    # Reject stale/forged confirmations before cancelling any user work.
+    async with database_connection() as db:
+        cursor = await db.execute(
+            "SELECT token, created_at FROM delete_confirmations WHERE user_id = ?",
+            (owner_id,),
+        )
+        initial_confirmation = await cursor.fetchone()
+    initial_valid = False
+    if initial_confirmation:
+        try:
+            issued_at = datetime.fromisoformat(initial_confirmation[1])
+            if issued_at.tzinfo is None:
+                issued_at = issued_at.replace(tzinfo=timezone.utc)
+            age = (datetime.now(timezone.utc) - issued_at.astimezone(timezone.utc)).total_seconds()
+            initial_valid = 0 <= age <= 15 * 60 and secrets.compare_digest(initial_confirmation[0], token)
+        except (TypeError, ValueError):
+            initial_valid = False
+    if not initial_valid:
+        await callback.answer("Подтверждение уже использовано или устарело.", show_alert=True)
+        return
     _deleting_users.add(owner_id)
     album_tasks = []
     for group_id, items in list(_photo_albums.items()):
