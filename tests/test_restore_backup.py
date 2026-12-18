@@ -146,7 +146,7 @@ class RestoreBackupSafetyTests(unittest.TestCase):
             make_database(source, [22, 23])
             digest = restore_backup.sha256_file(source)
             client = FakeS3(source, digest)
-            with patch.object(restore_backup, "BACKUP_DIR", backup_dir), \\
+            with patch.object(restore_backup, "BACKUP_DIR", backup_dir), \
                  patch.object(restore_backup, "require_s3", return_value=(client, "bucket")):
                 restore_backup.stage_backup(
                     "school-schedule-bot/schedules-20261218T120000Z.sqlite3"
@@ -177,7 +177,7 @@ class RestoreBackupSafetyTests(unittest.TestCase):
             make_database(live, [11])
             make_database(source, [22])
             client = FakeS3(source)
-            with patch.object(restore_backup, "BACKUP_DIR", backup_dir), \\
+            with patch.object(restore_backup, "BACKUP_DIR", backup_dir), \
                  patch.object(restore_backup, "require_s3", return_value=(client, "bucket")):
                 with self.assertRaisesRegex(RuntimeError, "SHA-256"):
                     restore_backup.stage_backup(
