@@ -4035,6 +4035,7 @@ async def delete_data_confirm(callback: CallbackQuery):
             except (TypeError, ValueError):
                 confirmation_valid = False
         if not confirmation_valid:
+            _deleting_users.discard(owner_id)
             await callback.answer("Подтверждение уже использовано или устарело.", show_alert=True)
             return
         await db.execute("DELETE FROM delete_confirmations WHERE user_id = ?", (owner_id,))
