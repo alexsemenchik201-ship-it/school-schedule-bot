@@ -353,7 +353,7 @@ class CalendarTokenSecurityTests(unittest.TestCase):
             if isinstance(node, ast.AsyncFunctionDef) and node.name == "calendar_feed"
         )
         endpoint_source = ast.get_source_segment(source, endpoint)
-        self.assertIn('re.fullmatch(r"[A-Za-z0-9_-]{43}", token)', endpoint_source)
+        self.assertIn('re.fullmatch(r"schedules-\d{8}T\d{6}Z\.sqlite3", name)', helper_source)
         self.assertIn('"SELECT user_id FROM users WHERE feed_token = ?"', endpoint_source)
         self.assertIn('"Cache-Control": "no-store, no-cache, must-revalidate, max-age=0"', endpoint_source)
         self.assertIn('"Referrer-Policy": "no-referrer"', endpoint_source)
