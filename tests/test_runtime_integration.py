@@ -1,0 +1,259 @@
+"""Isolated runtime integration tests for the Telegram schedule bot.
+
+These tests import the real application module but replace its database path with a
+fresh temporary SQLite file. Telegram network calls, OCR providers and cloud storage
+are never contacted.
+"""
+import asyncio
+import os
+import tempfile
+import unittest
+from datetime import date
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+
+# The production module requires a token at import time. Use a deliberately fake
+# syntactically valid token; no test starts polling or sends a real Telegram request.
+_TEST_ROOT = tempfile.TemporaryDirectory(prefix="school-schedule-integration-")
+os.environ["BOT_TOKEN"] = "123456789:ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghi"
+os.environ["DATABASE_PATH"] = str(Path(_TEST_ROOT.name) / "bootstrap.sqlite3")
+os.environ["ADMIN_USER_ID"] = ""
+os.environ["GROQ_API_KEY"] = ""
+
+import main as app  # noqa: E402
+
+
+class FakeStatus:
+    def __init__(self, message_id=9001):
+        self.message_id = message_id
+        self.edited_text = None
+
+    async def edit_text(self, text, **kwargs):
+        self.edited_text = text
+        return self
+
+
+class FakeMessage:
+    def __init__(self, user_id, chat_id=None):
+        self.from_user = SimpleNamespace(id=user_id)
+        self.chat = SimpleNamespace(id=chat_id or user_id)
+        self.answers = []
+
+    async def answer(self, text, **kwargs):
+        self.answers.append(text)
+        return FakeStatus()
+
+
+class RuntimeIntegrationTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.temp = tempfile.TemporaryDirectory(prefix="schedule-runtime-case-")
+        app.DATABASE_PATH = str(Path(self.temp.name) / "schedules.sqlite3")
+        app.ADMIN_USER_ID = ""
+        app._photo_queue = asyncio.Queue()
+        app._deleting_users.clear()
+        app._active_photo_tasks.clear()
+        app._photo_albums.clear()
+        app._photo_album_tasks.clear()
+        app._calendar_request_windows.clear()
+        app._calendar_global_requests.clear()
+        app._calendar_rate_check_count = 0
+        await app.init_db()
+
+    async def asyncTearDown(self):
+        self.temp.cleanup()
+
+    async def _scalar(self, sql, params=()):
+        async with app.database_connection() as db:
+            cursor = await db.execute(sql, params)
+            row = await cursor.fetchone()
+            return row[0]
+
+    async def test_parallel_first_use_creates_one_stable_calendar_token(self):
+        tokens = await asyncio.gather(*(app.get_feed_token(71001) for _ in range(20)))
+        self.assertEqual(len(set(tokens)), 1)
+        self.assertEqual(len(tokens[0]), 43)
+        self.assertEqual(await self._scalar("SELECT COUNT(*) FROM users WHERE user_id = ?", (71001,)), 1)
+
+    async def test_parallel_users_keep_their_schedules_isolated(self):
+        lesson_a = [{"start": "08:30", "end": "09:10", "subject": "Математика", "teacher": "", "room": ""}]
+        lesson_b = [{"start": "09:20", "end": "10:00", "subject": "История", "teacher": "", "room": ""}]
+        await asyncio.gather(
+            app.save_schedule(71011, date(2026, 12, 21), lesson_a),
+            app.save_schedule(71012, date(2026, 12, 21), lesson_b),
+        )
+        result_a, result_b = await asyncio.gather(
+            app.get_user_schedules(71011),
+            app.get_user_schedules(71012),
+        )
+        self.assertEqual(result_a[0][1][0]["subject"], "Математика")
+        self.assertEqual(result_b[0][1][0]["subject"], "История")
+        self.assertNotEqual(await app.get_feed_token(71011), await app.get_feed_token(71012))
+
+    async def test_concurrent_photo_reservations_never_exceed_three_per_24_hours(self):
+        results = await asyncio.gather(*(
+            app.reserve_photo_quota(71021, f"parallel-{index}", 1)
+            for index in range(12)
+        ))
+        self.assertEqual(sum(1 for reserved, _ in results if reserved), app.MAX_PHOTOS_PER_24H)
+        self.assertEqual(
+            await self._scalar("SELECT COUNT(*) FROM photo_usage WHERE user_id = ?", (71021,)),
+            app.MAX_PHOTOS_PER_24H,
+        )
+
+    async def test_photo_queue_persists_request_and_archive_atomically(self):
+        message = FakeMessage(71031)
+        photos = [SimpleNamespace(file_id="fake-telegram-file-id", file_size=1024)]
+        accepted = await app.handle_recognized_photo_batch(
+            message, photos, "test caption", wait_for_start=False
+        )
+        self.assertTrue(accepted)
+        queued = app._photo_queue.get_nowait()
+        self.assertEqual(queued["message"].from_user.id, 71031)
+        self.assertEqual(await self._scalar("SELECT COUNT(*) FROM photo_queue WHERE user_id = ?", (71031,)), 1)
+        self.assertEqual(await self._scalar("SELECT COUNT(*) FROM photo_archive WHERE user_id = ?", (71031,)), 1)
+        self.assertEqual(await self._scalar("SELECT COUNT(*) FROM photo_usage WHERE user_id = ?", (71031,)), 1)
+
+    async def test_queue_restart_rehydrates_valid_persisted_request_without_network(self):
+        message = FakeMessage(71041)
+        accepted = await app.handle_recognized_photo_batch(
+            message,
+            [SimpleNamespace(file_id="restart-test-file", file_size=2048)],
+            "restart",
+            wait_for_start=False,
+        )
+        self.assertTrue(accepted)
+        app._photo_queue = asyncio.Queue()
+        await app.restore_photo_queue()
+        restored = app._photo_queue.get_nowait()
+        self.assertEqual(restored["message"].from_user.id, 71041)
+        self.assertEqual(restored["photos"][0].file_id, "restart-test-file")
+        self.assertEqual(await self._scalar("SELECT COUNT(*) FROM photo_queue WHERE user_id = ?", (71041,)), 1)
+
+    async def test_deletion_guard_blocks_photo_enqueue_and_quota_reservation(self):
+        app._deleting_users.add(71051)
+        message = FakeMessage(71051)
+        try:
+            accepted = await app.handle_recognized_photo_batch(
+                message,
+                [SimpleNamespace(file_id="must-not-persist", file_size=1024)],
+                wait_for_start=False,
+            )
+        finally:
+            app._deleting_users.discard(71051)
+        self.assertFalse(accepted)
+        self.assertEqual(await self._scalar("SELECT COUNT(*) FROM photo_queue WHERE user_id = ?", (71051,)), 0)
+        self.assertEqual(await self._scalar("SELECT COUNT(*) FROM photo_usage WHERE user_id = ?", (71051,)), 0)
+        self.assertTrue(any("Удаление данных" in item for item in message.answers))
+
+    async def test_quota_release_is_idempotent(self):
+        reserved, _ = await app.reserve_photo_quota(71061, "release-twice", 2)
+        self.assertTrue(reserved)
+        await asyncio.gather(
+            app.release_photo_quota("release-twice"),
+            app.release_photo_quota("release-twice"),
+        )
+        self.assertEqual(await self._scalar("SELECT COUNT(*) FROM photo_usage WHERE request_id = ?", ("release-twice",)), 0)
+
+    async def test_calendar_http_endpoint_returns_only_the_requesting_users_feed(self):
+        from aiohttp.test_utils import TestClient, TestServer
+
+        await app.save_schedule(
+            71071,
+            date(2026, 12, 21),
+            [{"start": "08:30", "end": "09:10", "subject": "Private-Math-A", "teacher": "", "room": ""}],
+        )
+        await app.save_schedule(
+            71072,
+            date(2026, 12, 21),
+            [{"start": "09:20", "end": "10:00", "subject": "Private-History-B", "teacher": "", "room": ""}],
+        )
+        token_a, token_b = await asyncio.gather(app.get_feed_token(71071), app.get_feed_token(71072))
+        web_app = app.web.Application()
+        web_app.router.add_get("/calendar/{token}.ics", app.calendar_feed)
+        client = TestClient(TestServer(web_app))
+        await client.start_server()
+        try:
+            response_a = await client.get(f"/calendar/{token_a}.ics")
+            body_a = await response_a.text()
+            self.assertEqual(response_a.status, 200)
+            self.assertIn("Private-Math-A", body_a)
+            self.assertNotIn("Private-History-B", body_a)
+            self.assertEqual(response_a.headers.get("Cache-Control"), "no-store, no-cache, must-revalidate, max-age=0")
+            self.assertEqual(response_a.headers.get("Referrer-Policy"), "no-referrer")
+
+            response_b = await client.get(f"/calendar/{token_b}.ics")
+            body_b = await response_b.text()
+            self.assertEqual(response_b.status, 200)
+            self.assertIn("Private-History-B", body_b)
+            self.assertNotIn("Private-Math-A", body_b)
+
+            unknown = await client.get("/calendar/" + "A" * 43 + ".ics")
+            self.assertEqual(unknown.status, 404)
+            malformed = await client.get("/calendar/not-a-valid-token.ics")
+            self.assertEqual(malformed.status, 404)
+        finally:
+            await client.close()
+
+    async def test_health_endpoint_reports_temporary_database_healthy(self):
+        request = SimpleNamespace()
+        response = await app.health(request)
+        self.assertEqual(response.status, 200)
+        self.assertEqual(
+            response.text,
+            '{"status": "ok", "database": "ok", "storage": "ok"}',
+        )
+
+    async def test_local_backup_round_trip_is_readable_and_does_not_touch_live_database(self):
+        backup_dir = Path(self.temp.name) / "backups"
+        with patch.dict(os.environ, {
+            "BACKUP_DIR": str(backup_dir),
+            "BACKUP_S3_BUCKET": "",
+            "BACKUP_S3_ENDPOINT": "",
+            "BACKUP_S3_ACCESS_KEY": "",
+            "BACKUP_S3_SECRET_KEY": "",
+        }, clear=False):
+            await app.save_schedule(
+                71081,
+                date(2026, 12, 22),
+                [{"start": "08:30", "end": "09:10", "subject": "Backup-Test", "teacher": "", "room": ""}],
+            )
+            before = await app.get_user_schedules(71081)
+            await app.create_database_backup()
+            snapshots = list(backup_dir.glob("schedules-*.sqlite3"))
+            self.assertEqual(len(snapshots), 1)
+            self.assertEqual(app._sqlite_snapshot_metrics(snapshots[0])["schedules"], 1)
+            self.assertEqual(await app.get_user_schedules(71081), before)
+
+    async def test_cleanup_removes_expired_confirmation_and_old_support_session_only(self):
+        from datetime import datetime, timedelta, timezone
+
+        old = (datetime.now(timezone.utc) - timedelta(days=2)).isoformat()
+        fresh = datetime.now(timezone.utc).isoformat()
+        async with app.database_connection() as db:
+            await db.execute(
+                "INSERT INTO delete_confirmations(user_id, token, created_at) VALUES (?, ?, ?)",
+                (71091, "expired-confirmation", old),
+            )
+            await db.execute(
+                "INSERT INTO delete_confirmations(user_id, token, created_at) VALUES (?, ?, ?)",
+                (71092, "fresh-confirmation", fresh),
+            )
+            await db.execute(
+                "INSERT INTO support_sessions(user_id, started_at) VALUES (?, ?)",
+                (71091, old),
+            )
+            await db.execute(
+                "INSERT INTO support_sessions(user_id, started_at) VALUES (?, ?)",
+                (71092, fresh),
+            )
+            await db.commit()
+        await app.cleanup_old_data()
+        self.assertEqual(await self._scalar("SELECT COUNT(*) FROM delete_confirmations WHERE user_id = 71091"), 0)
+        self.assertEqual(await self._scalar("SELECT COUNT(*) FROM delete_confirmations WHERE user_id = 71092"), 1)
+        self.assertEqual(await self._scalar("SELECT COUNT(*) FROM support_sessions WHERE user_id = 71091"), 0)
+        self.assertEqual(await self._scalar("SELECT COUNT(*) FROM support_sessions WHERE user_id = 71092"), 1)
+
+
+if __name__ == "__main__":
+    unittest.main()
