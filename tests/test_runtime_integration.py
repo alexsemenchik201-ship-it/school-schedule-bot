@@ -387,6 +387,106 @@ class RuntimeIntegrationTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(app._sqlite_snapshot_metrics(snapshots[0])["schedules"], 1)
             self.assertEqual(await app.get_user_schedules(71081), before)
 
+    async def test_account_deletion_cancels_active_photo_processing_and_erases_user_rows(self):
+        import json
+        from datetime import datetime, timezone
+
+        user_id = 71101
+        request_id = "active-ocr-delete-test"
+        token = "delete-confirmation-test-token"
+        await app.get_feed_token(user_id)
+        async with app.database_connection() as db:
+            now = datetime.now(timezone.utc).isoformat()
+            await db.execute(
+                "INSERT INTO delete_confirmations(user_id, token, created_at) VALUES (?, ?, ?)",
+                (user_id, token, now),
+            )
+            await db.execute(
+                """INSERT INTO photo_queue
+                   (request_id, user_id, chat_id, status_message_id, photo_file_ids_json,
+                    photo_file_sizes_json, caption, queued_at, expires_at, status)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'processing')""",
+                (request_id, user_id, user_id, 55, json.dumps(["fake-file"]),
+                 json.dumps([1024]), "", now, now),
+            )
+            await db.execute(
+                "INSERT INTO photo_usage(id, request_id, user_id, created_at) VALUES (?, ?, ?, ?)",
+                (request_id + ":0", request_id, user_id, now),
+            )
+            await db.commit()
+
+        cancelled = asyncio.Event()
+
+        async def active_ocr_task():
+            try:
+                await asyncio.Event().wait()
+            finally:
+                cancelled.set()
+
+        task = asyncio.create_task(active_ocr_task())
+        await asyncio.sleep(0)
+        app._active_photo_tasks[request_id] = task
+
+        class FakeCallbackMessage:
+            async def edit_reply_markup(self, **kwargs):
+                return None
+
+            async def answer(self, text, **kwargs):
+                return None
+
+        class FakeCallback:
+            data = f"deletedata:confirm:{user_id}:{token}"
+            from_user = SimpleNamespace(id=user_id)
+            message = FakeCallbackMessage()
+
+            def __init__(self):
+                self.answers = []
+
+            async def answer(self, text, **kwargs):
+                self.answers.append(text)
+
+        callback = FakeCallback()
+        await app.delete_data_confirm(callback)
+
+        self.assertTrue(task.cancelled())
+        self.assertTrue(cancelled.is_set())
+        self.assertEqual(await self._scalar("SELECT COUNT(*) FROM users WHERE user_id = ?", (user_id,)), 0)
+        self.assertEqual(await self._scalar("SELECT COUNT(*) FROM photo_queue WHERE user_id = ?", (user_id,)), 0)
+        self.assertEqual(await self._scalar("SELECT COUNT(*) FROM photo_usage WHERE user_id = ?", (user_id,)), 0)
+        self.assertNotIn(user_id, app._deleting_users)
+        self.assertIn("Данные удалены.", callback.answers)
+
+    async def test_cloud_storage_upload_failure_keeps_verified_local_backup(self):
+        import sys
+        import types
+        from unittest.mock import AsyncMock
+
+        class FailingS3:
+            def upload_file(self, *args, **kwargs):
+                raise OSError("simulated cloud storage outage")
+
+        fake_boto3 = types.ModuleType("boto3")
+        fake_boto3.client = lambda *args, **kwargs: FailingS3()
+        backup_dir = Path(self.temp.name) / "cloud-outage-backups"
+        notify = AsyncMock()
+
+        with patch.dict(os.environ, {
+            "BACKUP_DIR": str(backup_dir),
+            "BACKUP_S3_BUCKET": "test-bucket",
+            "BACKUP_S3_ENDPOINT": "https://storage.invalid",
+            "BACKUP_S3_ACCESS_KEY": "fake-access-key",
+            "BACKUP_S3_SECRET_KEY": "fake-secret-key",
+            "BACKUP_S3_PREFIX": "isolated-test",
+        }, clear=False), \\
+             patch.dict(sys.modules, {"boto3": fake_boto3}), \\
+             patch.object(app, "notify_backup_problem", notify):
+            snapshot = await app.create_database_backup()
+
+        self.assertTrue(snapshot.exists())
+        self.assertEqual(app._sqlite_snapshot_metrics(snapshot)["users"], 0)
+        notify.assert_awaited_once()
+        self.assertIn("Локальная копия", notify.await_args.args[0])
+
     async def test_cleanup_removes_expired_confirmation_and_old_support_session_only(self):
         from datetime import datetime, timedelta, timezone
 
