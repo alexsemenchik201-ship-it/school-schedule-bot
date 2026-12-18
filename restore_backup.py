@@ -118,6 +118,12 @@ def stage_backup(key):
         metrics = snapshot_metrics(temporary)
         os.chmod(temporary, 0o600)
         os.replace(temporary, destination)
+        # Bind the staged file to the digest verified against remote object metadata.
+        manifest = destination.with_suffix(destination.suffix + ".sha256")
+        manifest_tmp = manifest.with_name(manifest.name + ".tmp")
+        manifest_tmp.write_text(actual_digest + "\\n", encoding="ascii")
+        os.chmod(manifest_tmp, 0o600)
+        os.replace(manifest_tmp, manifest)
         print(f"Staged and verified: {destination}")
         print(f"SHA-256: {actual_digest}")
         print(f"Tables: {len(metrics)}; total rows: {sum(metrics.values())}")
@@ -142,6 +148,16 @@ def apply_restore(staged_arg, confirmation):
         raise RuntimeError(f"Confirmation mismatch. Pass exactly: RESTORE {staged.name}")
     if not DATABASE_PATH.exists():
         raise RuntimeError(f"Current database does not exist: {DATABASE_PATH}")
+
+    # Re-check the exact staged bytes immediately before any live-database operation.
+    manifest = staged.with_suffix(staged.suffix + ".sha256")
+    if not manifest.is_file():
+        raise RuntimeError("Staged backup SHA-256 manifest is missing; stage the remote backup again")
+    expected_digest = manifest.read_text(encoding="ascii").strip().lower()
+    if len(expected_digest) != 64 or any(ch not in "0123456789abcdef" for ch in expected_digest):
+        raise RuntimeError("Staged backup SHA-256 manifest is invalid")
+    if sha256_file(staged) != expected_digest:
+        raise RuntimeError("Staged backup SHA-256 mismatch; refusing to restore modified file")
 
     # Validate the staged source before touching the current database.
     staged_metrics = snapshot_metrics(staged)
