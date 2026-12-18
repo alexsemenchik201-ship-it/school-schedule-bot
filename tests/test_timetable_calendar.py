@@ -423,3 +423,29 @@ class AdminAccessControlTests(unittest.TestCase):
         self.assertIn('{"status": "unhealthy", "dependencies": "unavailable"}', health_source)
         for secret_name in ("BOT_TOKEN", "GROQ_API_KEY", "BACKUP_S3_SECRET_KEY"):
             self.assertNotIn(secret_name, health_source)
+
+
+class CalendarFeedRateLimitTests(unittest.TestCase):
+    def test_calendar_feed_has_bounded_per_token_and_global_rate_limits(self):
+        source = SOURCE.read_text(encoding="utf-8")
+        tree = ast.parse(source, filename=str(SOURCE))
+        limiter = next(
+            node for node in tree.body
+            if isinstance(node, ast.FunctionDef) and node.name == "_calendar_feed_rate_limited"
+        )
+        limiter_source = ast.get_source_segment(source, limiter)
+        endpoint = next(
+            node for node in tree.body
+            if isinstance(node, ast.AsyncFunctionDef) and node.name == "calendar_feed"
+        )
+        endpoint_source = ast.get_source_segment(source, endpoint)
+        self.assertIn("_CALENDAR_RATE_PER_TOKEN = 60", source)
+        self.assertIn("_CALENDAR_RATE_GLOBAL = 1200", source)
+        self.assertIn("_CALENDAR_RATE_MAX_KEYS = 4096", source)
+        self.assertIn("hashlib.sha256(token.encode(\"ascii\"))", limiter_source)
+        self.assertIn("_calendar_global_requests", limiter_source)
+        self.assertIn("_CALENDAR_RATE_PER_TOKEN", limiter_source)
+        self.assertIn("_CALENDAR_RATE_MAX_KEYS", limiter_source)
+        self.assertIn("web.HTTPTooManyRequests", endpoint_source)
+        self.assertIn('"Retry-After": "60"', endpoint_source)
+        self.assertIn("_calendar_feed_rate_limited(token)", endpoint_source)
