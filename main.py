@@ -771,6 +771,36 @@ async def notify_backup_problem(message: str):
         logger.exception("Could not send backup alert to the configured owner")
 
 
+def _sqlite_snapshot_metrics(path):
+    """Return verified table names and row counts for a read-only SQLite snapshot."""
+    connection = sqlite3.connect(
+        f"file:{Path(path).resolve()}?mode=ro",
+        uri=True,
+        timeout=20,
+    )
+    try:
+        integrity = connection.execute("PRAGMA integrity_check").fetchone()
+        if not integrity or integrity[0] != "ok":
+            raise RuntimeError("SQLite snapshot failed integrity_check")
+        table_names = [
+            row[0] for row in connection.execute(
+                "SELECT name FROM sqlite_master "
+                "WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name"
+            ).fetchall()
+        ]
+        if not table_names:
+            raise RuntimeError("SQLite snapshot contains no application tables")
+        row_counts = {}
+        for table_name in table_names:
+            quoted_name = '"' + table_name.replace('"', '""') + '"'
+            row_counts[table_name] = connection.execute(
+                f"SELECT COUNT(*) FROM {quoted_name}"
+            ).fetchone()[0]
+        return row_counts
+    finally:
+        connection.close()
+
+
 async def create_database_backup():
     """Create and verify a local SQLite snapshot, then verify independent remote storage."""
     database = Path(DATABASE_PATH)
@@ -808,6 +838,15 @@ async def create_database_backup():
 
     try:
         await asyncio.to_thread(_backup)
+        snapshot_metrics = await asyncio.to_thread(_sqlite_snapshot_metrics, final_path)
+        logger.info(
+            "Local backup data snapshot verified: tables=%s rows=%s core_counts=%s",
+            len(snapshot_metrics),
+            sum(snapshot_metrics.values()),
+            {name: snapshot_metrics[name] for name in (
+                "users", "schedules", "photo_queue", "onboarding", "admin_users", "photo_usage"
+            ) if name in snapshot_metrics},
+        )
         try:
             keep = max(2, min(30, int(os.environ.get("BACKUP_RETENTION_COUNT", "7"))))
         except (TypeError, ValueError):
@@ -894,22 +933,21 @@ async def create_database_backup():
                     if downloaded_digest.hexdigest() != sha256:
                         raise RuntimeError("Downloaded remote backup SHA-256 verification failed")
 
-                    restored = sqlite3.connect(
-                        f"file:{download_path.resolve()}?mode=ro",
-                        uri=True,
-                        timeout=20,
-                    )
-                    try:
-                        integrity = restored.execute("PRAGMA integrity_check").fetchone()
-                        if not integrity or integrity[0] != "ok":
-                            raise RuntimeError("Downloaded remote backup failed SQLite integrity_check")
-                        tables = restored.execute(
-                            "SELECT COUNT(*) FROM sqlite_master WHERE type='table'"
-                        ).fetchone()
-                        if not tables or tables[0] < 1:
-                            raise RuntimeError("Downloaded remote backup contains no SQLite tables")
-                    finally:
-                        restored.close()
+                    restored_metrics = _sqlite_snapshot_metrics(download_path)
+                    if restored_metrics != snapshot_metrics:
+                        expected_names = set(snapshot_metrics)
+                        actual_names = set(restored_metrics)
+                        differing_counts = {
+                            name: (snapshot_metrics.get(name), restored_metrics.get(name))
+                            for name in expected_names & actual_names
+                            if snapshot_metrics[name] != restored_metrics[name]
+                        }
+                        raise RuntimeError(
+                            "Downloaded remote backup data verification failed: "
+                            f"missing_tables={sorted(expected_names - actual_names)}, "
+                            f"unexpected_tables={sorted(actual_names - expected_names)}, "
+                            f"row_count_mismatches={differing_counts}"
+                        )
                 finally:
                     if download_path is not None:
                         download_path.unlink(missing_ok=True)
