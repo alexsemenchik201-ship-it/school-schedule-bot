@@ -55,7 +55,7 @@ class RestoreBackupSafetyTests(unittest.TestCase):
             ))
 
     def test_list_refuses_empty_prefix_without_contacting_s3(self):
-        with patch.object(restore_backup, "APP_PREFIX", ""), \\
+        with patch.object(restore_backup, "APP_PREFIX", ""), \
              patch.object(restore_backup, "require_s3") as require_s3:
             with self.assertRaisesRegex(RuntimeError, "refusing to list the entire bucket"):
                 restore_backup.list_backups()
