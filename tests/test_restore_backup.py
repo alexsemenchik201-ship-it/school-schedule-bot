@@ -101,6 +101,7 @@ class RestoreBackupSafetyTests(unittest.TestCase):
             make_database(staged, [2])
             manifest = staged.with_suffix(staged.suffix + ".sha256")
             manifest.write_text(restore_backup.sha256_file(staged), encoding="ascii")
+            staged.unlink()
             make_database(staged, [3, 4])
             with patch.object(restore_backup, "DATABASE_PATH", database), \
                  patch.object(restore_backup, "BACKUP_DIR", backup_dir), \
