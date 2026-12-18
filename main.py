@@ -1135,7 +1135,8 @@ async def database_backup_worker():
         await asyncio.sleep(24 * 60 * 60)
 
 
-async def health(request: web.Request):
+async def get_health_status():
+    """Check the local dependencies required to serve schedules and calendars."""
     try:
         async with database_connection(timeout=5) as db:
             await db.execute("SELECT 1")
@@ -1144,13 +1145,62 @@ async def health(request: web.Request):
         free_bytes = __import__("shutil").disk_usage(str(Path(DATABASE_PATH).parent)).free
         if free_bytes < 100 * 1024 * 1024:
             raise RuntimeError("Low disk space")
-        return web.json_response({"status": "ok", "database": "ok", "storage": "ok"})
+        return {"status": "ok", "database": "ok", "storage": "ok"}
     except Exception:
         logger.exception("Health check failed: database or storage is unavailable")
-        return web.json_response(
-            {"status": "unhealthy", "dependencies": "unavailable"},
-            status=503,
+        return {"status": "unhealthy", "dependencies": "unavailable"}
+
+
+def health_monitor_transition(failure_count: int, was_unhealthy: bool, healthy: bool,
+                              failure_threshold: int = 2):
+    """Return updated monitor state and a message only on alert/recovery transitions."""
+    if healthy:
+        if was_unhealthy:
+            return 0, False, (
+                "✅ <b>Мониторинг:</b> бот восстановился. База данных и хранилище "
+                "снова доступны."
+            )
+        return 0, False, None
+
+    failure_count += 1
+    if not was_unhealthy and failure_count >= failure_threshold:
+        return failure_count, True, (
+            "🚨 <b>Мониторинг:</b> бот обнаружил проблему в базе данных или хранилище. "
+            "Две проверки подряд завершились ошибкой. Проверь логи Railway."
         )
+    return failure_count, was_unhealthy, None
+
+
+async def health_monitor_worker(interval_seconds: int = 300, failure_threshold: int = 2):
+    """Check local health every five minutes and notify the configured owner on transitions."""
+    failure_count = 0
+    was_unhealthy = False
+    owner_id = int(ADMIN_USER_ID) if ADMIN_USER_ID.isdigit() else None
+    while True:
+        try:
+            status = await get_health_status()
+            failure_count, was_unhealthy, notification = health_monitor_transition(
+                failure_count, was_unhealthy, status.get("status") == "ok",
+                failure_threshold,
+            )
+            if notification:
+                if owner_id is None:
+                    logger.error("Health monitor detected a state change, but ADMIN_USER_ID is not configured")
+                else:
+                    try:
+                        await bot.send_message(owner_id, notification, parse_mode=ParseMode.HTML)
+                    except Exception:
+                        logger.exception("Could not send health-monitor notification to owner")
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("Health monitor iteration failed")
+        await asyncio.sleep(interval_seconds)
+
+
+async def health(request: web.Request):
+    status = await get_health_status()
+    return web.json_response(status, status=200 if status["status"] == "ok" else 503)
 
 
 def device_choice_keyboard(user_id: int):
@@ -4514,14 +4564,16 @@ async def main():
     ]
     backup_worker = asyncio.create_task(database_backup_worker(), name="database-backup-worker")
     cleanup_task = asyncio.create_task(cleanup_worker(), name="data-retention-cleanup-worker")
+    health_task = asyncio.create_task(health_monitor_worker(), name="health-monitor-worker")
     try:
         await dp.start_polling(bot)
     finally:
         backup_worker.cancel()
         cleanup_task.cancel()
+        health_task.cancel()
         for worker in photo_workers:
             worker.cancel()
-        await asyncio.gather(backup_worker, cleanup_task, *photo_workers, return_exceptions=True)
+        await asyncio.gather(backup_worker, cleanup_task, health_task, *photo_workers, return_exceptions=True)
         await runner.cleanup()
         await bot.session.close()
 
