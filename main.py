@@ -4046,6 +4046,7 @@ async def delete_data_confirm(callback: CallbackQuery):
     finally:
         _deleting_users.discard(owner_id)
 
+    await callback.answer("Данные удалены.")
     if callback.message:
         await callback.message.edit_reply_markup(reply_markup=None)
         await callback.message.answer("🗑 Твои данные удалены. Чтобы начать заново, отправь /start.")
