@@ -3541,8 +3541,7 @@ async def show_main_menu(message: types.Message):
     await message.answer("Разделы бота:", reply_markup=dashboard_keyboard())
 
 
-async def show_cabinet(message: types.Message):
-    user_id = message.from_user.id
+async def show_cabinet(target, user_id: int):
     token = await get_feed_token(user_id)
     url = f"{PUBLIC_BASE_URL}/calendar/{token}.ics"
     used = await get_photo_usage(user_id)
@@ -3560,7 +3559,7 @@ async def show_cabinet(message: types.Message):
     if next_day:
         next_text = f"{date.fromisoformat(next_day[0]).strftime('%d.%m.%Y')}: {len(json.loads(next_day[1]))} уроков"
     notifications = "включены" if not setting or setting[0] else "выключены"
-    await message.answer(
+    await target.answer(
         "👤 <b>Личный кабинет</b>\n\n"
         f"📅 Ближайшее расписание: <b>{html.escape(next_text)}</b>\n"
         f"📷 Фото за последние 24 часа: <b>{used}/{MAX_PHOTOS_PER_24H}</b>\n"
@@ -3700,7 +3699,7 @@ async def cmd_menu(message: types.Message):
 
 @dp.message(Command("cabinet"))
 async def cmd_cabinet(message: types.Message):
-    await show_cabinet(message)
+    await show_cabinet(message, message.from_user.id)
 
 
 @dp.message(Command("today"))
@@ -3731,7 +3730,7 @@ async def cmd_edit(message: types.Message):
 @dp.callback_query(F.data == "cabinet:open")
 async def cabinet_open_callback(callback: CallbackQuery):
     await callback.answer()
-    await show_cabinet(callback.message)
+    await show_cabinet(callback.message, callback.from_user.id)
 
 
 @dp.callback_query(F.data == "cabinet:view")
