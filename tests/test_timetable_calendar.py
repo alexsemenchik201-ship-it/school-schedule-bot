@@ -82,6 +82,19 @@ class TimetableParserTests(unittest.TestCase):
     def test_invalid_header_returns_empty_result(self):
         self.assertEqual(parse_week_schedule("расписание без даты"), (None, {}))
 
+    def test_week_crossing_new_year_uses_correct_calendar_year(self):
+        source = """Неделя: 28.12 — 03.01.2027
+ПН 28.12 — обычный
+1. 08:30 Математика
+ПТ 01.01 — обычный
+1. 09:20 История
+"""
+        week_start, parsed = parse_week_schedule(source)
+        self.assertEqual(week_start, date(2026, 12, 28))
+        self.assertIn(date(2026, 12, 28), parsed)
+        self.assertIn(date(2027, 1, 1), parsed)
+        self.assertEqual(parsed[date(2027, 1, 1)][0]["subject"], "История")
+
 
 
 class BackupSnapshotTests(unittest.TestCase):
