@@ -353,7 +353,6 @@ class CalendarTokenSecurityTests(unittest.TestCase):
             if isinstance(node, ast.AsyncFunctionDef) and node.name == "calendar_feed"
         )
         endpoint_source = ast.get_source_segment(source, endpoint)
-        self.assertIn('re.fullmatch(r"schedules-\d{8}T\d{6}Z\.sqlite3", name)', helper_source)
         self.assertIn('"SELECT user_id FROM users WHERE feed_token = ?"', endpoint_source)
         self.assertIn('"Cache-Control": "no-store, no-cache, must-revalidate, max-age=0"', endpoint_source)
         self.assertIn('"Referrer-Policy": "no-referrer"', endpoint_source)
@@ -503,3 +502,17 @@ class BackupRetentionScopeTests(unittest.TestCase):
         self.assertIn('parent == prefix', helper_source)
         self.assertIn(r're.fullmatch(r"schedules-\d{8}T\d{6}Z\.sqlite3", name)', helper_source)
         self.assertIn('_is_managed_backup_object(object_key, prefix)', source)
+
+
+class BackupRetentionScopeTests(unittest.TestCase):
+    def test_remote_retention_only_matches_exact_prefix_and_generated_snapshot_names(self):
+        source = SOURCE.read_text(encoding="utf-8")
+        tree = ast.parse(source, filename=str(SOURCE))
+        helper = next(
+            node for node in tree.body
+            if isinstance(node, ast.FunctionDef) and node.name == "_is_managed_backup_object"
+        )
+        helper_source = ast.get_source_segment(source, helper)
+        self.assertIn("parent == prefix", helper_source)
+        self.assertIn('re.fullmatch(r"schedules-\d{8}T\d{6}Z\.sqlite3", name)', helper_source)
+        self.assertIn("_is_managed_backup_object(object_key, prefix)", source)
