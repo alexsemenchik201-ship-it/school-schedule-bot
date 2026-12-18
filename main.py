@@ -2932,7 +2932,7 @@ async def handle_recognized_photo_batch(
         return False
     if any((p.file_size or 0) > MAX_PHOTO_BYTES for p in photos):
         await message.answer("Одна из фотографий слишком большая. Отправь изображения размером до 8 МБ каждое.")
-        return
+        return False
 
     request_id = secrets.token_hex(16)
     reserved, used = await reserve_photo_quota(message.from_user.id, request_id, len(photos))
