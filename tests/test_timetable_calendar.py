@@ -97,6 +97,28 @@ class TimetableParserTests(unittest.TestCase):
 
 
 
+class PhotoQueueWorkerStructureTests(unittest.TestCase):
+    def test_child_task_cancellation_is_handled_without_duplicate_except(self):
+        tree = ast.parse(SOURCE.read_text(encoding="utf-8"), filename=str(SOURCE))
+        worker = next(
+            node for node in tree.body
+            if isinstance(node, ast.AsyncFunctionDef) and node.name == "photo_queue_worker"
+        )
+        cancellation_handlers = [
+            handler for handler in ast.walk(worker)
+            if isinstance(handler, ast.ExceptHandler)
+            and isinstance(handler.type, ast.Attribute)
+            and isinstance(handler.type.value, ast.Name)
+            and handler.type.value.id == "asyncio"
+            and handler.type.attr == "CancelledError"
+        ]
+        self.assertEqual(len(cancellation_handlers), 1)
+        handler_source = ast.unparse(cancellation_handlers[0])
+        self.assertIn("current_task.cancelling()", handler_source)
+        self.assertIn("release_photo_quota", handler_source)
+        self.assertIn("DELETE FROM photo_queue", handler_source)
+
+
 class BackupSnapshotTests(unittest.TestCase):
     def test_snapshot_metrics_count_application_tables_and_rows(self):
         with tempfile.TemporaryDirectory() as directory:
