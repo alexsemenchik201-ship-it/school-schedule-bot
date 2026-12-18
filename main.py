@@ -327,6 +327,7 @@ def fold_ics_line(line: str) -> str:
 
 
 def create_ics(schedules) -> bytes:
+    """Build an RFC 5545 feed, using each schedule row's update time for revisions."""
     lines = [
         "BEGIN:VCALENDAR",
         "VERSION:2.0",
@@ -335,9 +336,27 @@ def create_ics(schedules) -> bytes:
         "METHOD:PUBLISH",
         "X-WR-CALNAME:Школьное расписание",
     ]
-    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    fallback_stamp = datetime.now(timezone.utc)
 
-    for schedule_date, lessons in schedules:
+    for schedule in schedules:
+        # Keep accepting the legacy (date, lessons) shape for safe compatibility.
+        if len(schedule) >= 3:
+            schedule_date, lessons, updated_at = schedule[0], schedule[1], schedule[2]
+        else:
+            schedule_date, lessons = schedule
+            updated_at = None
+        try:
+            revision = datetime.fromisoformat(updated_at) if updated_at else fallback_stamp
+            if revision.tzinfo is None:
+                revision = revision.replace(tzinfo=timezone.utc)
+            else:
+                revision = revision.astimezone(timezone.utc)
+        except (TypeError, ValueError):
+            revision = fallback_stamp
+        stamp = revision.strftime("%Y%m%dT%H%M%SZ")
+        # SEQUENCE is an integer revision derived from the persisted update timestamp.
+        sequence = max(0, int(revision.timestamp() * 1_000_000))
+
         for index, lesson in enumerate(lessons):
             start_dt = datetime.combine(
                 date.fromisoformat(schedule_date), time.fromisoformat(lesson["start"])
@@ -353,6 +372,8 @@ def create_ics(schedules) -> bytes:
                 "BEGIN:VEVENT",
                 f"UID:school-{schedule_date}-{index}@helpingrasp",
                 f"DTSTAMP:{stamp}",
+                f"LAST-MODIFIED:{stamp}",
+                f"SEQUENCE:{sequence}",
                 f"DTSTART:{start_dt.strftime('%Y%m%dT%H%M%S')}",
                 f"DTEND:{end_dt.strftime('%Y%m%dT%H%M%S')}",
                 f"SUMMARY:{ics_escape(title)}",
@@ -687,12 +708,12 @@ async def save_schedule(user_id: int, schedule_date: date, lessons: list):
 async def get_user_schedules(user_id: int):
     async with database_connection() as db:
         cursor = await db.execute(
-            "SELECT schedule_date, lessons_json FROM schedules "
+            "SELECT schedule_date, lessons_json, updated_at FROM schedules "
             "WHERE user_id = ? ORDER BY schedule_date",
             (user_id,),
         )
         rows = await cursor.fetchall()
-    return [(row[0], json.loads(row[1])) for row in rows]
+    return [(row[0], json.loads(row[1]), row[2]) for row in rows]
 
 
 async def calendar_feed(request: web.Request):
