@@ -3356,6 +3356,8 @@ async def confirm_week(callback: CallbackQuery):
         return
     end = start + timedelta(days=4)
     async with database_connection() as db:
+        # Serialize duplicate taps so a pending week can only be applied once.
+        await db.execute("BEGIN IMMEDIATE")
         cursor = await db.execute(
             "SELECT schedule_date, lessons_json FROM pending_schedules WHERE user_id = ? AND schedule_date BETWEEN ? AND ? ORDER BY schedule_date",
             (callback.from_user.id, start.isoformat(), end.isoformat()),
@@ -3428,6 +3430,8 @@ async def confirm_schedule(callback: CallbackQuery):
         return
 
     async with database_connection() as db:
+        # Lock before reading the draft; concurrent confirmations must not both apply it.
+        await db.execute("BEGIN IMMEDIATE")
         cursor = await db.execute(
             "SELECT lessons_json FROM pending_schedules WHERE user_id = ? AND schedule_date = ?",
             (callback.from_user.id, date_key),
