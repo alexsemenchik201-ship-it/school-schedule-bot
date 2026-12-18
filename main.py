@@ -4126,38 +4126,99 @@ async def retry_archived_photo(callback: CallbackQuery):
     if not re.fullmatch(r"[a-f0-9]{32}", request_id):
         await callback.answer("Некорректный запрос.", show_alert=True)
         return
+
+    now = datetime.now(timezone.utc)
+    claim_time = now.isoformat()
+    claim_expired = (now - timedelta(minutes=2)).isoformat()
     async with database_connection() as db:
         await db.execute("BEGIN IMMEDIATE")
         cursor = await db.execute(
             "SELECT photo_file_ids_json, photo_file_sizes_json, caption, expires_at "
-            "FROM photo_archive WHERE request_id = ? AND user_id = ?",
-            (request_id, callback.from_user.id),
+            "FROM photo_archive WHERE request_id = ? AND user_id = ? "
+            "AND expires_at > ? AND (retry_claimed_at IS NULL OR retry_claimed_at < ?)",
+            (request_id, callback.from_user.id, claim_time, claim_expired),
         )
         row = await cursor.fetchone()
-        if row and datetime.fromisoformat(row[3]) > datetime.now(timezone.utc):
+        if row:
+            await db.execute(
+                "UPDATE photo_archive SET retry_claimed_at = ? "
+                "WHERE request_id = ? AND user_id = ?",
+                (claim_time, request_id, callback.from_user.id),
+            )
+        await db.commit()
+
+    if not row:
+        await callback.answer(
+            "Фото уже восстанавливается, срок хранения истёк или запрос недоступен.",
+            show_alert=True,
+        )
+        return
+
+    try:
+        file_ids, sizes = json.loads(row[0]), json.loads(row[1])
+        if (
+            not isinstance(file_ids, list)
+            or not isinstance(sizes, list)
+            or not file_ids
+            or len(file_ids) > MAX_ALBUM_PHOTOS
+            or len(file_ids) != len(sizes)
+            or any(not isinstance(fid, str) or not fid for fid in file_ids)
+            or any(not isinstance(size, int) or size < 0 for size in sizes)
+        ):
+            raise ValueError("invalid archive")
+        photos = [
+            SimpleNamespace(file_id=fid, file_size=size)
+            for fid, size in zip(file_ids, sizes)
+        ]
+    except (TypeError, ValueError, json.JSONDecodeError):
+        async with database_connection() as db:
             await db.execute(
                 "DELETE FROM photo_archive WHERE request_id = ? AND user_id = ?",
                 (request_id, callback.from_user.id),
             )
-        await db.commit()
-    if not row or datetime.fromisoformat(row[3]) <= datetime.now(timezone.utc):
-        await callback.answer("Срок хранения фото истёк. Отправь фото ещё раз.", show_alert=True)
+            await db.commit()
+        await callback.answer(
+            "Архив фотографий повреждён. Отправь фото ещё раз.",
+            show_alert=True,
+        )
         return
-    try:
-        file_ids, sizes = json.loads(row[0]), json.loads(row[1])
-        if not file_ids or len(file_ids) > MAX_ALBUM_PHOTOS or len(file_ids) != len(sizes):
-            raise ValueError("invalid archive")
-        photos = [SimpleNamespace(file_id=fid, file_size=size) for fid, size in zip(file_ids, sizes)]
-    except Exception:
-        await callback.answer("Не удалось восстановить фотографии. Отправь их ещё раз.", show_alert=True)
-        return
-    await callback.answer("Повторно ставлю фото в очередь.")
-    try:
-        await callback.message.edit_reply_markup(reply_markup=None)
-    except Exception:
-        pass
+
     retry_message = QueuedPhotoMessage(callback.from_user.id, callback.message.chat.id)
-    await handle_recognized_photo_batch(retry_message, photos, row[2])
+    try:
+        queued = await handle_recognized_photo_batch(
+            retry_message, photos, row[2], wait_for_start=False
+        )
+    except Exception:
+        logger.exception("Could not retry archived photo request")
+        queued = False
+
+    async with database_connection() as db:
+        if queued:
+            await db.execute(
+                "DELETE FROM photo_archive WHERE request_id = ? AND user_id = ?",
+                (request_id, callback.from_user.id),
+            )
+        else:
+            await db.execute(
+                "UPDATE photo_archive SET retry_claimed_at = NULL "
+                "WHERE request_id = ? AND user_id = ?",
+                (request_id, callback.from_user.id),
+            )
+        await db.commit()
+
+    if not queued:
+        await callback.answer(
+            "Не удалось поставить фото в очередь. Архив сохранён — попробуй ещё раз позже.",
+            show_alert=True,
+        )
+        return
+
+    await callback.answer("Фото повторно поставлены в очередь.")
+    if callback.message:
+        try:
+            await callback.message.edit_reply_markup(reply_markup=None)
+        except Exception:
+            pass
 
 
 @dp.callback_query(F.data.startswith("queuecancel:"))
