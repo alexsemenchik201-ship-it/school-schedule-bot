@@ -645,9 +645,13 @@ async def init_db():
                 photo_file_sizes_json TEXT NOT NULL,
                 caption TEXT NOT NULL,
                 created_at TEXT NOT NULL,
-                expires_at TEXT NOT NULL
+                expires_at TEXT NOT NULL,
+                retry_claimed_at TEXT
             )
         """)
+        photo_archive_columns = await (await db.execute("PRAGMA table_info(photo_archive)")).fetchall()
+        if "retry_claimed_at" not in {row[1] for row in photo_archive_columns}:
+            await db.execute("ALTER TABLE photo_archive ADD COLUMN retry_claimed_at TEXT")
         await db.execute("""
             CREATE TABLE IF NOT EXISTS admin_users (
                 user_id INTEGER PRIMARY KEY,
@@ -2432,7 +2436,7 @@ async def process_recognized_photo_batch(message: types.Message, photos: list, c
         return
     if any((p.file_size or 0) > MAX_PHOTO_BYTES for p in photos):
         await message.answer("Одна из фотографий слишком большая. Отправь изображения размером до 8 МБ каждое.")
-        return
+        return False
     if status is None:
         status = await message.answer("🔎 Получил фото. Распознаю расписание, это может занять немного времени…")
     else:
@@ -2920,10 +2924,12 @@ async def photo_queue_worker():
             _photo_queue.task_done()
 
 
-async def handle_recognized_photo_batch(message: types.Message, photos: list, caption: str = ""):
+async def handle_recognized_photo_batch(
+    message: types.Message, photos: list, caption: str = "", wait_for_start: bool = True
+) -> bool:
     if len(photos) > MAX_ALBUM_PHOTOS:
         await message.answer(f"Можно отправить не больше {MAX_ALBUM_PHOTOS} фотографий за один альбом.")
-        return
+        return False
     if any((p.file_size or 0) > MAX_PHOTO_BYTES for p in photos):
         await message.answer("Одна из фотографий слишком большая. Отправь изображения размером до 8 МБ каждое.")
         return
@@ -2949,7 +2955,7 @@ async def handle_recognized_photo_batch(message: types.Message, photos: list, ca
             f"⏳ Лимит — {MAX_PHOTOS_PER_24H} фото за любые 24 часа. "
             f"Ты уже использовал(а) {used}. Попробуй снова примерно через {hours} ч. {minutes} мин."
         )
-        return
+        return False
 
     position = _photo_queue.qsize() + 1
     status = await message.answer(
@@ -2972,14 +2978,16 @@ async def handle_recognized_photo_batch(message: types.Message, photos: list, ca
         item["cancelled"] = True
         await release_photo_quota(request_id)
         await status.edit_text(str(exc))
-        return
+        return False
     except Exception:
         item["cancelled"] = True
         await release_photo_quota(request_id)
         logger.exception("Could not persist photo queue item")
         await status.edit_text("Не удалось добавить фото в очередь. Попробуй отправить их ещё раз.")
-        return
+        return False
     _photo_queue.put_nowait(item)
+    if not wait_for_start:
+        return True
     try:
         await asyncio.wait_for(
             asyncio.shield(started), timeout=PHOTO_QUEUE_MAX_WAIT_SECONDS
@@ -2997,6 +3005,8 @@ async def handle_recognized_photo_batch(message: types.Message, photos: list, ca
             )
         except Exception:
             pass
+        return False
+    return True
 
 
 
