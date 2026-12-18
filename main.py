@@ -742,11 +742,60 @@ async def get_user_schedules(user_id: int):
     return [(row[0], json.loads(row[1]), row[2]) for row in rows]
 
 
+_CALENDAR_RATE_WINDOW_SECONDS = 60.0
+_CALENDAR_RATE_PER_TOKEN = 60
+_CALENDAR_RATE_GLOBAL = 1200
+_CALENDAR_RATE_MAX_KEYS = 4096
+_calendar_request_windows = {}
+_calendar_global_requests = deque()
+_calendar_rate_check_count = 0
+
+
+def _calendar_feed_rate_limited(token: str) -> bool:
+    """Bound calendar polling per secret token and globally without retaining raw tokens."""
+    global _calendar_rate_check_count
+    now = monotonic_time.monotonic()
+    cutoff = now - _CALENDAR_RATE_WINDOW_SECONDS
+    while _calendar_global_requests and _calendar_global_requests[0] <= cutoff:
+        _calendar_global_requests.popleft()
+    if len(_calendar_global_requests) >= _CALENDAR_RATE_GLOBAL:
+        return True
+
+    token_key = hashlib.sha256(token.encode("ascii")).hexdigest()
+    history = _calendar_request_windows.get(token_key)
+    if history is None:
+        if len(_calendar_request_windows) >= _CALENDAR_RATE_MAX_KEYS:
+            _calendar_request_windows.pop(next(iter(_calendar_request_windows)))
+        history = deque()
+        _calendar_request_windows[token_key] = history
+    while history and history[0] <= cutoff:
+        history.popleft()
+    if len(history) >= _CALENDAR_RATE_PER_TOKEN:
+        return True
+
+    history.append(now)
+    _calendar_global_requests.append(now)
+    _calendar_rate_check_count += 1
+    if _calendar_rate_check_count % 128 == 0:
+        expired = [
+            key for key, stamps in _calendar_request_windows.items()
+            if not stamps or stamps[-1] <= cutoff
+        ]
+        for key in expired:
+            _calendar_request_windows.pop(key, None)
+    return False
+
+
 async def calendar_feed(request: web.Request):
     token = request.match_info["token"]
     # Existing SHA-256-derived links and new random links are both 43 URL-safe chars.
     if not re.fullmatch(r"[A-Za-z0-9_-]{43}", token):
         raise web.HTTPNotFound(text="Calendar feed not found")
+    if _calendar_feed_rate_limited(token):
+        raise web.HTTPTooManyRequests(
+            text="Calendar feed request limit exceeded",
+            headers={"Retry-After": "60", "Cache-Control": "no-store"},
+        )
     async with database_connection() as db:
         cursor = await db.execute(
             "SELECT user_id FROM users WHERE feed_token = ?", (token,)
