@@ -2866,7 +2866,7 @@ async def restore_photo_queue():
             "status": QueuedPhotoStatus(chat_id, status_message_id),
             "started": started,
             "cancelled": False,
-            "expires_at": expires_at,
+            "expires_at": parsed_expiry.astimezone(timezone.utc).isoformat(),
             "was_processing": previous_status == "processing",
         })
 
