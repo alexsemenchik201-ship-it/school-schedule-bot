@@ -3,6 +3,7 @@ import importlib.util
 import os
 import sqlite3
 import tempfile
+import shutil
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -115,6 +116,68 @@ class RestoreBackupSafetyTests(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, "SHA-256 mismatch"):
                     restore_backup.apply_restore(staged, f"RESTORE {staged.name}")
             self.assertEqual(restore_backup.snapshot_metrics(database), {"users": 1})
+
+
+    def test_stage_verifies_remote_digest_writes_manifest_and_leaves_live_database_untouched(self):
+        class FakeS3:
+            def __init__(self, source, digest):
+                self.source = source
+                self.digest = digest
+
+            def head_object(self, **kwargs):
+                return {"Metadata": {"sha256": self.digest}}
+
+            def download_file(self, bucket, key, destination):
+                shutil.copyfile(self.source, destination)
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            live = root / "live.sqlite3"
+            source = root / "remote.sqlite3"
+            backup_dir = root / "backups"
+            make_database(live, [11])
+            make_database(source, [22, 23])
+            digest = restore_backup.sha256_file(source)
+            client = FakeS3(source, digest)
+            with patch.object(restore_backup, "BACKUP_DIR", backup_dir), \\
+                 patch.object(restore_backup, "require_s3", return_value=(client, "bucket")):
+                restore_backup.stage_backup(
+                    "school-schedule-bot/schedules-20261218T120000Z.sqlite3"
+                )
+            staged = backup_dir / "restore-stage-schedules-20261218T120000Z.sqlite3"
+            manifest = staged.with_suffix(staged.suffix + ".sha256")
+            self.assertEqual(restore_backup.sha256_file(staged), digest)
+            self.assertEqual(manifest.read_text(encoding="ascii").strip(), digest)
+            self.assertEqual(restore_backup.snapshot_metrics(live), {"users": 1})
+            self.assertEqual(restore_backup.snapshot_metrics(staged), {"users": 2})
+
+    def test_stage_rejects_remote_digest_mismatch_without_creating_staged_file(self):
+        class FakeS3:
+            def __init__(self, source):
+                self.source = source
+
+            def head_object(self, **kwargs):
+                return {"Metadata": {"sha256": "0" * 64}}
+
+            def download_file(self, bucket, key, destination):
+                shutil.copyfile(self.source, destination)
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            live = root / "live.sqlite3"
+            source = root / "remote.sqlite3"
+            backup_dir = root / "backups"
+            make_database(live, [11])
+            make_database(source, [22])
+            client = FakeS3(source)
+            with patch.object(restore_backup, "BACKUP_DIR", backup_dir), \\
+                 patch.object(restore_backup, "require_s3", return_value=(client, "bucket")):
+                with self.assertRaisesRegex(RuntimeError, "SHA-256"):
+                    restore_backup.stage_backup(
+                        "school-schedule-bot/schedules-20261218T120000Z.sqlite3"
+                    )
+            self.assertFalse((backup_dir / "restore-stage-schedules-20261218T120000Z.sqlite3").exists())
+            self.assertEqual(restore_backup.snapshot_metrics(live), {"users": 1})
 
 
 if __name__ == "__main__":
