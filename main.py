@@ -12,6 +12,7 @@ import re
 import secrets
 import sqlite3
 import time as monotonic_time
+import tempfile
 import warnings
 from collections import deque
 from datetime import date, datetime, time, timezone, timedelta
@@ -872,6 +873,47 @@ async def create_database_backup():
                     raise RuntimeError("Remote backup size verification failed")
                 if remote.get("Metadata", {}).get("sha256") != sha256:
                     raise RuntimeError("Remote backup SHA-256 metadata verification failed")
+
+                # Download the uploaded object to an isolated temporary file and
+                # validate it as a readable SQLite database. Never touch DATABASE_PATH.
+                download_path = None
+                try:
+                    with tempfile.NamedTemporaryFile(
+                        prefix=".remote-restore-check-",
+                        suffix=".sqlite3",
+                        dir=str(backup_dir),
+                        delete=False,
+                    ) as downloaded:
+                        download_path = Path(downloaded.name)
+                    client.download_file(bucket, key, str(download_path))
+
+                    downloaded_digest = hashlib.sha256()
+                    with download_path.open("rb") as downloaded:
+                        for chunk in iter(lambda: downloaded.read(1024 * 1024), b""):
+                            downloaded_digest.update(chunk)
+                    if downloaded_digest.hexdigest() != sha256:
+                        raise RuntimeError("Downloaded remote backup SHA-256 verification failed")
+
+                    restored = sqlite3.connect(
+                        f"file:{download_path.resolve()}?mode=ro",
+                        uri=True,
+                        timeout=20,
+                    )
+                    try:
+                        integrity = restored.execute("PRAGMA integrity_check").fetchone()
+                        if not integrity or integrity[0] != "ok":
+                            raise RuntimeError("Downloaded remote backup failed SQLite integrity_check")
+                        tables = restored.execute(
+                            "SELECT COUNT(*) FROM sqlite_master WHERE type='table'"
+                        ).fetchone()
+                        if not tables or tables[0] < 1:
+                            raise RuntimeError("Downloaded remote backup contains no SQLite tables")
+                    finally:
+                        restored.close()
+                finally:
+                    if download_path is not None:
+                        download_path.unlink(missing_ok=True)
+
                 return key
 
             try:
