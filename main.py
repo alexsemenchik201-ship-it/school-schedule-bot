@@ -914,6 +914,7 @@ async def create_database_backup():
                     if download_path is not None:
                         download_path.unlink(missing_ok=True)
 
+                logger.info("Remote backup downloaded and SQLite restore test passed: %s", key)
                 return key
 
             try:
