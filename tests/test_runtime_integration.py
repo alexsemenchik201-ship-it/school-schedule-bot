@@ -487,6 +487,38 @@ class RuntimeIntegrationTests(unittest.IsolatedAsyncioTestCase):
         notify.assert_awaited_once()
         self.assertIn("Локальная копия", notify.await_args.args[0])
 
+    async def test_health_monitor_alerts_only_after_two_failures_and_recovers_once(self):
+        failures, unhealthy, message = app.health_monitor_transition(0, False, False)
+        self.assertEqual(failures, 1)
+        self.assertFalse(unhealthy)
+        self.assertIsNone(message)
+
+        failures, unhealthy, message = app.health_monitor_transition(failures, unhealthy, False)
+        self.assertEqual(failures, 2)
+        self.assertTrue(unhealthy)
+        self.assertIn("две проверки", message.lower())
+
+        failures, unhealthy, message = app.health_monitor_transition(failures, unhealthy, False)
+        self.assertEqual(failures, 3)
+        self.assertTrue(unhealthy)
+        self.assertIsNone(message)
+
+        failures, unhealthy, message = app.health_monitor_transition(failures, unhealthy, True)
+        self.assertEqual(failures, 0)
+        self.assertFalse(unhealthy)
+        self.assertIn("восстановился", message.lower())
+
+        failures, unhealthy, message = app.health_monitor_transition(failures, unhealthy, True)
+        self.assertEqual(failures, 0)
+        self.assertFalse(unhealthy)
+        self.assertIsNone(message)
+
+    async def test_health_endpoint_reports_database_and_storage_status(self):
+        status = await app.get_health_status()
+        self.assertEqual(status["status"], "ok")
+        self.assertEqual(status["database"], "ok")
+        self.assertEqual(status["storage"], "ok")
+
     async def test_cleanup_removes_expired_confirmation_and_old_support_session_only(self):
         from datetime import datetime, timedelta, timezone
 
