@@ -853,7 +853,7 @@ def _is_managed_backup_object(object_key: str, prefix: str) -> bool:
     return (
         bool(separator)
         and parent == prefix
-        and re.fullmatch(r"schedules-\\d{8}T\\d{6}Z\\.sqlite3", name) is not None
+        and re.fullmatch(r"schedules-\d{8}T\d{6}Z\.sqlite3", name) is not None
     )
 
 
