@@ -121,7 +121,7 @@ def stage_backup(key):
         # Bind the staged file to the digest verified against remote object metadata.
         manifest = destination.with_suffix(destination.suffix + ".sha256")
         manifest_tmp = manifest.with_name(manifest.name + ".tmp")
-        manifest_tmp.write_text(actual_digest + "\\n", encoding="ascii")
+        manifest_tmp.write_text(actual_digest + "\n", encoding="ascii")
         os.chmod(manifest_tmp, 0o600)
         os.replace(manifest_tmp, manifest)
         print(f"Staged and verified: {destination}")
