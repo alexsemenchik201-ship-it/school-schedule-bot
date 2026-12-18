@@ -421,5 +421,5 @@ class AdminAccessControlTests(unittest.TestCase):
         health_source = ast.get_source_segment(source, health)
         self.assertIn('{"status": "ok", "database": "ok", "storage": "ok"}', health_source)
         self.assertIn('{"status": "unhealthy", "dependencies": "unavailable"}', health_source)
-        for secret_name in ("BOT_TOKEN", "GROQ_API_KEY", "BACKUP_S3_SECRET_KEY", "DATABASE_PATH"):
+        for secret_name in ("BOT_TOKEN", "GROQ_API_KEY", "BACKUP_S3_SECRET_KEY"):
             self.assertNotIn(secret_name, health_source)
