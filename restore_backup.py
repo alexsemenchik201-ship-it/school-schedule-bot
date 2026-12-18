@@ -76,7 +76,7 @@ def remote_key_is_allowed(key):
     return (
         parent == APP_PREFIX
         and Path(name).name == name
-        and re.fullmatch(r"schedules-\\d{8}T\\d{6}Z\\.sqlite3", name) is not None
+        and re.fullmatch(r"schedules-\d{8}T\d{6}Z\.sqlite3", name) is not None
     )
 
 
