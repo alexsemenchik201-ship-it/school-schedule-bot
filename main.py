@@ -845,6 +845,18 @@ async def notify_backup_problem(message: str):
         logger.exception("Could not send backup alert to the configured owner")
 
 
+def _is_managed_backup_object(object_key: str, prefix: str) -> bool:
+    """Only allow retention to delete timestamped snapshots at the exact app prefix."""
+    if not prefix or not isinstance(object_key, str):
+        return False
+    parent, separator, name = object_key.rpartition("/")
+    return (
+        bool(separator)
+        and parent == prefix
+        and re.fullmatch(r"schedules-\\d{8}T\\d{6}Z\\.sqlite3", name) is not None
+    )
+
+
 def _sqlite_snapshot_metrics(path):
     """Return verified table names and row counts for a read-only SQLite snapshot."""
     connection = sqlite3.connect(
@@ -1063,8 +1075,7 @@ async def create_database_backup():
                                 name = object_key.rsplit("/", 1)[-1]
                                 modified = item.get("LastModified")
                                 if (
-                                    name.startswith("schedules-")
-                                    and name.endswith(".sqlite3")
+                                    _is_managed_backup_object(object_key, prefix)
                                     and modified is not None
                                     and modified < cutoff
                                     and object_key != key
