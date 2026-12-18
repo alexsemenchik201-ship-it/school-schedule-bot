@@ -2877,9 +2877,10 @@ async def photo_queue_worker():
                 await db.execute("DELETE FROM photo_queue WHERE request_id = ?", (item["request_id"],))
                 await db.commit()
         except asyncio.CancelledError:
-            raise
-        except asyncio.CancelledError:
-            if asyncio.current_task().cancelling():
+            # A child OCR task can be cancelled independently during account deletion.
+            # Only propagate cancellation when the worker itself is shutting down.
+            current_task = asyncio.current_task()
+            if current_task and current_task.cancelling():
                 raise
             await release_photo_quota(item["request_id"])
             async with database_connection() as db:
