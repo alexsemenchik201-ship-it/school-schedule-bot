@@ -373,3 +373,53 @@ class CalendarTokenSecurityTests(unittest.TestCase):
         self.assertIn('UPDATE users SET feed_token = ?', endpoint_source)
         self.assertIn('DELETE FROM calendar_link_rotations', endpoint_source)
         self.assertIn('secrets.compare_digest', endpoint_source)
+
+
+class AdminAccessControlTests(unittest.TestCase):
+    def test_role_management_is_owner_only_and_main_owner_is_protected(self):
+        source = SOURCE.read_text(encoding="utf-8")
+        tree = ast.parse(source, filename=str(SOURCE))
+        handlers = {
+            node.name: node for node in tree.body
+            if isinstance(node, ast.AsyncFunctionDef)
+            and node.name in {"cmd_admin_add", "cmd_admin_remove", "cmd_admin_list"}
+        }
+        self.assertEqual(set(handlers), {"cmd_admin_add", "cmd_admin_remove", "cmd_admin_list"})
+        add_source = ast.get_source_segment(source, handlers["cmd_admin_add"])
+        remove_source = ast.get_source_segment(source, handlers["cmd_admin_remove"])
+        list_source = ast.get_source_segment(source, handlers["cmd_admin_list"])
+        for handler_source in (add_source, remove_source):
+            self.assertIn('await db.execute("BEGIN IMMEDIATE")', handler_source)
+            self.assertIn('actor_row[0] != "owner"', handler_source)
+            self.assertIn('target_id == int(ADMIN_USER_ID)', handler_source)
+        self.assertIn('get_admin_role(message.from_user.id) != "owner"', list_source)
+        self.assertIn('existing_row[0] == "owner"', add_source)
+
+    def test_admin_callback_rechecks_current_role_and_uses_signed_short_lived_payload(self):
+        source = SOURCE.read_text(encoding="utf-8")
+        tree = ast.parse(source, filename=str(SOURCE))
+        callback = next(
+            node for node in tree.body
+            if isinstance(node, ast.AsyncFunctionDef) and node.name == "admin_panel_callback"
+        )
+        callback_source = ast.get_source_segment(source, callback)
+        self.assertIn("role = await get_admin_role(callback.from_user.id)", callback_source)
+        self.assertIn("verify_admin_callback(callback.from_user.id, callback.data)", callback_source)
+        self.assertIn('role not in ("owner", "admin")', callback_source)
+        self.assertIn('role != "owner"', callback_source)
+        self.assertIn("hmac.new(BOT_TOKEN.encode", source)
+        self.assertIn("hmac.compare_digest(signature, expected)", source)
+        self.assertIn("ADMIN_CALLBACK_TTL_SECONDS = 15 * 60", source)
+
+    def test_health_endpoint_returns_only_generic_dependency_status(self):
+        source = SOURCE.read_text(encoding="utf-8")
+        tree = ast.parse(source, filename=str(SOURCE))
+        health = next(
+            node for node in tree.body
+            if isinstance(node, ast.AsyncFunctionDef) and node.name == "health"
+        )
+        health_source = ast.get_source_segment(source, health)
+        self.assertIn('{"status": "ok", "database": "ok", "storage": "ok"}', health_source)
+        self.assertIn('{"status": "unhealthy", "dependencies": "unavailable"}', health_source)
+        for secret_name in ("BOT_TOKEN", "GROQ_API_KEY", "BACKUP_S3_SECRET_KEY", "DATABASE_PATH"):
+            self.assertNotIn(secret_name, health_source)
