@@ -73,13 +73,25 @@ class RestoreBackupSafetyTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "no application tables"):
                 restore_backup.snapshot_metrics(empty)
 
+    def test_apply_rejects_non_generated_staged_filename(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            backup_dir = root / "backups"
+            backup_dir.mkdir()
+            staged = backup_dir / "restore-stage-schedules-manual.sqlite3"
+            staged.write_bytes(b"not used")
+            with patch.object(restore_backup, "DATABASE_PATH", root / "live.sqlite3"), \
+                 patch.object(restore_backup, "BACKUP_DIR", backup_dir):
+                with self.assertRaisesRegex(RuntimeError, "timestamped verified restore-stage"):
+                    restore_backup.apply_restore(staged, f"RESTORE {staged.name}")
+
     def test_apply_requires_maintenance_flag_before_touching_live_database(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             database = root / "live.sqlite3"
             backup_dir = root / "backups"
             backup_dir.mkdir()
-            staged = backup_dir / "restore-stage-schedules-test.sqlite3"
+            staged = backup_dir / "restore-stage-schedules-20261218T120000Z.sqlite3"
             make_database(database, [1])
             make_database(staged, [2])
             with patch.object(restore_backup, "DATABASE_PATH", database), \
@@ -96,7 +108,7 @@ class RestoreBackupSafetyTests(unittest.TestCase):
             database = root / "live.sqlite3"
             backup_dir = root / "backups"
             backup_dir.mkdir()
-            staged = backup_dir / "restore-stage-schedules-test.sqlite3"
+            staged = backup_dir / "restore-stage-schedules-20261218T120000Z.sqlite3"
             make_database(database, [1])
             make_database(staged, [2, 3])
             manifest = staged.with_suffix(staged.suffix + ".sha256")
@@ -117,7 +129,7 @@ class RestoreBackupSafetyTests(unittest.TestCase):
             database = root / "live.sqlite3"
             backup_dir = root / "backups"
             backup_dir.mkdir()
-            staged = backup_dir / "restore-stage-schedules-test.sqlite3"
+            staged = backup_dir / "restore-stage-schedules-20261218T120000Z.sqlite3"
             make_database(database, [1])
             make_database(staged, [2])
             manifest = staged.with_suffix(staged.suffix + ".sha256")
