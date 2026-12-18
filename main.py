@@ -747,8 +747,31 @@ async def calendar_feed(request: web.Request):
     )
 
 
+_last_backup_alert_at = 0.0
+
+
+async def notify_backup_problem(message: str):
+    """Rate-limited backup alerts to the configured bot owner."""
+    global _last_backup_alert_at
+    now = monotonic_time.monotonic()
+    if now - _last_backup_alert_at < 6 * 60 * 60:
+        return
+    _last_backup_alert_at = now
+    if not ADMIN_USER_ID.isdigit():
+        logger.error("Backup alert could not be delivered: ADMIN_USER_ID is not configured")
+        return
+    try:
+        await bot.send_message(
+            int(ADMIN_USER_ID),
+            "⚠️ <b>Проблема с резервным копированием</b>\n\n" + html.escape(message),
+            parse_mode=ParseMode.HTML,
+        )
+    except Exception:
+        logger.exception("Could not send backup alert to the configured owner")
+
+
 async def create_database_backup():
-    """Create a verified rotating SQLite snapshot on the persistent data volume."""
+    """Create and verify a local SQLite snapshot, then verify independent remote storage."""
     database = Path(DATABASE_PATH)
     if not database.exists():
         raise FileNotFoundError("Database file does not exist yet")
@@ -770,61 +793,108 @@ async def create_database_backup():
         finally:
             destination.close()
             source.close()
+        # Verify the closed snapshot can be reopened read-only before publishing it.
+        check = sqlite3.connect(f"file:{temp_path.resolve()}?mode=ro", uri=True, timeout=20)
+        try:
+            result = check.execute("PRAGMA integrity_check").fetchone()
+            if not result or result[0] != "ok":
+                raise RuntimeError("Reopened SQLite backup failed integrity verification")
+            check.execute("SELECT name FROM sqlite_master WHERE type='table' LIMIT 1").fetchone()
+        finally:
+            check.close()
         os.replace(temp_path, final_path)
         os.chmod(final_path, 0o600)
 
     try:
         await asyncio.to_thread(_backup)
-        keep = max(2, min(30, int(os.environ.get("BACKUP_RETENTION_COUNT", "7"))))
-        snapshots = sorted(backup_dir.glob("schedules-*.sqlite3"), key=lambda p: p.stat().st_mtime, reverse=True)
+        try:
+            keep = max(2, min(30, int(os.environ.get("BACKUP_RETENTION_COUNT", "7"))))
+        except (TypeError, ValueError):
+            keep = 7
+            logger.warning("Invalid BACKUP_RETENTION_COUNT; using 7 snapshots")
+        snapshots = sorted(
+            backup_dir.glob("schedules-*.sqlite3"),
+            key=lambda p: p.stat().st_mtime,
+            reverse=True,
+        )
         for old in snapshots[keep:]:
             try:
                 old.unlink()
             except OSError:
                 logger.warning("Could not remove an expired database backup")
-        logger.info("Verified database backup created: %s", final_path.name)
+        logger.info("Verified local database backup created: %s", final_path.name)
 
-        # Optional independent S3-compatible destination. Local backups remain available
-        # when remote storage is not configured or temporarily unreachable.
         bucket = os.environ.get("BACKUP_S3_BUCKET", "").strip()
         endpoint = os.environ.get("BACKUP_S3_ENDPOINT", "").strip()
         access_key = os.environ.get("BACKUP_S3_ACCESS_KEY", "").strip()
         secret_key = os.environ.get("BACKUP_S3_SECRET_KEY", "").strip()
-        if any((bucket, endpoint, access_key, secret_key)):
-            if not all((bucket, endpoint, access_key, secret_key)):
-                logger.error("Remote backup is partially configured; set all BACKUP_S3_* variables.")
-            else:
-                def _upload_remote():
-                    import boto3
-                    client = boto3.client(
-                        "s3",
-                        endpoint_url=endpoint,
-                        aws_access_key_id=access_key,
-                        aws_secret_access_key=secret_key,
-                        region_name=os.environ.get("BACKUP_S3_REGION", "us-east-1"),
-                    )
-                    prefix = os.environ.get("BACKUP_S3_PREFIX", "school-schedule-bot").strip("/")
-                    key = f"{prefix}/{final_path.name}" if prefix else final_path.name
-                    client.upload_file(
-                        str(final_path), bucket, key,
-                        ExtraArgs={
-                            "ServerSideEncryption": "AES256",
-                            "ContentType": "application/vnd.sqlite3",
-                        },
-                    )
-                    return key
-                try:
-                    remote_key = await asyncio.to_thread(_upload_remote)
-                    logger.info("Independent encrypted-at-rest backup uploaded: %s", remote_key)
-                except Exception:
-                    logger.exception("Remote backup upload failed; local verified backup is retained")
+        remote_settings = (bucket, endpoint, access_key, secret_key)
+        if not any(remote_settings):
+            logger.warning("Independent remote backups are not configured; only the Railway volume copy exists")
+            await notify_backup_problem(
+                "Локальная копия базы создана и проверена, но независимое облачное хранилище не настроено. "
+                "При потере Railway Volume локальная копия тоже может быть потеряна."
+            )
+        elif not all(remote_settings):
+            logger.error("Remote backup is partially configured; set all BACKUP_S3_* variables.")
+            await notify_backup_problem(
+                "Облачное резервирование настроено не полностью. Проверь BACKUP_S3_BUCKET, "
+                "BACKUP_S3_ENDPOINT, BACKUP_S3_ACCESS_KEY и BACKUP_S3_SECRET_KEY в Railway."
+            )
+        else:
+            def _upload_remote():
+                import boto3
+
+                digest = hashlib.sha256()
+                with final_path.open("rb") as backup_file:
+                    for chunk in iter(lambda: backup_file.read(1024 * 1024), b""):
+                        digest.update(chunk)
+                sha256 = digest.hexdigest()
+                client = boto3.client(
+                    "s3",
+                    endpoint_url=endpoint,
+                    aws_access_key_id=access_key,
+                    aws_secret_access_key=secret_key,
+                    region_name=os.environ.get("BACKUP_S3_REGION", "us-east-1"),
+                )
+                prefix = os.environ.get("BACKUP_S3_PREFIX", "school-schedule-bot").strip("/")
+                key = f"{prefix}/{final_path.name}" if prefix else final_path.name
+                client.upload_file(
+                    str(final_path), bucket, key,
+                    ExtraArgs={
+                        "ServerSideEncryption": "AES256",
+                        "ContentType": "application/vnd.sqlite3",
+                        "Metadata": {"sha256": sha256},
+                    },
+                )
+                remote = client.head_object(Bucket=bucket, Key=key)
+                if remote.get("ContentLength") != final_path.stat().st_size:
+                    raise RuntimeError("Remote backup size verification failed")
+                if remote.get("Metadata", {}).get("sha256") != sha256:
+                    raise RuntimeError("Remote backup SHA-256 metadata verification failed")
+                return key
+
+            try:
+                remote_key = await asyncio.to_thread(_upload_remote)
+                logger.info("Independent remote backup uploaded and verified: %s", remote_key)
+            except Exception as exc:
+                logger.exception("Remote backup upload or verification failed; local copy is retained")
+                await notify_backup_problem(
+                    "Не удалось загрузить или проверить независимую облачную копию. "
+                    "Локальная копия на Railway создана, но независимая копия не подтверждена. "
+                    f"Причина: {str(exc)[:500]}"
+                )
         return final_path
-    except Exception:
+    except Exception as exc:
         try:
             temp_path.unlink(missing_ok=True)
         except OSError:
             pass
         logger.exception("Database backup failed")
+        await notify_backup_problem(
+            "Не удалось создать или проверить локальную резервную копию базы. "
+            f"Причина: {str(exc)[:500]}"
+        )
         raise
 
 
@@ -833,7 +903,7 @@ async def database_backup_worker():
         try:
             await create_database_backup()
         except Exception:
-            pass
+            logger.exception("Scheduled database backup attempt failed")
         await asyncio.sleep(24 * 60 * 60)
 
 
