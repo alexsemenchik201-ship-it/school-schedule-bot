@@ -512,7 +512,7 @@ class BackupRetentionScopeTests(unittest.TestCase):
         self.assertIn('parent == prefix', helper_source)
         self.assertIn(r're.fullmatch(r"schedules-\d{8}T\d{6}Z\.sqlite3", name)', helper_source)
         self.assertIn(
-            'if re.fullmatch(r"schedules-\\\\d{8}T\\\\d{6}Z\\\\.sqlite3", path.name) is not None',
+            r'if re.fullmatch(r"schedules-\d{8}T\d{6}Z\.sqlite3", path.name) is not None',
             source,
         )
         self.assertIn('_is_managed_backup_object(object_key, prefix)', source)
