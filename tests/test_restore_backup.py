@@ -78,6 +78,8 @@ class RestoreBackupSafetyTests(unittest.TestCase):
             staged = backup_dir / "restore-stage-schedules-test.sqlite3"
             make_database(database, [1])
             make_database(staged, [2, 3])
+            manifest = staged.with_suffix(staged.suffix + ".sha256")
+            manifest.write_text(restore_backup.sha256_file(staged) + "\\n", encoding="ascii")
             with patch.object(restore_backup, "DATABASE_PATH", database), \
                  patch.object(restore_backup, "BACKUP_DIR", backup_dir), \
                  patch.dict(os.environ, {"RESTORE_MAINTENANCE_MODE": "I_HAVE_STOPPED_THE_BOT"}):
@@ -86,6 +88,26 @@ class RestoreBackupSafetyTests(unittest.TestCase):
             rollback_files = list(backup_dir.glob("pre-restore-*.sqlite3"))
             self.assertEqual(len(rollback_files), 1)
             self.assertEqual(restore_backup.snapshot_metrics(rollback_files[0]), {"users": 1})
+
+
+    def test_apply_refuses_staged_file_changed_after_hash_manifest_was_created(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            database = root / "live.sqlite3"
+            backup_dir = root / "backups"
+            backup_dir.mkdir()
+            staged = backup_dir / "restore-stage-schedules-test.sqlite3"
+            make_database(database, [1])
+            make_database(staged, [2])
+            manifest = staged.with_suffix(staged.suffix + ".sha256")
+            manifest.write_text(restore_backup.sha256_file(staged), encoding="ascii")
+            make_database(staged, [3, 4])
+            with patch.object(restore_backup, "DATABASE_PATH", database), \
+                 patch.object(restore_backup, "BACKUP_DIR", backup_dir), \
+                 patch.dict(os.environ, {"RESTORE_MAINTENANCE_MODE": "I_HAVE_STOPPED_THE_BOT"}):
+                with self.assertRaisesRegex(RuntimeError, "SHA-256 mismatch"):
+                    restore_backup.apply_restore(staged, f"RESTORE {staged.name}")
+            self.assertEqual(restore_backup.snapshot_metrics(database), {"users": 1})
 
 
 if __name__ == "__main__":
