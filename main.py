@@ -2190,6 +2190,7 @@ async def cleanup_old_data():
     now = datetime.now(timezone.utc).isoformat()
     async with database_connection() as db:
         await db.execute("DELETE FROM schedule_history WHERE created_at < ?", (cutoff,))
+        await db.execute("DELETE FROM admin_audit_log WHERE created_at < ?", (cutoff,))
         await db.execute("DELETE FROM photo_usage WHERE created_at < ?", (cutoff,))
         await db.execute("DELETE FROM photo_clarifications WHERE expires_at < ?", (now,))
         await db.execute("DELETE FROM photo_field_clarifications WHERE expires_at < ?", (now,))
@@ -3361,8 +3362,12 @@ async def handle_schedule(message: types.Message):
                         parse_mode=ParseMode.HTML,
                     )
                     delivered += 1
-                except Exception:
-                    logger.exception("Could not forward support message to admin %s", admin_id)
+                except Exception as exc:
+                    logger.warning(
+                        "Could not forward support message to admin %s (error_type=%s)",
+                        admin_id,
+                        type(exc).__name__,
+                    )
             if delivered:
                 await message.answer("✅ Сообщение отправлено команде поддержки. Ответ придёт сюда.")
                 await write_admin_audit(user.id, "support_message_forwarded", details=f"delivered_to={delivered}")
