@@ -2803,9 +2803,38 @@ async def restore_photo_queue():
                 await db.commit()
             continue
 
+        try:
+            file_ids = json.loads(file_ids_json)
+            file_sizes = json.loads(sizes_json)
+            if (
+                not isinstance(file_ids, list)
+                or not isinstance(file_sizes, list)
+                or not file_ids
+                or len(file_ids) != len(file_sizes)
+                or len(file_ids) > MAX_ALBUM_PHOTOS
+                or any(not isinstance(file_id, str) or not file_id for file_id in file_ids)
+                or any(not isinstance(size, int) or size < 0 for size in file_sizes)
+            ):
+                raise ValueError("Invalid persisted photo queue payload")
+        except (TypeError, ValueError, json.JSONDecodeError):
+            logger.exception("Discarding invalid persisted photo queue item %s", request_id)
+            await release_photo_quota(request_id)
+            async with database_connection() as db:
+                await db.execute("DELETE FROM photo_queue WHERE request_id = ?", (request_id,))
+                await db.commit()
+            try:
+                await bot.send_message(
+                    chat_id,
+                    "Не удалось восстановить один запрос на распознавание фото после перезапуска. "
+                    "Лимит восстановлен; отправь фото ещё раз. Архивная копия, если она сохранилась, доступна для повтора."
+                )
+            except Exception:
+                pass
+            continue
+
         photos = [
             SimpleNamespace(file_id=file_id, file_size=size)
-            for file_id, size in zip(json.loads(file_ids_json), json.loads(sizes_json))
+            for file_id, size in zip(file_ids, file_sizes)
         ]
         started = asyncio.get_running_loop().create_future()
         started.set_result(True)
