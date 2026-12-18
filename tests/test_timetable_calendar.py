@@ -449,3 +449,28 @@ class CalendarFeedRateLimitTests(unittest.TestCase):
         self.assertIn("web.HTTPTooManyRequests", endpoint_source)
         self.assertIn('"Retry-After": "60"', endpoint_source)
         self.assertIn("_calendar_feed_rate_limited(token)", endpoint_source)
+
+
+class SupportPrivacyRetentionTests(unittest.TestCase):
+    def test_support_forwarding_logs_only_error_type_not_exception_details(self):
+        source = SOURCE.read_text(encoding="utf-8")
+        tree = ast.parse(source, filename=str(SOURCE))
+        handler = next(
+            node for node in tree.body
+            if isinstance(node, ast.AsyncFunctionDef) and node.name == "handle_schedule"
+        )
+        handler_source = ast.get_source_segment(source, handler)
+        self.assertIn('except Exception as exc:', handler_source)
+        self.assertIn('type(exc).__name__', handler_source)
+        self.assertNotIn('logger.exception("Could not forward support message', handler_source)
+
+    def test_admin_audit_log_uses_existing_180_day_retention_window(self):
+        source = SOURCE.read_text(encoding="utf-8")
+        tree = ast.parse(source, filename=str(SOURCE))
+        cleanup = next(
+            node for node in tree.body
+            if isinstance(node, ast.AsyncFunctionDef) and node.name == "cleanup_old_data"
+        )
+        cleanup_source = ast.get_source_segment(source, cleanup)
+        self.assertIn('timedelta(days=180)', cleanup_source)
+        self.assertIn('DELETE FROM admin_audit_log WHERE created_at < ?', cleanup_source)
