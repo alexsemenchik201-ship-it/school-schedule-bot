@@ -280,5 +280,25 @@ class ArchivedPhotoRetrySafetyTests(unittest.TestCase):
         )
 
 
+class PhotoQueueConcurrencyTests(unittest.TestCase):
+    def test_worker_claim_and_user_cancel_are_serialized(self):
+        source = SOURCE.read_text(encoding="utf-8")
+        tree = ast.parse(source, filename=str(SOURCE))
+        handlers = {
+            node.name: node for node in tree.body
+            if isinstance(node, ast.AsyncFunctionDef)
+            and node.name in {"photo_queue_worker", "cancel_queued_photo"}
+        }
+        self.assertEqual(set(handlers), {"photo_queue_worker", "cancel_queued_photo"})
+        worker_source = ast.get_source_segment(source, handlers["photo_queue_worker"])
+        cancel_source = ast.get_source_segment(source, handlers["cancel_queued_photo"])
+        self.assertIn('await db.execute("BEGIN IMMEDIATE")', worker_source)
+        self.assertIn("cursor.rowcount != 1", worker_source)
+        self.assertIn('await db.execute("BEGIN IMMEDIATE")', cancel_source)
+        self.assertIn("cursor.rowcount != 1", cancel_source)
+        self.assertIn("status = 'processing'", worker_source)
+        self.assertIn("status = 'queued'", cancel_source)
+
+
 if __name__ == "__main__":
     unittest.main()
