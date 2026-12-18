@@ -311,6 +311,8 @@ class PhotoQueueRecoveryTests(unittest.TestCase):
         restore_source = ast.get_source_segment(source, restore)
         self.assertIn("json.loads(file_ids_json)", restore_source)
         self.assertIn("json.loads(sizes_json)", restore_source)
+        self.assertIn("datetime.fromisoformat(expires_at)", restore_source)
+        self.assertIn("parsed_expiry.astimezone(timezone.utc)", restore_source)
         self.assertIn("len(file_ids) != len(file_sizes)", restore_source)
         self.assertIn("len(file_ids) > MAX_ALBUM_PHOTOS", restore_source)
         self.assertIn("release_photo_quota(request_id)", restore_source)
