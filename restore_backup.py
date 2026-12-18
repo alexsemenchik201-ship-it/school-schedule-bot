@@ -7,6 +7,7 @@ Run with the bot stopped for --apply. This tool never changes the database in
 import argparse
 import hashlib
 import os
+import re
 import sqlite3
 import sys
 from datetime import datetime, timezone
@@ -71,12 +72,11 @@ def snapshot_metrics(path):
 
 def remote_key_is_allowed(key):
     name = key.rsplit("/", 1)[-1]
-    expected_prefix = f"{APP_PREFIX}/" if APP_PREFIX else ""
+    parent = key.rsplit("/", 1)[0] if "/" in key else ""
     return (
-        key.startswith(expected_prefix)
-        and name.startswith("schedules-")
-        and name.endswith(".sqlite3")
+        parent == APP_PREFIX
         and Path(name).name == name
+        and re.fullmatch(r"schedules-\\d{8}T\\d{6}Z\\.sqlite3", name) is not None
     )
 
 
