@@ -941,7 +941,7 @@ async def create_database_backup():
         snapshots = sorted(
             (
                 path for path in backup_dir.glob("schedules-*.sqlite3")
-                if re.fullmatch(r"schedules-\\d{8}T\\d{6}Z\\.sqlite3", path.name) is not None
+                if re.fullmatch(r"schedules-\d{8}T\d{6}Z\.sqlite3", path.name) is not None
             ),
             key=lambda path: path.stat().st_mtime,
             reverse=True,
