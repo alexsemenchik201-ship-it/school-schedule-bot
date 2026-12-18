@@ -231,7 +231,7 @@ class RuntimeIntegrationTests(unittest.IsolatedAsyncioTestCase):
                 return {"choices": [{"message": {"content": json.dumps(expected, ensure_ascii=False)}}]}
 
         class FakeSession:
-            request = None
+            last_request = None
 
             def __init__(self, timeout=None):
                 self.timeout = timeout
@@ -243,7 +243,7 @@ class RuntimeIntegrationTests(unittest.IsolatedAsyncioTestCase):
                 return False
 
             def post(self, url, **kwargs):
-                self.request = {"url": url, **kwargs}
+                type(self).last_request = {"url": url, **kwargs}
                 return FakeResponse()
 
         with patch.object(app, "GROQ_API_KEY", "fake-test-key"), \\
@@ -251,7 +251,7 @@ class RuntimeIntegrationTests(unittest.IsolatedAsyncioTestCase):
             result = await app.recognize_schedule_images([b"fake-image-bytes"], "класс 7А")
 
         self.assertEqual(result, expected)
-        request = FakeSession.request
+        request = FakeSession.last_request
         self.assertEqual(request["url"], "https://api.groq.com/openai/v1/chat/completions")
         self.assertEqual(request["headers"]["Authorization"], "Bearer fake-test-key")
         self.assertEqual(request["json"]["response_format"], {"type": "json_object"})
