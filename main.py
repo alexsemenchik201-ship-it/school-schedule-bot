@@ -4180,9 +4180,21 @@ async def delete_data_confirm(callback: CallbackQuery):
                 await callback.answer("Подтверждение уже использовано или устарело.", show_alert=True)
                 return
             await db.execute("DELETE FROM delete_confirmations WHERE user_id = ?", (owner_id,))
+            await db.execute(
+                "DELETE FROM admin_audit_log WHERE actor_id = ? OR target_user_id = ?",
+                (owner_id, owner_id),
+            )
+            admin_cursor = await db.execute(
+                "DELETE FROM admin_users WHERE user_id = ? AND user_id != ?",
+                (owner_id, int(ADMIN_USER_ID) if ADMIN_USER_ID.isdigit() else -1),
+            )
+            admin_access_removed = admin_cursor.rowcount > 0
             for table in ("schedules", "pending_schedules", "photo_usage", "photo_clarifications", "photo_queue", "schedule_history", "edit_sessions", "free_photo_retries", "user_settings", "support_sessions", "photo_archive", "photo_field_clarifications", "timetable_period_clarifications", "pending_period_imports", "calendar_link_rotations", "users", "onboarding"):
                 await db.execute(f"DELETE FROM {table} WHERE user_id = ?", (owner_id,))
             await db.commit()
+
+        if admin_access_removed:
+            await sync_user_command_menu(owner_id, None)
 
     finally:
         _deleting_users.discard(owner_id)
