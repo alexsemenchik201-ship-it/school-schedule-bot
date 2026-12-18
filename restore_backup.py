@@ -82,8 +82,10 @@ def remote_key_is_allowed(key):
 
 
 def list_backups():
+    if not APP_PREFIX:
+        raise RuntimeError("BACKUP_S3_PREFIX must be configured; refusing to list the entire bucket")
     client, bucket = require_s3()
-    prefix = f"{APP_PREFIX}/" if APP_PREFIX else ""
+    prefix = f"{APP_PREFIX}/"
     paginator = client.get_paginator("list_objects_v2")
     entries = []
     for page in paginator.paginate(Bucket=bucket, Prefix=prefix):
