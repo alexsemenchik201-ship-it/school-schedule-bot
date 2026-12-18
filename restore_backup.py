@@ -74,7 +74,8 @@ def remote_key_is_allowed(key):
     name = key.rsplit("/", 1)[-1]
     parent = key.rsplit("/", 1)[0] if "/" in key else ""
     return (
-        parent == APP_PREFIX
+        bool(APP_PREFIX)
+        and parent == APP_PREFIX
         and Path(name).name == name
         and re.fullmatch(r"schedules-\d{8}T\d{6}Z\.sqlite3", name) is not None
     )
