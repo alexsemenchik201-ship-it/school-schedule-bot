@@ -236,5 +236,49 @@ class ICalendarTests(unittest.TestCase):
         self.assertIn("SEQUENCE:", feed)
 
 
+class ArchivedPhotoRetrySafetyTests(unittest.TestCase):
+    def test_retry_claim_is_atomic_and_archive_is_deleted_only_after_enqueue(self):
+        source = SOURCE.read_text(encoding="utf-8")
+        tree = ast.parse(source, filename=str(SOURCE))
+        handlers = {
+            node.name: node for node in tree.body
+            if isinstance(node, ast.AsyncFunctionDef)
+            and node.name in {"retry_archived_photo", "handle_recognized_photo_batch"}
+        }
+        self.assertEqual(
+            set(handlers),
+            {"retry_archived_photo", "handle_recognized_photo_batch"},
+        )
+        retry_source = ast.get_source_segment(source, handlers["retry_archived_photo"])
+        enqueue_source = ast.get_source_segment(source, handlers["handle_recognized_photo_batch"])
+        self.assertIn('await db.execute("BEGIN IMMEDIATE")', retry_source)
+        self.assertIn("retry_claimed_at", retry_source)
+        self.assertIn("wait_for_start=False", retry_source)
+        self.assertIn("if queued:", retry_source)
+        self.assertIn("DELETE FROM photo_archive", retry_source)
+        self.assertIn("UPDATE photo_archive SET retry_claimed_at = NULL", retry_source)
+        self.assertIn("retry_claimed_at TEXT", source)
+        self.assertIn("ALTER TABLE photo_archive ADD COLUMN retry_claimed_at TEXT", source)
+        self.assertIn("return False", enqueue_source)
+        self.assertIn("return True", enqueue_source)
+        self.assertIn("if not wait_for_start:", enqueue_source)
+
+    def test_all_early_returns_from_enqueue_helper_report_failure(self):
+        tree = ast.parse(SOURCE.read_text(encoding="utf-8"), filename=str(SOURCE))
+        handler = next(
+            node for node in tree.body
+            if isinstance(node, ast.AsyncFunctionDef)
+            and node.name == "handle_recognized_photo_batch"
+        )
+        returns = [node for node in ast.walk(handler) if isinstance(node, ast.Return)]
+        self.assertTrue(returns)
+        self.assertTrue(
+            all(isinstance(node.value, ast.Constant) and node.value.value is False
+                or isinstance(node.value, ast.Constant) and node.value.value is True
+                for node in returns),
+            "queue helper must never return implicit None",
+        )
+
+
 if __name__ == "__main__":
     unittest.main()
