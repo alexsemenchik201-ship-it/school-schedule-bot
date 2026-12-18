@@ -54,6 +54,13 @@ class RestoreBackupSafetyTests(unittest.TestCase):
                 "school-schedule-bot/schedules-20261218T120000Z.sqlite3"
             ))
 
+    def test_list_refuses_empty_prefix_without_contacting_s3(self):
+        with patch.object(restore_backup, "APP_PREFIX", ""), \\
+             patch.object(restore_backup, "require_s3") as require_s3:
+            with self.assertRaisesRegex(RuntimeError, "refusing to list the entire bucket"):
+                restore_backup.list_backups()
+            require_s3.assert_not_called()
+
     def test_snapshot_validation_rejects_corrupt_or_empty_database(self):
         with tempfile.TemporaryDirectory() as directory:
             corrupt = Path(directory) / "corrupt.sqlite3"
