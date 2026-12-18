@@ -2436,7 +2436,7 @@ async def process_recognized_photo_batch(message: types.Message, photos: list, c
         return
     if any((p.file_size or 0) > MAX_PHOTO_BYTES for p in photos):
         await message.answer("Одна из фотографий слишком большая. Отправь изображения размером до 8 МБ каждое.")
-        return False False
+        return
     if status is None:
         status = await message.answer("🔎 Получил фото. Распознаю расписание, это может занять немного времени…")
     else:
