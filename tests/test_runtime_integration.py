@@ -195,6 +195,168 @@ class RuntimeIntegrationTests(unittest.IsolatedAsyncioTestCase):
         finally:
             await client.close()
 
+    async def test_ocr_client_sends_only_image_and_schedule_scoped_prompt_and_parses_json(self):
+        import base64
+        import json
+        import aiohttp
+
+        expected = {
+            "days": [{
+                "date": "2026-12-21",
+                "weekday": "ПН",
+                "lessons": [{
+                    "start": "08:30",
+                    "end": "09:10",
+                    "subject": "Алгебра",
+                    "teacher": "",
+                    "room": "",
+                }],
+            }],
+            "missing_info": [],
+            "uncertain_fields": [],
+            "clarification": None,
+        }
+
+        class FakeResponse:
+            status = 200
+            headers = {}
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args):
+                return False
+
+            async def json(self, content_type=None):
+                return {"choices": [{"message": {"content": json.dumps(expected, ensure_ascii=False)}}]}
+
+        class FakeSession:
+            request = None
+
+            def __init__(self, timeout=None):
+                self.timeout = timeout
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args):
+                return False
+
+            def post(self, url, **kwargs):
+                self.request = {"url": url, **kwargs}
+                return FakeResponse()
+
+        with patch.object(app, "GROQ_API_KEY", "fake-test-key"), \\
+             patch.object(aiohttp, "ClientSession", FakeSession):
+            result = await app.recognize_schedule_images([b"fake-image-bytes"], "класс 7А")
+
+        self.assertEqual(result, expected)
+        request = FakeSession.request
+        self.assertEqual(request["url"], "https://api.groq.com/openai/v1/chat/completions")
+        self.assertEqual(request["headers"]["Authorization"], "Bearer fake-test-key")
+        self.assertEqual(request["json"]["response_format"], {"type": "json_object"})
+        self.assertIn("школьного расписания", request["json"]["messages"][0]["content"])
+        user_content = request["json"]["messages"][1]["content"]
+        self.assertIn("класс 7А", user_content[0]["text"])
+        encoded = user_content[1]["image_url"]["url"].split(",", 1)[1]
+        self.assertEqual(base64.b64decode(encoded), b"fake-image-bytes")
+
+    async def test_ocr_authentication_failure_is_reported_without_retry(self):
+        import aiohttp
+
+        class FakeResponse:
+            status = 401
+            headers = {}
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args):
+                return False
+
+            async def json(self, content_type=None):
+                return {"error": {"message": "credential rejected"}}
+
+        class FakeSession:
+            calls = 0
+
+            def __init__(self, timeout=None):
+                pass
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args):
+                return False
+
+            def post(self, url, **kwargs):
+                type(self).calls += 1
+                return FakeResponse()
+
+        with patch.object(app, "GROQ_API_KEY", "fake-test-key"), \\
+             patch.object(aiohttp, "ClientSession", FakeSession):
+            with self.assertRaisesRegex(RuntimeError, "Groq не принял API-ключ"):
+                await app.recognize_schedule_images([b"fake-image-bytes"])
+        self.assertEqual(FakeSession.calls, 1)
+
+    async def test_ocr_retries_temporary_provider_failure_then_succeeds(self):
+        import json
+        import aiohttp
+        from unittest.mock import AsyncMock
+
+        payload = {
+            "days": [],
+            "missing_info": ["Не удалось разобрать расписание"],
+            "uncertain_fields": [],
+            "clarification": None,
+        }
+
+        class FakeResponse:
+            def __init__(self, status, body, headers=None):
+                self.status = status
+                self.body = body
+                self.headers = headers or {}
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args):
+                return False
+
+            async def json(self, content_type=None):
+                return self.body
+
+        class FakeSession:
+            responses = [
+                FakeResponse(503, {"error": {"message": "temporary outage"}}, {"Retry-After": "1"}),
+                FakeResponse(200, {"choices": [{"message": {"content": json.dumps(payload)}}]}),
+            ]
+            calls = 0
+
+            def __init__(self, timeout=None):
+                pass
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args):
+                return False
+
+            def post(self, url, **kwargs):
+                response = type(self).responses[type(self).calls]
+                type(self).calls += 1
+                return response
+
+        fake_sleep = AsyncMock()
+        with patch.object(app, "GROQ_API_KEY", "fake-test-key"), \\
+             patch.object(aiohttp, "ClientSession", FakeSession), \\
+             patch.object(app.asyncio, "sleep", fake_sleep):
+            result = await app.recognize_schedule_images([b"fake-image-bytes"])
+
+        self.assertEqual(result, payload)
+        self.assertEqual(FakeSession.calls, 2)
+        fake_sleep.assert_awaited_once_with(1)
+
     async def test_health_endpoint_reports_temporary_database_healthy(self):
         request = SimpleNamespace()
         response = await app.health(request)
