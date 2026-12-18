@@ -473,6 +473,16 @@ class SupportPrivacyRetentionTests(unittest.TestCase):
         cleanup_source = ast.get_source_segment(source, cleanup)
         self.assertIn('timedelta(days=180)', cleanup_source)
         self.assertIn('DELETE FROM admin_audit_log WHERE created_at < ?', cleanup_source)
+        for statement in (
+            'DELETE FROM timetable_period_clarifications WHERE expires_at < ?',
+            'DELETE FROM pending_period_imports WHERE expires_at < ?',
+            'DELETE FROM edit_sessions WHERE expires_at < ?',
+            'DELETE FROM delete_confirmations WHERE created_at < ?',
+            'DELETE FROM calendar_link_rotations WHERE created_at < ?',
+            'DELETE FROM support_sessions WHERE started_at < ?',
+        ):
+            self.assertIn(statement, cleanup_source)
+        self.assertIn('timedelta(hours=24)', cleanup_source)
 
 
 class AccountErasureAdminDataTests(unittest.TestCase):
