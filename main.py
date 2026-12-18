@@ -1218,7 +1218,9 @@ async def save_device_choice(callback: CallbackQuery):
         label = "iPhone" if device == "iphone" else "Android"
         await callback.message.answer(
             f"✅ Выбрано устройство: <b>{label}</b>.\n\n"
-            "Теперь инструкции и подключение календаря будут соответствовать твоему устройству. "
+            "Теперь отправь расписание текстом или фотографией. После проверки подключи календарь по инструкции:\n\n"
+            + device_calendar_instructions(device)
+            + "\n\nКоманда /subscribe покажет персональную ссылку, а /help — полную инструкцию. "
             "Если поменяешь телефон, используй /device.",
             parse_mode=ParseMode.HTML,
             reply_markup=main_menu_reply_keyboard(),
@@ -1710,6 +1712,7 @@ MAX_PHOTO_CAPTION_CHARS = 1000
 _photo_albums = {}
 _photo_album_tasks = {}
 _photo_queue = asyncio.Queue()
+_active_photo_tasks = {}  # request_id -> cancellable OCR task
 
 
 def assess_photo_quality(raw: bytes) -> list:
@@ -2852,17 +2855,33 @@ async def photo_queue_worker():
                 await db.commit()
             if not item["started"].done():
                 item["started"].set_result(True)
-            await asyncio.wait_for(
+            processing_task = asyncio.create_task(
                 process_recognized_photo_batch(
                     item["message"], item["photos"], item["caption"], item["status"], item["request_id"]
                 ),
-                timeout=PHOTO_PROCESSING_MAX_SECONDS,
+                name=f"photo-ocr-{item['request_id']}",
             )
+            _active_photo_tasks[item["request_id"]] = processing_task
+            try:
+                await asyncio.wait_for(processing_task, timeout=PHOTO_PROCESSING_MAX_SECONDS)
+            finally:
+                _active_photo_tasks.pop(item["request_id"], None)
             async with database_connection() as db:
                 await db.execute("DELETE FROM photo_queue WHERE request_id = ?", (item["request_id"],))
                 await db.commit()
         except asyncio.CancelledError:
             raise
+        except asyncio.CancelledError:
+            if asyncio.current_task().cancelling():
+                raise
+            await release_photo_quota(item["request_id"])
+            async with database_connection() as db:
+                await db.execute("DELETE FROM photo_queue WHERE request_id = ?", (item["request_id"],))
+                await db.commit()
+            try:
+                await item["status"].edit_text("Распознавание отменено: пользовательские данные удаляются.")
+            except Exception:
+                pass
         except asyncio.TimeoutError:
             logger.warning("Photo recognition exceeded the %s-second processing limit", PHOTO_PROCESSING_MAX_SECONDS)
             await release_photo_quota(item["request_id"])
@@ -3947,6 +3966,29 @@ async def delete_data_confirm(callback: CallbackQuery):
     if owner_id != callback.from_user.id:
         await callback.answer("Это подтверждение принадлежит другому пользователю.", show_alert=True)
         return
+    album_tasks = []
+    for group_id, items in list(_photo_albums.items()):
+        if items and items[0].get("message") and items[0]["message"].from_user.id == owner_id:
+            _photo_albums.pop(group_id, None)
+            task = _photo_album_tasks.pop(group_id, None)
+            if task and not task.done():
+                task.cancel()
+                album_tasks.append(task)
+    if album_tasks:
+        await asyncio.gather(*album_tasks, return_exceptions=True)
+    async with database_connection() as db:
+        cursor = await db.execute(
+            "SELECT request_id FROM photo_queue WHERE user_id = ? AND status = 'processing'",
+            (owner_id,),
+        )
+        active_ids = [row[0] for row in await cursor.fetchall()]
+    active_tasks = [_active_photo_tasks.get(request_id) for request_id in active_ids]
+    active_tasks = [task for task in active_tasks if task and not task.done()]
+    for task in active_tasks:
+        task.cancel()
+    if active_tasks:
+        await asyncio.gather(*active_tasks, return_exceptions=True)
+
     async with database_connection() as db:
         await db.execute("BEGIN IMMEDIATE")
         cursor = await db.execute(
