@@ -139,8 +139,12 @@ def stage_backup(key):
 
 def apply_restore(staged_arg, confirmation):
     staged = Path(staged_arg).resolve()
-    if staged.parent != BACKUP_DIR or not staged.is_file() or not staged.name.startswith("restore-stage-schedules-"):
-        raise RuntimeError("Staged file must be a verified restore-stage file inside BACKUP_DIR")
+    if (
+        staged.parent != BACKUP_DIR
+        or not staged.is_file()
+        or re.fullmatch(r"restore-stage-schedules-\\d{8}T\\d{6}Z\\.sqlite3", staged.name) is None
+    ):
+        raise RuntimeError("Staged file must be a timestamped verified restore-stage file inside BACKUP_DIR")
     required_mode = "I_HAVE_STOPPED_THE_BOT"
     if os.environ.get("RESTORE_MAINTENANCE_MODE") != required_mode:
         raise RuntimeError(
