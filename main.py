@@ -610,6 +610,9 @@ async def init_db():
                 change_notifications INTEGER NOT NULL DEFAULT 1
             )
         """)
+        columns = await (await db.execute("PRAGMA table_info(user_settings)")).fetchall()
+        if "device_type" not in {row[1] for row in columns}:
+            await db.execute("ALTER TABLE user_settings ADD COLUMN device_type TEXT")
         await db.execute("""
             CREATE TABLE IF NOT EXISTS support_sessions (
                 user_id INTEGER PRIMARY KEY,
@@ -1065,6 +1068,34 @@ async def health(request: web.Request):
         )
 
 
+def device_choice_keyboard(user_id: int):
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="🍎 iPhone", callback_data=f"device:iphone:{user_id}")],
+        [InlineKeyboardButton(text="🤖 Android", callback_data=f"device:android:{user_id}")],
+    ])
+
+
+async def get_user_device(user_id: int):
+    async with database_connection() as db:
+        cursor = await db.execute("SELECT device_type FROM user_settings WHERE user_id = ?", (user_id,))
+        row = await cursor.fetchone()
+    return row[0] if row and row[0] in {"iphone", "android"} else None
+
+
+def device_calendar_instructions(device: str):
+    if device == "android":
+        return (
+            "<b>Android:</b> открой "
+            "<a href=\"https://calendar.google.com/calendar/u/0/r/settings/addbyurl\">Google Calendar — добавление по URL</a> "
+            "в браузере, войди в Google-аккаунт, вставь персональную ссылку и нажми «Добавить календарь». "
+            "Затем открой приложение Google Calendar на Android и включи синхронизацию этого календаря."
+        )
+    return (
+        "<b>iPhone:</b> открой персональную ссылку на iPhone и подтверди добавление подписного календаря. "
+        "Если появится выбор приложения, выбери системный календарь."
+    )
+
+
 def subscription_keyboard(url: str):
     return InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text="📅 Открыть подписку календаря", url=url)]
@@ -1090,6 +1121,17 @@ async def cmd_start(message: types.Message):
             )
             await db.commit()
 
+    device = await get_user_device(user_id)
+    if not device:
+        await message.answer(
+            "📱 <b>На каком устройстве ты будешь пользоваться календарём?</b>\n\n"
+            "Выбери устройство — я сохраню настройку и буду показывать подходящие инструкции. "
+            "Изменить выбор позже можно командой /device.",
+            parse_mode=ParseMode.HTML,
+            reply_markup=device_choice_keyboard(user_id),
+        )
+        return
+
     if already_seen:
         await message.answer(
             "С возвращением! 😊\n\n"
@@ -1111,13 +1153,8 @@ async def cmd_start(message: types.Message):
         "Если всё верно, нажми «Подтвердить». Если есть ошибка — отмени и отправь исправленный текст.\n"
         "3️⃣ <b>Подключи календарь.</b> После подтверждения нажми кнопку подписки "
         "или отправь команду /subscribe.\n"
-        "4️⃣ <b>Добавь календарь на iPhone или Android.</b> На iPhone открой ссылку и "
-        "подтверди добавление подписного календаря. На Android открой "
-        "<a href=\"https://calendar.google.com/calendar/u/0/r/settings/addbyurl\">страницу Google Calendar «Добавить по URL»</a> "
-        "в браузере, войди в Google-аккаунт, вставь персональную ссылку и нажми "
-        "«Добавить календарь». Затем включи синхронизацию этого календаря в приложении "
-        "Google Calendar на Android. Добавление по URL выполняется через веб-версию, "
-        "а не непосредственно в Android-приложении.\n\n"
+        "4️⃣ <b>Подключи календарь.</b> Следуй инструкции для выбранного устройства.\n"
+        + device_calendar_instructions(device) + "\n\n"
         "<b>Важно:</b> ссылка личная — не пересылай её другим. Она не меняется "
         "при обновлении расписания. Новые подтверждённые события появятся в календаре "
         "после очередного обновления подписки календаря.\n\n"
@@ -1128,8 +1165,54 @@ async def cmd_start(message: types.Message):
     , parse_mode=ParseMode.HTML, reply_markup=main_menu_reply_keyboard())
 
 
+@dp.message(Command("device"))
+async def cmd_device(message: types.Message):
+    await message.answer(
+        "📱 <b>Выбери устройство для календаря:</b>",
+        parse_mode=ParseMode.HTML,
+        reply_markup=device_choice_keyboard(message.from_user.id),
+    )
+
+
+@dp.callback_query(F.data.startswith("device:"))
+async def save_device_choice(callback: CallbackQuery):
+    try:
+        _, device, raw_user_id = callback.data.split(":")
+        owner_id = int(raw_user_id)
+        if device not in {"iphone", "android"}:
+            raise ValueError("Unsupported device")
+    except (ValueError, AttributeError):
+        await callback.answer("Не удалось распознать устройство.", show_alert=True)
+        return
+    if owner_id != callback.from_user.id:
+        await callback.answer("Этот выбор принадлежит другому пользователю.", show_alert=True)
+        return
+    async with database_connection() as db:
+        await db.execute(
+            "INSERT INTO user_settings (user_id, device_type) VALUES (?, ?) "
+            "ON CONFLICT(user_id) DO UPDATE SET device_type=excluded.device_type",
+            (owner_id, device),
+        )
+        await db.commit()
+    await callback.answer("Устройство сохранено.")
+    if callback.message:
+        await callback.message.edit_reply_markup(reply_markup=None)
+        label = "iPhone" if device == "iphone" else "Android"
+        await callback.message.answer(
+            f"✅ Выбрано устройство: <b>{label}</b>.\n\n"
+            "Теперь инструкции и подключение календаря будут соответствовать твоему устройству. "
+            "Если поменяешь телефон, используй /device.",
+            parse_mode=ParseMode.HTML,
+            reply_markup=main_menu_reply_keyboard(),
+        )
+
+
 @dp.message(Command("help"))
 async def cmd_help(message: types.Message):
+    device = await get_user_device(message.from_user.id)
+    if not device:
+        await message.answer("Сначала выбери устройство командой /device.", reply_markup=device_choice_keyboard(message.from_user.id))
+        return
     token = await get_feed_token(message.from_user.id)
     url = f"{PUBLIC_BASE_URL}/calendar/{token}.ics"
     await message.answer(
@@ -1137,11 +1220,8 @@ async def cmd_help(message: types.Message):
         "1️⃣ Отправь текстовое расписание или до 3 фото за 24 часа. Фото отправляются ИИ-сервис для распознавания и могут подождать в очереди до 2 часов. Если даты не видны на фото, укажи их в подписи.\n"
         "2️⃣ Проверь предварительный просмотр.\n"
         "3️⃣ Нажми «Подтвердить и добавить», чтобы сохранить уроки.\n"
-        "4️⃣ Добавь персональную ссылку ниже в календарь. Для iPhone открой её и подтверди "
-        "подписку. Для Android открой "
-        "<a href=\"https://calendar.google.com/calendar/u/0/r/settings/addbyurl\">Google Calendar → Добавить по URL</a> "
-        "в браузере, вставь ссылку и добавь календарь. Затем включи его синхронизацию "
-        "в приложении Google Calendar на Android.\n\n"
+        "4️⃣ Добавь персональную ссылку по инструкции для выбранного устройства.\n"
+        + device_calendar_instructions(device) + "\n\n"
         "🔗 <b>ТВОЯ ПЕРСОНАЛЬНАЯ ССЫЛКА</b>\n"
         f"<pre>{html.escape(url)}</pre>\n\n"
         "Нажми на ссылку, чтобы скопировать её. Ссылка постоянная и предназначена "
@@ -1550,6 +1630,10 @@ async def cancel_calendar_link_rotation(callback: CallbackQuery):
 
 @dp.message(Command("subscribe"))
 async def cmd_subscribe(message: types.Message):
+    device = await get_user_device(message.from_user.id)
+    if not device:
+        await message.answer("Сначала выбери устройство:", reply_markup=device_choice_keyboard(message.from_user.id))
+        return
     token = await get_feed_token(message.from_user.id)
     url = f"{PUBLIC_BASE_URL}/calendar/{token}.ics"
     schedules = await get_user_schedules(message.from_user.id)
@@ -1560,11 +1644,7 @@ async def cmd_subscribe(message: types.Message):
         return
     await message.answer(
         "Это твоя персональная ссылка на календарь.\n\n"
-        "<b>iPhone:</b> открой ссылку и подтверди добавление подписного календаря.\n"
-        "<b>Android:</b> открой "
-        "<a href=\"https://calendar.google.com/calendar/u/0/r/settings/addbyurl\">Google Calendar — добавление по URL</a> "
-        "в браузере, вставь ссылку и нажми «Добавить календарь». Затем включи "
-        "синхронизацию календаря в приложении Google Calendar на Android.\n\n"
+        + device_calendar_instructions(device) + "\n\n"
         f"<code>{html.escape(url)}</code>\n"
         "Нажми на ссылку, что бы скопировать 👆\n\n"
         "Не пересылай ссылку другим: она даёт доступ к твоему расписанию.",
@@ -3997,6 +4077,7 @@ USER_BOT_COMMANDS = [
     BotCommand(command="queue", description="Статус обработки фото"),
     BotCommand(command="settings", description="Настройки уведомлений"),
     BotCommand(command="subscribe", description="Ссылка на календарь"),
+    BotCommand(command="device", description="Выбрать устройство"),
     BotCommand(command="rotate_link", description="Заменить ссылку календаря"),
     BotCommand(command="help", description="Инструкция"),
     BotCommand(command="support", description="Написать в поддержку"),
