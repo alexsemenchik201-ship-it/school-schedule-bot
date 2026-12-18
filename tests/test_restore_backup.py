@@ -39,6 +39,12 @@ class RestoreBackupSafetyTests(unittest.TestCase):
             self.assertFalse(restore_backup.remote_key_is_allowed(
                 "school-schedule-bot/schedules-latest.db"
             ))
+            self.assertFalse(restore_backup.remote_key_is_allowed(
+                "school-schedule-bot/archive/schedules-20261218T120000Z.sqlite3"
+            ))
+            self.assertFalse(restore_backup.remote_key_is_allowed(
+                "school-schedule-bot/schedules-20261218.sqlite3"
+            ))
 
     def test_snapshot_validation_rejects_corrupt_or_empty_database(self):
         with tempfile.TemporaryDirectory() as directory:
