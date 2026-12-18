@@ -79,7 +79,7 @@ class RestoreBackupSafetyTests(unittest.TestCase):
             make_database(database, [1])
             make_database(staged, [2, 3])
             manifest = staged.with_suffix(staged.suffix + ".sha256")
-            manifest.write_text(restore_backup.sha256_file(staged) + "\\n", encoding="ascii")
+            manifest.write_text(restore_backup.sha256_file(staged) + "\n", encoding="ascii")
             with patch.object(restore_backup, "DATABASE_PATH", database), \
                  patch.object(restore_backup, "BACKUP_DIR", backup_dir), \
                  patch.dict(os.environ, {"RESTORE_MAINTENANCE_MODE": "I_HAVE_STOPPED_THE_BOT"}):
