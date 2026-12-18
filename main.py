@@ -2992,6 +2992,9 @@ async def photo_queue_worker():
 async def handle_recognized_photo_batch(
     message: types.Message, photos: list, caption: str = "", wait_for_start: bool = True
 ) -> bool:
+    if message.from_user.id in _deleting_users:
+        await message.answer("Удаление данных уже выполняется. Фото не добавлено в очередь.")
+        return False
     if len(photos) > MAX_ALBUM_PHOTOS:
         await message.answer(f"Можно отправить не больше {MAX_ALBUM_PHOTOS} фотографий за один альбом.")
         return False
