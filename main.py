@@ -939,8 +939,11 @@ async def create_database_backup():
             keep = 7
             logger.warning("Invalid BACKUP_RETENTION_COUNT; using 7 snapshots")
         snapshots = sorted(
-            backup_dir.glob("schedules-*.sqlite3"),
-            key=lambda p: p.stat().st_mtime,
+            (
+                path for path in backup_dir.glob("schedules-*.sqlite3")
+                if re.fullmatch(r"schedules-\\d{8}T\\d{6}Z\\.sqlite3", path.name) is not None
+            ),
+            key=lambda path: path.stat().st_mtime,
             reverse=True,
         )
         for old in snapshots[keep:]:
