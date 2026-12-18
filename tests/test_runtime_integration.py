@@ -477,8 +477,8 @@ class RuntimeIntegrationTests(unittest.IsolatedAsyncioTestCase):
             "BACKUP_S3_ACCESS_KEY": "fake-access-key",
             "BACKUP_S3_SECRET_KEY": "fake-secret-key",
             "BACKUP_S3_PREFIX": "isolated-test",
-        }, clear=False), \\
-             patch.dict(sys.modules, {"boto3": fake_boto3}), \\
+        }, clear=False), \
+             patch.dict(sys.modules, {"boto3": fake_boto3}), \
              patch.object(app, "notify_backup_problem", notify):
             snapshot = await app.create_database_backup()
 
