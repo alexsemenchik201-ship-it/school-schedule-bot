@@ -2789,7 +2789,27 @@ async def restore_photo_queue():
 
     for row in rows:
         request_id, user_id, chat_id, status_message_id, file_ids_json, sizes_json, caption, expires_at, previous_status = row
-        if previous_status != "processing" and datetime.fromisoformat(expires_at) <= now:
+        try:
+            parsed_expiry = datetime.fromisoformat(expires_at)
+            if parsed_expiry.tzinfo is None:
+                parsed_expiry = parsed_expiry.replace(tzinfo=timezone.utc)
+        except (TypeError, ValueError):
+            logger.exception("Discarding photo queue item %s with invalid expiry timestamp", request_id)
+            await release_photo_quota(request_id)
+            async with database_connection() as db:
+                await db.execute("DELETE FROM photo_queue WHERE request_id = ?", (request_id,))
+                await db.commit()
+            try:
+                await bot.send_message(
+                    chat_id,
+                    "Не удалось восстановить время ожидания одного запроса после перезапуска. "
+                    "Лимит восстановлен; отправь фото ещё раз."
+                )
+            except Exception:
+                pass
+            continue
+
+        if previous_status != "processing" and parsed_expiry.astimezone(timezone.utc) <= now:
             try:
                 await bot.send_message(
                     chat_id,
