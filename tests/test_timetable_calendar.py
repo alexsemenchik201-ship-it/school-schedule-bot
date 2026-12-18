@@ -7,6 +7,8 @@ requiring Telegram credentials, or opening its production database is avoided.
 """
 import ast
 import re
+import sqlite3
+import tempfile
 import unittest
 from datetime import date, datetime, time, timedelta, timezone
 from pathlib import Path
@@ -19,7 +21,7 @@ SOURCE = ROOT / "main.py"
 def load_pure_functions():
     source = SOURCE.read_text(encoding="utf-8")
     tree = ast.parse(source, filename=str(SOURCE))
-    wanted = {"parse_week_schedule", "ics_escape", "fold_ics_line", "create_ics"}
+    wanted = {"parse_week_schedule", "ics_escape", "fold_ics_line", "create_ics", "_sqlite_snapshot_metrics"}
     nodes = [
         node for node in tree.body
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
@@ -35,6 +37,8 @@ def load_pure_functions():
         "time": time,
         "timedelta": timedelta,
         "timezone": timezone,
+        "sqlite3": sqlite3,
+        "Path": Path,
     }
     module = ast.Module(body=nodes, type_ignores=[])
     exec(compile(module, str(SOURCE), "exec"), namespace)
@@ -46,6 +50,7 @@ parse_week_schedule = FUNCTIONS["parse_week_schedule"]
 ics_escape = FUNCTIONS["ics_escape"]
 fold_ics_line = FUNCTIONS["fold_ics_line"]
 create_ics = FUNCTIONS["create_ics"]
+sqlite_snapshot_metrics = FUNCTIONS["_sqlite_snapshot_metrics"]
 
 
 class TimetableParserTests(unittest.TestCase):
@@ -76,6 +81,32 @@ class TimetableParserTests(unittest.TestCase):
 
     def test_invalid_header_returns_empty_result(self):
         self.assertEqual(parse_week_schedule("расписание без даты"), (None, {}))
+
+
+
+class BackupSnapshotTests(unittest.TestCase):
+    def test_snapshot_metrics_count_application_tables_and_rows(self):
+        with tempfile.TemporaryDirectory() as directory:
+            database_path = Path(directory) / "snapshot.sqlite3"
+            connection = sqlite3.connect(database_path)
+            try:
+                connection.execute("CREATE TABLE users (user_id INTEGER PRIMARY KEY)")
+                connection.execute("CREATE TABLE schedules (user_id INTEGER, day TEXT)")
+                connection.executemany(
+                    "INSERT INTO users (user_id) VALUES (?)", [(10,), (20,)]
+                )
+                connection.executemany(
+                    "INSERT INTO schedules (user_id, day) VALUES (?, ?)",
+                    [(10, "2026-12-18"), (20, "2026-12-19"), (20, "2026-12-20")],
+                )
+                connection.commit()
+            finally:
+                connection.close()
+
+            self.assertEqual(
+                sqlite_snapshot_metrics(database_path),
+                {"schedules": 3, "users": 2},
+            )
 
 
 class ICalendarTests(unittest.TestCase):
