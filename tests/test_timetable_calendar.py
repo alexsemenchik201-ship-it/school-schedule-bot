@@ -1,0 +1,131 @@
+"""Regression tests for the pure timetable and iCalendar functions.
+
+Run with: python -m unittest discover -s tests -v
+
+The functions are compiled from main.py's AST so importing the live bot,
+requiring Telegram credentials, or opening its production database is avoided.
+"""
+import ast
+import re
+import unittest
+from datetime import date, datetime, time, timedelta, timezone
+from pathlib import Path
+
+
+ROOT = Path(__file__).resolve().parents[1]
+SOURCE = ROOT / "main.py"
+
+
+def load_pure_functions():
+    source = SOURCE.read_text(encoding="utf-8")
+    tree = ast.parse(source, filename=str(SOURCE))
+    wanted = {"parse_week_schedule", "ics_escape", "fold_ics_line", "create_ics"}
+    nodes = [
+        node for node in tree.body
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+        and node.name in wanted
+    ]
+    found = {node.name for node in nodes}
+    if found != wanted:
+        raise RuntimeError(f"Could not find expected functions: {wanted - found}")
+    namespace = {
+        "re": re,
+        "date": date,
+        "datetime": datetime,
+        "time": time,
+        "timedelta": timedelta,
+        "timezone": timezone,
+    }
+    module = ast.Module(body=nodes, type_ignores=[])
+    exec(compile(module, str(SOURCE), "exec"), namespace)
+    return namespace
+
+
+FUNCTIONS = load_pure_functions()
+parse_week_schedule = FUNCTIONS["parse_week_schedule"]
+ics_escape = FUNCTIONS["ics_escape"]
+fold_ics_line = FUNCTIONS["fold_ics_line"]
+create_ics = FUNCTIONS["create_ics"]
+
+
+class TimetableParserTests(unittest.TestCase):
+    def test_parses_weekdays_and_skips_saturday(self):
+        source = """Неделя: 14.12 — 20.12.2026
+ПН 14.12 — обычный
+1. 08:30 Математика
+ВТ 15.12 — обычный
+1. 09:20 История
+СБ 19.12 — обычный
+1. 08:30 Субботний урок
+"""
+        monday, parsed = parse_week_schedule(source)
+        self.assertEqual(monday, date(2026, 12, 14))
+        self.assertEqual(list(parsed), [date(2026, 12, 14), date(2026, 12, 15)])
+        self.assertEqual(parsed[date(2026, 12, 14)][0]["subject"], "Математика")
+        self.assertEqual(parsed[date(2026, 12, 14)][0]["end"], "09:10")
+
+    def test_marks_remote_day(self):
+        source = """Неделя: 14.12 — 20.12.2026
+ПН 14.12 — дистант
+"""
+        _, parsed = parse_week_schedule(source)
+        lesson = parsed[date(2026, 12, 14)][0]
+        self.assertEqual(lesson["subject"], "Дистант")
+        self.assertEqual(lesson["start"], "08:00")
+        self.assertEqual(lesson["end"], "12:00")
+
+    def test_invalid_header_returns_empty_result(self):
+        self.assertEqual(parse_week_schedule("расписание без даты"), (None, {}))
+
+
+class ICalendarTests(unittest.TestCase):
+    def test_text_escaping(self):
+        self.assertEqual(ics_escape("Математика, алгебра; тест\\x\nещё"), "Математика\\, алгебра\\; тест\\\\x\\nещё")
+
+    def test_long_utf8_line_is_folded_within_limit(self):
+        folded = fold_ics_line("SUMMARY:" + "Расписание очень длинное " * 8)
+        for physical_line in folded.split("\r\n"):
+            self.assertLessEqual(len(physical_line.encode("utf-8")), 75)
+        self.assertIn("\r\n ", folded)
+
+    def test_feed_contains_stable_uid_and_revision_metadata(self):
+        schedules = [(
+            "2026-12-14",
+            [{"start": "08:30", "end": "09:10", "subject": "Математика", "teacher": "И.И. Иванов", "room": "12"}],
+            "2026-12-13T10:00:00+00:00",
+        )]
+        feed = create_ics(schedules).decode("utf-8")
+        self.assertIn("UID:school-2026-12-14-0@helpingrasp", feed)
+        self.assertIn("DTSTAMP:20261213T100000Z", feed)
+        self.assertIn("LAST-MODIFIED:20261213T100000Z", feed)
+        self.assertIn("SEQUENCE:", feed)
+        self.assertIn("SUMMARY:Математика · каб. 12", feed)
+        self.assertIn("DESCRIPTION:И.И. Иванов", feed)
+        self.assertTrue(feed.endswith("END:VCALENDAR\r\n"))
+
+    def test_updated_schedule_changes_revision_but_keeps_uid(self):
+        lesson = [{"start": "08:30", "end": "09:10", "subject": "Математика", "teacher": "", "room": ""}]
+        old = create_ics([("2026-12-14", lesson, "2026-12-13T10:00:00+00:00")]).decode()
+        new = create_ics([("2026-12-14", lesson, "2026-12-13T11:00:00+00:00")]).decode()
+        self.assertIn("UID:school-2026-12-14-0@helpingrasp", old)
+        self.assertIn("UID:school-2026-12-14-0@helpingrasp", new)
+        self.assertNotEqual(
+            next(line for line in old.splitlines() if line.startswith("SEQUENCE:")),
+            next(line for line in new.splitlines() if line.startswith("SEQUENCE:")),
+        )
+        self.assertNotEqual(
+            next(line for line in old.splitlines() if line.startswith("LAST-MODIFIED:")),
+            next(line for line in new.splitlines() if line.startswith("LAST-MODIFIED:")),
+        )
+
+    def test_legacy_two_field_schedule_input_remains_supported(self):
+        feed = create_ics([(
+            "2026-12-14",
+            [{"start": "08:30", "end": "09:10", "subject": "Физика", "teacher": "", "room": ""}],
+        )]).decode("utf-8")
+        self.assertIn("UID:school-2026-12-14-0@helpingrasp", feed)
+        self.assertIn("SEQUENCE:", feed)
+
+
+if __name__ == "__main__":
+    unittest.main()
