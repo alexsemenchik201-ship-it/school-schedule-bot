@@ -915,11 +915,56 @@ async def create_database_backup():
                         download_path.unlink(missing_ok=True)
 
                 logger.info("Remote backup downloaded and SQLite restore test passed: %s", key)
-                return key
+
+                # Prune only this application's timestamped SQLite snapshots.
+                # An empty prefix deliberately disables pruning to protect unrelated bucket data.
+                deleted_count = 0
+                prune_error = None
+                if prefix:
+                    try:
+                        try:
+                            retention_days = max(
+                                1, min(365, int(os.environ.get("BACKUP_S3_RETENTION_DAYS", "30")))
+                            )
+                        except (TypeError, ValueError):
+                            retention_days = 30
+                            logger.warning("Invalid BACKUP_S3_RETENTION_DAYS; using 30 days")
+                        cutoff = datetime.now(timezone.utc) - timedelta(days=retention_days)
+                        paginator = client.get_paginator("list_objects_v2")
+                        for page in paginator.paginate(Bucket=bucket, Prefix=f"{prefix}/"):
+                            for item in page.get("Contents", []):
+                                object_key = item.get("Key", "")
+                                name = object_key.rsplit("/", 1)[-1]
+                                modified = item.get("LastModified")
+                                if (
+                                    name.startswith("schedules-")
+                                    and name.endswith(".sqlite3")
+                                    and modified is not None
+                                    and modified < cutoff
+                                    and object_key != key
+                                ):
+                                    client.delete_object(Bucket=bucket, Key=object_key)
+                                    deleted_count += 1
+                        logger.info(
+                            "Remote backup retention completed: deleted=%s retention_days=%s prefix=%s",
+                            deleted_count, retention_days, prefix,
+                        )
+                    except Exception as exc:
+                        prune_error = str(exc)[:500]
+                        logger.exception("Remote backup retention cleanup failed")
+                else:
+                    logger.warning("Remote backup retention cleanup skipped: BACKUP_S3_PREFIX is empty")
+                return key, deleted_count, prune_error
 
             try:
-                remote_key = await asyncio.to_thread(_upload_remote)
+                remote_key, deleted_count, prune_error = await asyncio.to_thread(_upload_remote)
                 logger.info("Independent remote backup uploaded and verified: %s", remote_key)
+                if prune_error:
+                    await notify_backup_problem(
+                        "Новая облачная копия создана и проверена, но очистка старых копий не сработала. "
+                        "Проверь права удаления у ключа Backblaze B2 и настройки хранилища. "
+                        f"Причина: {prune_error}"
+                    )
             except Exception as exc:
                 logger.exception("Remote backup upload or verification failed; local copy is retained")
                 await notify_backup_problem(
