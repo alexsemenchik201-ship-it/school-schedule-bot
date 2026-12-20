@@ -2800,11 +2800,16 @@ async def process_recognized_photo_batch(message: types.Message, photos: list, c
         await clear_free_photo_retry(message.from_user.id)
         await show_recognized_schedule(message.from_user.id, days, status, photo_quality_warnings)
     except Exception as exc:
-        if isinstance(exc, UnsafePhotoError) or (
+        needs_clearer_photo = isinstance(exc, UnsafePhotoError) or (
             isinstance(exc, RuntimeError)
             and ("фото покрупнее" in str(exc).lower() or "более чёт" in str(exc).lower() or "подготовить фотографию" in str(exc).lower())
-        ):
-            await release_photo_quota(request_id) if request_id else None
+        )
+        # A failed OCR/provider/download attempt is not a completed photo recognition.
+        # Always return the reserved quota; only image-quality failures grant the
+        # special free retry used by the clearer-photo flow.
+        if request_id:
+            await release_photo_quota(request_id)
+        if needs_clearer_photo:
             await grant_free_photo_retry(message.from_user.id)
         logger.warning("Photo schedule processing failed: %s", type(exc).__name__)
         text = str(exc) if isinstance(exc, RuntimeError) else "Произошла ошибка при обработке фото. Попробуй ещё раз позже."
