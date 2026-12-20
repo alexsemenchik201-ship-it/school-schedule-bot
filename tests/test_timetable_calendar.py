@@ -526,3 +526,25 @@ class BackupRetentionScopeTests(unittest.TestCase):
         self.assertIn('min(30, int(os.environ.get("BACKUP_S3_RETENTION_DAYS", "30")))', source)
 
 
+
+
+
+class UserMessageFormattingTests(unittest.TestCase):
+    def test_support_forward_and_reply_use_real_line_break_escapes(self):
+        source = SOURCE.read_text(encoding="utf-8")
+        self.assertIn(r"Обращение в поддержку</b>\n", source)
+        self.assertNotIn(r"Обращение в поддержку</b>\\n", source)
+        self.assertIn(r"Username: @{html.escape(user.username or 'нет')}\n\n", source)
+        self.assertNotIn(r"Username: @{html.escape(user.username or 'нет')}\\n\\n", source)
+        self.assertIn(r"Ответ поддержки:</b>\n", source)
+        self.assertNotIn(r"Ответ поддержки:</b>\\n", source)
+
+    def test_week_import_confirmation_uses_real_line_break_escape(self):
+        source = SOURCE.read_text(encoding="utf-8")
+        self.assertIn(r"дистант — 08:00–12:00.\n", source)
+        self.assertNotIn(r"дистант — 08:00–12:00.\\n", source)
+
+    def test_welcome_distinguishes_getting_a_link_from_connecting_calendar(self):
+        source = SOURCE.read_text(encoding="utf-8")
+        self.assertIn("Получи ссылку на календарь", source)
+        self.assertIn("Подключи календарь", source)
