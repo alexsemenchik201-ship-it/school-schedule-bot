@@ -587,6 +587,10 @@ class RepositorySecretHygieneTests(unittest.TestCase):
             "Telegram bot token": re.compile(r"\b\d{8,12}:[A-Za-z0-9_-]{30,}\b"),
             "AWS access key": re.compile(r"\bAKIA[0-9A-Z]{16}\b"),
             "GitHub token": re.compile(r"\bgh[pousr]_[A-Za-z0-9_]{30,}\b"),
+            "Groq API key": re.compile(r"\bgsk_[A-Za-z0-9]{20,}\b"),
+            "Google API key": re.compile(r"\bAIza[0-9A-Za-z_-]{30,}\b"),
+            "OpenAI API key": re.compile(r"\bsk-[A-Za-z0-9_-]{20,}\b"),
+            "Slack token": re.compile(r"\bxox[baprs]-[A-Za-z0-9-]{20,}\b"),
             "private key": re.compile(r"-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----"),
         }
         for path in candidates:
