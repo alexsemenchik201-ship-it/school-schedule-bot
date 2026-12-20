@@ -548,3 +548,14 @@ class UserMessageFormattingTests(unittest.TestCase):
         source = SOURCE.read_text(encoding="utf-8")
         self.assertIn("Получи ссылку на календарь", source)
         self.assertIn("Подключи календарь", source)
+
+
+class DependencyLockConsistencyTests(unittest.TestCase):
+    def test_runtime_requirements_match_the_resolved_lock(self):
+        root = Path(__file__).resolve().parents[1]
+        direct = (root / "requirements.in").read_text(encoding="utf-8")
+        lock = (root / "requirements.lock").read_text(encoding="utf-8")
+        runtime = (root / "requirements.txt").read_text(encoding="utf-8")
+        self.assertIn("aiosqlite==0.22.1", direct)
+        self.assertIn("aiosqlite==0.22.1", lock)
+        self.assertEqual(lock, runtime)
