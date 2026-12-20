@@ -521,8 +521,8 @@ class BackupRetentionScopeTests(unittest.TestCase):
         )
         self.assertIn('_is_managed_backup_object(object_key, prefix)', source)
         self.assertIn('os.environ.get("BACKUP_RETENTION_DAYS", "30")', source)
-        self.assertIn('min(14, int(os.environ.get("BACKUP_RETENTION_DAYS", "30")))', source)
+        self.assertIn('min(30, int(os.environ.get("BACKUP_RETENTION_DAYS", "30")))', source)
         self.assertIn('os.environ.get("BACKUP_S3_RETENTION_DAYS", "30")', source)
-        self.assertIn('min(14, int(os.environ.get("BACKUP_S3_RETENTION_DAYS", "30")))', source)
+        self.assertIn('min(30, int(os.environ.get("BACKUP_S3_RETENTION_DAYS", "30")))', source)
 
 
