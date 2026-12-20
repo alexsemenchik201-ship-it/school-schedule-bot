@@ -368,11 +368,16 @@ class RuntimeIntegrationTests(unittest.IsolatedAsyncioTestCase):
         )
         token_a, token_b = await asyncio.gather(app.get_feed_token(71071), app.get_feed_token(71072))
         web_app = app.web.Application()
+        web_app.router.add_get("/calendar.ics", app.calendar_feed)
         web_app.router.add_get("/calendar/{token}.ics", app.calendar_feed)
-        client = TestClient(TestServer(web_app))
+        client = TestClient(TestServer(web_app, access_log=None))
         await client.start_server()
         try:
-            response_a = await client.get(f"/calendar/{token_a}.ics")
+            self.assertEqual(
+                app.build_calendar_url(token_a),
+                f"{app.PUBLIC_BASE_URL}/calendar.ics?token={token_a}",
+            )
+            response_a = await client.get(f"/calendar.ics?token={token_a}")
             body_a = await response_a.text()
             self.assertEqual(response_a.status, 200)
             self.assertIn("Private-Math-A", body_a)
@@ -380,16 +385,23 @@ class RuntimeIntegrationTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(response_a.headers.get("Cache-Control"), "no-store, no-cache, must-revalidate, max-age=0")
             self.assertEqual(response_a.headers.get("Referrer-Policy"), "no-referrer")
 
-            response_b = await client.get(f"/calendar/{token_b}.ics")
+            response_b = await client.get(f"/calendar.ics?token={token_b}")
             body_b = await response_b.text()
             self.assertEqual(response_b.status, 200)
             self.assertIn("Private-History-B", body_b)
             self.assertNotIn("Private-Math-A", body_b)
 
-            unknown = await client.get("/calendar/" + "A" * 43 + ".ics")
+            # Existing iOS/Android subscriptions continue to work until users migrate.
+            legacy = await client.get(f"/calendar/{token_a}.ics")
+            self.assertEqual(legacy.status, 200)
+            self.assertIn("Private-Math-A", await legacy.text())
+
+            unknown = await client.get("/calendar.ics?token=" + "A" * 43)
             self.assertEqual(unknown.status, 404)
-            malformed = await client.get("/calendar/not-a-valid-token.ics")
+            malformed = await client.get("/calendar.ics?token=not-a-valid-token")
             self.assertEqual(malformed.status, 404)
+            legacy_malformed = await client.get("/calendar/not-a-valid-token.ics")
+            self.assertEqual(legacy_malformed.status, 404)
         finally:
             await client.close()
 
