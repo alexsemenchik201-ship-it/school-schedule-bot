@@ -2102,6 +2102,64 @@ def format_untrusted_schedule_caption(caption: str) -> str:
     )
 
 
+def parse_caption_weekday_dates(caption: str) -> dict:
+    """Extract only explicit weekday-to-date facts from the user's photo caption."""
+    weekday_map = {
+        "пн": 0, "понедельник": 0, "вт": 1, "вторник": 1,
+        "ср": 2, "среда": 2, "чт": 3, "четверг": 3,
+        "пт": 4, "пятница": 4, "сб": 5, "суббота": 5,
+    }
+    result = {}
+    pattern = re.compile(
+        r"(?im)^\s*(понедельник|вторник|среда|четверг|пятница|суббота|пн|вт|ср|чт|пт|сб)"
+        r"\b[^\d\n]{0,40}(\d{1,2})[.](\d{1,2})[.](\d{4})\b"
+    )
+    for match in pattern.finditer(str(caption or "")[:MAX_PHOTO_CAPTION_CHARS]):
+        weekday = weekday_map[match.group(1).casefold()]
+        try:
+            explicit_date = date(int(match.group(4)), int(match.group(3)), int(match.group(2)))
+        except ValueError:
+            continue
+        if explicit_date.weekday() == weekday:
+            result[weekday] = explicit_date.isoformat()
+    return result
+
+
+def apply_caption_weekday_dates(data: dict, caption: str) -> dict:
+    """Fill missing OCR dates from explicit caption facts; never guess lesson data."""
+    date_map = parse_caption_weekday_dates(caption)
+    if not date_map or not isinstance(data, dict):
+        return data
+    result = dict(data)
+    result["days"] = [dict(day) if isinstance(day, dict) else day
+                      for day in (data.get("days") or [])]
+    missing = list(data.get("missing_info") or [])
+    weekday_map = {
+        "пн": 0, "понедельник": 0, "вт": 1, "вторник": 1,
+        "ср": 2, "среда": 2, "чт": 3, "четверг": 3,
+        "пт": 4, "пятница": 4, "сб": 5, "суббота": 5,
+    }
+    for day in result["days"]:
+        if not isinstance(day, dict):
+            continue
+        weekday = weekday_map.get(str(day.get("weekday", "")).strip().casefold())
+        if weekday not in date_map:
+            continue
+        caption_date = date_map[weekday]
+        model_date = str(day.get("date", "") or "").strip()
+        if not model_date:
+            day["date"] = caption_date
+        elif model_date != caption_date:
+            message = (
+                f"Дата из подписи не совпадает с распознанной датой для "
+                f"{('ПН', 'ВТ', 'СР', 'ЧТ', 'ПТ', 'СБ')[weekday]}. Проверь подпись и фото."
+            )
+            if message not in missing:
+                missing.append(message)
+    result["missing_info"] = missing
+    return result
+
+
 async def recognize_schedule_images(images: list, caption: str = ""):
     """Send in-memory Telegram photos to Groq and return validated schedule JSON."""
     if not GROQ_API_KEY:
@@ -2723,6 +2781,7 @@ async def process_recognized_photo_batch(message: types.Message, photos: list, c
             image_bytes.extend(tiles)
         photo_quality_warnings = list(dict.fromkeys(photo_quality_warnings))
         data = await recognize_schedule_images(image_bytes, caption)
+        data = apply_caption_weekday_dates(data, caption)
         clarification = data.get("clarification")
         if isinstance(clarification, dict):
             question = str(clarification.get("question", "")).strip()[:240]
@@ -2872,7 +2931,7 @@ async def process_recognized_photo_batch(message: types.Message, photos: list, c
             await status.edit_text(
                 "⚠️ Не хватает точных данных, поэтому я пока не добавил расписание.\n\n"
                 + "\n".join(f"• {html.escape(x)}" for x in missing[:6])
-                + "\n\nДобавь дату/диапазон дат в подпись к фото или пришли более чёткое изображение."
+                + "\n\nПроверь перечисленные поля и уточни неразборчивое на фото. Если проблема во времени или названии урока, пришли крупный фрагмент соответствующего дня."
             , parse_mode=ParseMode.HTML, reply_markup=photo_retry_keyboard(request_id) if request_id else None)
             return
         if not days:
