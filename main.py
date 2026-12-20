@@ -47,6 +47,7 @@ ADMIN_USER_ID = os.environ.get("ADMIN_USER_ID", "").strip()
 
 bot = Bot(token=BOT_TOKEN)
 dp = Dispatcher()
+telegram_polling_task = None
 
 
 class AntiSpamMiddleware(BaseMiddleware):
@@ -1136,7 +1137,8 @@ async def database_backup_worker():
 
 
 async def get_health_status():
-    """Check the local dependencies required to serve schedules and calendars."""
+    """Check local storage, Telegram API connectivity, and the polling task."""
+    status = {"database": "ok", "storage": "ok", "telegram": "ok", "polling": "ok"}
     try:
         async with database_connection(timeout=5) as db:
             await db.execute("SELECT 1")
@@ -1145,10 +1147,28 @@ async def get_health_status():
         free_bytes = __import__("shutil").disk_usage(str(Path(DATABASE_PATH).parent)).free
         if free_bytes < 100 * 1024 * 1024:
             raise RuntimeError("Low disk space")
-        return {"status": "ok", "database": "ok", "storage": "ok"}
     except Exception:
         logger.exception("Health check failed: database or storage is unavailable")
-        return {"status": "unhealthy", "dependencies": "unavailable"}
+        status["storage"] = "unavailable"
+        status["database"] = "unavailable"
+
+    polling_task = telegram_polling_task
+    if polling_task is not None and polling_task.done():
+        status["polling"] = "stopped"
+    else:
+        try:
+            # getMe is a lightweight authenticated Telegram API check.
+            await asyncio.wait_for(bot.get_me(), timeout=5)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("Health check failed: Telegram API is unavailable")
+            status["telegram"] = "unavailable"
+
+    status["status"] = "ok" if all(
+        status[key] == "ok" for key in ("database", "storage", "telegram", "polling")
+    ) else "unhealthy"
+    return status
 
 
 def health_monitor_transition(failure_count: int, was_unhealthy: bool, healthy: bool,
@@ -4556,6 +4576,8 @@ async def main():
     runner = web.AppRunner(app, access_log=None)
     await runner.setup()
     site = web.TCPSite(runner, "0.0.0.0", PORT)
+    global telegram_polling_task
+    telegram_polling_task = asyncio.create_task(dp.start_polling(bot), name="telegram-polling")
     await site.start()
     logger.info("HTTP server started on port %s", PORT)
     photo_workers = [
@@ -4566,8 +4588,9 @@ async def main():
     cleanup_task = asyncio.create_task(cleanup_worker(), name="data-retention-cleanup-worker")
     health_task = asyncio.create_task(health_monitor_worker(), name="health-monitor-worker")
     try:
-        await dp.start_polling(bot)
+        await telegram_polling_task
     finally:
+        telegram_polling_task = None
         backup_worker.cancel()
         cleanup_task.cancel()
         health_task.cancel()
