@@ -358,8 +358,11 @@ class RuntimeIntegrationTests(unittest.IsolatedAsyncioTestCase):
         fake_sleep.assert_awaited_once_with(1)
 
     async def test_health_endpoint_reports_temporary_database_healthy(self):
+        from unittest.mock import AsyncMock
+
         request = SimpleNamespace()
-        response = await app.health(request)
+        with patch.object(app.bot, "get_me", AsyncMock(return_value=SimpleNamespace(id=9002275236))):
+            response = await app.health(request)
         self.assertEqual(response.status, 200)
         self.assertEqual(
             response.text,
