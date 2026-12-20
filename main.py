@@ -1072,7 +1072,7 @@ async def create_database_backup():
                     try:
                         try:
                             retention_days = max(
-                                1, min(14, int(os.environ.get("BACKUP_S3_RETENTION_DAYS", "14"))))
+                                1, min(14, int(os.environ.get("BACKUP_S3_RETENTION_DAYS", "14")))
                             )
                         except (TypeError, ValueError):
                             retention_days = 14
