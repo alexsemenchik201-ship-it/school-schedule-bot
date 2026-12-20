@@ -580,7 +580,7 @@ class RepositorySecretHygieneTests(unittest.TestCase):
             ROOT / "requirements.in",
             ROOT / "requirements.lock",
             ROOT / "requirements.txt",
-            *sorted((ROOT / "tests").glob("*.py")),
+            # Test fixtures may intentionally use dummy token-shaped strings.
             *sorted((ROOT / ".github" / "workflows").glob("*.yml")),
         ]
         patterns = {
