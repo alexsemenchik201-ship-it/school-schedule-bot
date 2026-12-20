@@ -584,9 +584,9 @@ class RepositorySecretHygieneTests(unittest.TestCase):
             *sorted((ROOT / ".github" / "workflows").glob("*.yml")),
         ]
         patterns = {
-            "Telegram bot token": re.compile(r"\\b\\d{8,12}:[A-Za-z0-9_-]{30,}\\b"),
-            "AWS access key": re.compile(r"\\bAKIA[0-9A-Z]{16}\\b"),
-            "GitHub token": re.compile(r"\\bgh[pousr]_[A-Za-z0-9_]{30,}\\b"),
+            "Telegram bot token": re.compile(r"\b\d{8,12}:[A-Za-z0-9_-]{30,}\b"),
+            "AWS access key": re.compile(r"\bAKIA[0-9A-Z]{16}\b"),
+            "GitHub token": re.compile(r"\bgh[pousr]_[A-Za-z0-9_]{30,}\b"),
             "private key": re.compile(r"-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----"),
         }
         for path in candidates:
