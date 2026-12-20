@@ -5,6 +5,7 @@ fresh temporary SQLite file. Telegram network calls, OCR providers and cloud sto
 are never contacted.
 """
 import asyncio
+import logging
 import os
 import tempfile
 import unittest
@@ -43,6 +44,16 @@ class FakeMessage:
     async def answer(self, text, **kwargs):
         self.answers.append(text)
         return FakeStatus()
+
+
+class LoggingConfigurationTests(unittest.TestCase):
+    def test_info_logs_route_to_stdout_filter_and_warnings_are_excluded(self):
+        info_record = logging.LogRecord("test", logging.INFO, __file__, 1, "info", (), None)
+        warning_record = logging.LogRecord("test", logging.WARNING, __file__, 1, "warning", (), None)
+        log_filter = app.BelowWarningFilter()
+
+        self.assertTrue(log_filter.filter(info_record))
+        self.assertFalse(log_filter.filter(warning_record))
 
 
 class RuntimeIntegrationTests(unittest.IsolatedAsyncioTestCase):
