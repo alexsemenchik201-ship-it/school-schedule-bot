@@ -60,6 +60,11 @@ PUBLIC_BASE_URL = os.environ.get(
     "https://school-schedule-bot-production-7f694df9.up.railway.app",
 ).rstrip("/")
 PORT = int(os.environ.get("PORT", "8080"))
+
+
+def build_calendar_url(token: str) -> str:
+    """Keep bearer tokens out of Railway HTTP log paths; legacy path URLs remain supported."""
+    return f"{PUBLIC_BASE_URL}/calendar.ics?token={token}"
 ADMIN_USER_ID = os.environ.get("ADMIN_USER_ID", "").strip()
 
 bot = Bot(token=BOT_TOKEN)
@@ -805,7 +810,7 @@ def _calendar_feed_rate_limited(token: str) -> bool:
 
 
 async def calendar_feed(request: web.Request):
-    token = request.match_info["token"]
+    token = request.match_info.get("token") or request.query.get("token", "")
     # Existing SHA-256-derived links and new random links are both 43 URL-safe chars.
     if not re.fullmatch(r"[A-Za-z0-9_-]{43}", token):
         raise web.HTTPNotFound(text="Calendar feed not found")
@@ -1394,7 +1399,7 @@ async def cmd_help(message: types.Message):
         await message.answer("Сначала выбери устройство командой /device.", reply_markup=device_choice_keyboard(message.from_user.id))
         return
     token = await get_feed_token(message.from_user.id)
-    url = f"{PUBLIC_BASE_URL}/calendar/{token}.ics"
+    url = build_calendar_url(token)
     await message.answer(
         "📘 <b>Инструкция</b>\n\n"
         "1️⃣ Отправь текстовое расписание или до 3 фото за 24 часа. Фото отправляются ИИ-сервис для распознавания и могут подождать в очереди до 2 часов. Если даты не видны на фото, укажи их в подписи.\n"
@@ -1770,7 +1775,7 @@ async def confirm_calendar_link_rotation(callback: CallbackQuery):
             return
         await db.execute("DELETE FROM calendar_link_rotations WHERE user_id = ?", (owner_id,))
         await db.commit()
-    new_url = f"{PUBLIC_BASE_URL}/calendar/{new_token}.ics"
+    new_url = build_calendar_url(new_token)
     await callback.answer("Ссылка заменена. Старая больше не работает.")
     if callback.message:
         await callback.message.edit_reply_markup(reply_markup=None)
@@ -1815,7 +1820,7 @@ async def cmd_subscribe(message: types.Message):
         await message.answer("Сначала выбери устройство:", reply_markup=device_choice_keyboard(message.from_user.id))
         return
     token = await get_feed_token(message.from_user.id)
-    url = f"{PUBLIC_BASE_URL}/calendar/{token}.ics"
+    url = build_calendar_url(token)
     schedules = await get_user_schedules(message.from_user.id)
     if not schedules:
         await message.answer(
@@ -1827,6 +1832,7 @@ async def cmd_subscribe(message: types.Message):
         + device_calendar_instructions(device) + "\n\n"
         f"<code>{html.escape(url)}</code>\n"
         "Нажми на ссылку, чтобы скопировать 👆\n\n"
+        "Если календарь уже подключён по старой ссылке, добавь эту ссылку заново. Убедись, что новая подписка работает, и только после этого удали старую.\n\n"
         "Не пересылай ссылку другим: она даёт доступ к твоему расписанию.",
         parse_mode=ParseMode.HTML,
         reply_markup=subscription_keyboard(url),
@@ -3600,7 +3606,7 @@ async def confirm_period_import(callback: CallbackQuery):
     for key, old_json, lessons in changed:
         await notify_schedule_change(callback.from_user.id,key,old_json,lessons)
     feed = await get_feed_token(callback.from_user.id)
-    url = f"{PUBLIC_BASE_URL}/calendar/{feed}.ics"
+    url = build_calendar_url(feed)
     await callback.answer("Расписание добавлено!")
     if callback.message:
         await callback.message.edit_reply_markup(reply_markup=None)
@@ -3809,7 +3815,7 @@ async def confirm_week(callback: CallbackQuery):
     for changed_date, old_json, new_lessons in changed:
         await notify_schedule_change(callback.from_user.id, changed_date, old_json, new_lessons)
     token = await get_feed_token(callback.from_user.id)
-    url = f"{PUBLIC_BASE_URL}/calendar/{token}.ics"
+    url = build_calendar_url(token)
     await callback.answer("Неделя добавлена!")
     if callback.message:
         await callback.message.edit_reply_markup(reply_markup=None)
@@ -3891,7 +3897,7 @@ async def confirm_schedule(callback: CallbackQuery):
     if previous and previous[0] != json.dumps(lessons, ensure_ascii=False):
         await notify_schedule_change(callback.from_user.id, date_key, previous[0], lessons)
     token = await get_feed_token(callback.from_user.id)
-    url = f"{PUBLIC_BASE_URL}/calendar/{token}.ics"
+    url = build_calendar_url(token)
     await callback.answer("Расписание добавлено!")
     if callback.message:
         await callback.message.edit_reply_markup(reply_markup=None)
@@ -3968,7 +3974,7 @@ async def show_main_menu(message: types.Message):
 
 async def show_cabinet(target, user_id: int):
     token = await get_feed_token(user_id)
-    url = f"{PUBLIC_BASE_URL}/calendar/{token}.ics"
+    url = build_calendar_url(token)
     used = await get_photo_usage(user_id)
     async with database_connection() as db:
         cursor = await db.execute("SELECT COUNT(*) FROM photo_queue WHERE user_id = ? AND status = 'queued'", (user_id,))
@@ -4762,6 +4768,7 @@ async def main():
     await restore_photo_queue()
     app = web.Application()
     app.router.add_get("/health", health)
+    app.router.add_get("/calendar.ics", calendar_feed)
     app.router.add_get("/calendar/{token}.ics", calendar_feed)
     # Calendar URLs contain bearer secrets; never write request paths to access logs.
     runner = web.AppRunner(app, access_log=None)
