@@ -1918,11 +1918,19 @@ def split_complex_image_for_ocr(raw: bytes) -> list:
                     top = max(0, boundaries[index] - (overlap if index else 0))
                     bottom = min(height, boundaries[index + 1] + (overlap if index < 2 else 0))
                     tile = image.crop((0, top, width, bottom))
-                    target_width = min(1800, max(width, 1400))
-                    if tile.width < target_width:
+                    # Upscaling beyond ~960 px adds no source detail but increases
+                    # Groq vision tokens enough to hit the free ITPM ceiling.
+                    target_width = min(1024, max(width, 960))
+                    if tile.width > target_width:
                         scale = target_width / tile.width
                         tile = tile.resize(
                             (target_width, max(1, round(tile.height * scale))),
+                            Image.Resampling.LANCZOS,
+                        )
+                    elif tile.width < 960:
+                        scale = 960 / tile.width
+                        tile = tile.resize(
+                            (960, max(1, round(tile.height * scale))),
                             Image.Resampling.LANCZOS,
                         )
                     output = io.BytesIO()
@@ -2201,6 +2209,12 @@ async def recognize_schedule_images(images: list, caption: str = ""):
                         raise RuntimeError("Groq не принял API-ключ. Проверь GROQ_API_KEY в Railway Variables.")
                     if response.status == 429:
                         raise RuntimeError("Бесплатный лимит Groq временно исчерпан. Попробуй отправить фото позже.")
+                    if response.status == 413 and ("input tokens per minute" in str(error_message).casefold()
+                                                   or "request too large" in str(error_message).casefold()):
+                        raise RuntimeError(
+                            "Фотография слишком объёмная для текущего бесплатного лимита распознавания. "
+                            "Я уменьшил размер фрагментов; попробуй отправить фото ещё раз через минуту."
+                        )
                     raise RuntimeError("Сервис распознавания временно недоступен. Попробуй отправить фото позже.")
             await asyncio.sleep(delay)
     try:
