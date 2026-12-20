@@ -528,10 +528,12 @@ class RuntimeIntegrationTests(unittest.IsolatedAsyncioTestCase):
         send_message = AsyncMock()
         sleep = AsyncMock(side_effect=[None, None, None, None, CancelledError()])
 
-        with patch.object(app, "ADMIN_USER_ID", "71299"), \\
-             patch.object(app, "get_health_status", get_status), \\
-             patch.object(app.bot, "send_message", send_message), \\
-             patch.object(app.asyncio, "sleep", sleep):
+        with (
+            patch.object(app, "ADMIN_USER_ID", "71299"),
+            patch.object(app, "get_health_status", get_status),
+            patch.object(app.bot, "send_message", send_message),
+            patch.object(app.asyncio, "sleep", sleep),
+        ):
             with self.assertRaises(CancelledError):
                 await app.health_monitor_worker(interval_seconds=1, failure_threshold=2)
 
