@@ -543,14 +543,14 @@ class UserMessageFormattingTests(unittest.TestCase):
 
     def test_support_forward_and_reply_use_real_line_breaks(self):
         support = self._function_string_constants("handle_schedule")
-        self.assertTrue(any("Обращение в поддержку" in value and value.endswith("\\n") for value in support))
-        self.assertTrue(any("Username:" in value and value.endswith("\\n\\n") for value in support))
+        self.assertTrue(any("Обращение в поддержку" in value and value.endswith("\n") for value in support))
+        self.assertTrue(any("Username:" in value and value.endswith("\n\n") for value in support))
         reply = self._function_string_constants("cmd_support_reply")
-        self.assertTrue(any("Ответ поддержки:" in value and value.endswith("\\n") for value in reply))
+        self.assertTrue(any("Ответ поддержки:" in value and value.endswith("\n") for value in reply))
 
     def test_week_import_confirmation_uses_a_real_line_break(self):
         values = self._function_string_constants("confirm_week")
-        self.assertTrue(any("дистант — 08:00–12:00." in value and value.endswith("\\n") for value in values))
+        self.assertTrue(any("дистант — 08:00–12:00." in value and value.endswith("\n") for value in values))
 
     def test_welcome_distinguishes_getting_a_link_from_connecting_calendar(self):
         values = self._function_string_constants("cmd_start")
