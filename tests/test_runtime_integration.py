@@ -370,9 +370,12 @@ class RuntimeIntegrationTests(unittest.IsolatedAsyncioTestCase):
         web_app = app.web.Application()
         web_app.router.add_get("/calendar.ics", app.calendar_feed)
         web_app.router.add_get("/calendar/{token}.ics", app.calendar_feed)
+        access_logger = logging.getLogger("aiohttp.access")
+        previous_access_logger_disabled = access_logger.disabled
+        access_logger.disabled = True
         client = TestClient(TestServer(web_app, access_log=None))
-        await client.start_server()
         try:
+            await client.start_server()
             self.assertEqual(
                 app.build_calendar_url(token_a),
                 f"{app.PUBLIC_BASE_URL}/calendar.ics?token={token_a}",
@@ -404,6 +407,7 @@ class RuntimeIntegrationTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(legacy_malformed.status, 404)
         finally:
             await client.close()
+            access_logger.disabled = previous_access_logger_disabled
 
     async def test_ocr_client_sends_only_image_and_schedule_scoped_prompt_and_parses_json(self):
         import base64
