@@ -574,8 +574,10 @@ class RuntimeIntegrationTests(unittest.IsolatedAsyncioTestCase):
 
         task = asyncio.create_task(already_finished())
         await task
-        with patch.object(app, "telegram_polling_task", task), \\
-             patch.object(app.bot, "get_me", AsyncMock(return_value=SimpleNamespace(id=9002275236))):
+        with (
+            patch.object(app, "telegram_polling_task", task),
+            patch.object(app.bot, "get_me", AsyncMock(return_value=SimpleNamespace(id=9002275236))),
+        ):
             status = await app.get_health_status()
         self.assertEqual(status["status"], "unhealthy")
         self.assertEqual(status["polling"], "stopped")
