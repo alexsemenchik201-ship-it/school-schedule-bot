@@ -112,6 +112,40 @@ class RuntimeIntegrationTests(unittest.IsolatedAsyncioTestCase):
             app.MAX_PHOTOS_PER_24H,
         )
 
+    async def test_provider_failure_releases_reserved_photo_quota(self):
+        from unittest.mock import AsyncMock
+
+        user_id = 71029
+        request_id = "provider-failure-quota-test"
+        reserved, _ = await app.reserve_photo_quota(user_id, request_id, 1)
+        self.assertTrue(reserved)
+
+        image_buffer = app.io.BytesIO()
+        app.Image.new("RGB", (400, 400), "white").save(image_buffer, format="PNG")
+        image_bytes = image_buffer.getvalue()
+        message = FakeMessage(user_id)
+        status = FakeStatus()
+
+        with patch.object(app.bot, "get_file", AsyncMock(return_value=SimpleNamespace(file_path="photos/test.png"))), \\
+             patch.object(app.bot, "download_file", AsyncMock(return_value=app.io.BytesIO(image_bytes))), \\
+             patch.object(app, "recognize_schedule_images", AsyncMock(side_effect=RuntimeError("Groq временно недоступен"))):
+            await app.process_recognized_photo_batch(
+                message,
+                [SimpleNamespace(file_id="provider-failure-photo", file_size=len(image_bytes))],
+                status=status,
+                request_id=request_id,
+            )
+
+        self.assertEqual(
+            await self._scalar("SELECT COUNT(*) FROM photo_usage WHERE request_id = ?", (request_id,)),
+            0,
+        )
+        self.assertEqual(
+            await self._scalar("SELECT COUNT(*) FROM free_photo_retries WHERE user_id = ?", (user_id,)),
+            0,
+        )
+        self.assertIn("Groq временно недоступен", status.edited_text)
+
     async def test_photo_queue_persists_request_and_archive_atomically(self):
         message = FakeMessage(71031)
         photos = [SimpleNamespace(file_id="fake-telegram-file-id", file_size=1024)]
