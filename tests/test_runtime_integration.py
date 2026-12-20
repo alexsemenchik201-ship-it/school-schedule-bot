@@ -126,15 +126,15 @@ class RuntimeIntegrationTests(unittest.IsolatedAsyncioTestCase):
         message = FakeMessage(user_id)
         status = FakeStatus()
 
-        with patch.object(app.bot, "get_file", AsyncMock(return_value=SimpleNamespace(file_path="photos/test.png"))), \\
-             patch.object(app.bot, "download_file", AsyncMock(return_value=app.io.BytesIO(image_bytes))), \\
-             patch.object(app, "recognize_schedule_images", AsyncMock(side_effect=RuntimeError("Groq временно недоступен"))):
-            await app.process_recognized_photo_batch(
-                message,
-                [SimpleNamespace(file_id="provider-failure-photo", file_size=len(image_bytes))],
-                status=status,
-                request_id=request_id,
-            )
+        with patch.object(app.bot, "get_file", AsyncMock(return_value=SimpleNamespace(file_path="photos/test.png"))):
+            with patch.object(app.bot, "download_file", AsyncMock(return_value=app.io.BytesIO(image_bytes))):
+                with patch.object(app, "recognize_schedule_images", AsyncMock(side_effect=RuntimeError("Groq временно недоступен"))):
+                    await app.process_recognized_photo_batch(
+                        message,
+                        [SimpleNamespace(file_id="provider-failure-photo", file_size=len(image_bytes))],
+                        status=status,
+                        request_id=request_id,
+                    )
 
         self.assertEqual(
             await self._scalar("SELECT COUNT(*) FROM photo_usage WHERE request_id = ?", (request_id,)),
