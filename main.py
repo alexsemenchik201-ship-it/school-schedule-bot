@@ -935,23 +935,29 @@ async def create_database_backup():
             ) if name in snapshot_metrics},
         )
         try:
-            keep = max(2, min(30, int(os.environ.get("BACKUP_RETENTION_COUNT", "7"))))
+            retention_days = max(
+                1, min(14, int(os.environ.get("BACKUP_RETENTION_DAYS", "14")))
+            )
         except (TypeError, ValueError):
-            keep = 7
-            logger.warning("Invalid BACKUP_RETENTION_COUNT; using 7 snapshots")
-        snapshots = sorted(
-            (
-                path for path in backup_dir.glob("schedules-*.sqlite3")
-                if re.fullmatch(r"schedules-\d{8}T\d{6}Z\.sqlite3", path.name) is not None
-            ),
-            key=lambda path: path.stat().st_mtime,
-            reverse=True,
+            retention_days = 14
+            logger.warning("Invalid BACKUP_RETENTION_DAYS; using 14 days")
+        cutoff_timestamp = (datetime.now(timezone.utc) - timedelta(days=retention_days)).timestamp()
+        snapshots = (
+            path for path in backup_dir.glob("schedules-*.sqlite3")
+            if re.fullmatch(r"schedules-\d{8}T\d{6}Z\.sqlite3", path.name) is not None
         )
-        for old in snapshots[keep:]:
+        deleted_local = 0
+        for old in snapshots:
             try:
-                old.unlink()
+                if old.stat().st_mtime < cutoff_timestamp:
+                    old.unlink()
+                    deleted_local += 1
             except OSError:
                 logger.warning("Could not remove an expired database backup")
+        logger.info(
+            "Local backup retention completed: deleted=%s retention_days=%s",
+            deleted_local, retention_days,
+        )
         logger.info("Verified local database backup created: %s", final_path.name)
 
         bucket = os.environ.get("BACKUP_S3_BUCKET", "").strip()
@@ -1066,11 +1072,11 @@ async def create_database_backup():
                     try:
                         try:
                             retention_days = max(
-                                1, min(365, int(os.environ.get("BACKUP_S3_RETENTION_DAYS", "30")))
+                                1, min(14, int(os.environ.get("BACKUP_S3_RETENTION_DAYS", "14"))))
                             )
                         except (TypeError, ValueError):
-                            retention_days = 30
-                            logger.warning("Invalid BACKUP_S3_RETENTION_DAYS; using 30 days")
+                            retention_days = 14
+                            logger.warning("Invalid BACKUP_S3_RETENTION_DAYS; using 14 days")
                         cutoff = datetime.now(timezone.utc) - timedelta(days=retention_days)
                         paginator = client.get_paginator("list_objects_v2")
                         for page in paginator.paginate(Bucket=bucket, Prefix=f"{prefix}/"):
