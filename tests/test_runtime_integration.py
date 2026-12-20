@@ -494,8 +494,8 @@ class RuntimeIntegrationTests(unittest.IsolatedAsyncioTestCase):
                 return FakeResponse()
 
         fake_sleep = AsyncMock()
-        with patch.object(app, "GROQ_API_KEY", "fake-test-key"), \\
-             patch.object(aiohttp, "ClientSession", FakeSession), \\
+        with patch.object(app, "GROQ_API_KEY", "fake-test-key"), \
+             patch.object(aiohttp, "ClientSession", FakeSession), \
              patch.object(app.asyncio, "sleep", fake_sleep):
             with self.assertRaisesRegex(RuntimeError, "бесплатный лимит выходных токенов"):
                 await app.recognize_schedule_images([b"fake-image-bytes"])
@@ -535,7 +535,7 @@ class RuntimeIntegrationTests(unittest.IsolatedAsyncioTestCase):
                 type(self).calls += 1
                 return FakeResponse()
 
-        with patch.object(app, "GROQ_API_KEY", "fake-test-key"), \\
+        with patch.object(app, "GROQ_API_KEY", "fake-test-key"), \
              patch.object(aiohttp, "ClientSession", FakeSession):
             with self.assertRaisesRegex(RuntimeError, "бесплатный лимит входных токенов"):
                 await app.recognize_schedule_images([b"fake-image-bytes"])
@@ -576,7 +576,7 @@ class RuntimeIntegrationTests(unittest.IsolatedAsyncioTestCase):
             def post(self, url, **kwargs):
                 return FakeResponse()
 
-        with patch.object(app, "GROQ_API_KEY", "fake-test-key"), \\
+        with patch.object(app, "GROQ_API_KEY", "fake-test-key"), \
              patch.object(aiohttp, "ClientSession", FakeSession):
             with self.assertRaisesRegex(RuntimeError, "Ответ ИИ не вместил всё расписание"):
                 await app.recognize_schedule_images([b"fake-image-bytes"])
