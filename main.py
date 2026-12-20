@@ -1329,7 +1329,7 @@ async def cmd_start(message: types.Message):
         "или на неделю. Также можно отправить до 3 фото расписания за 24 часа. Фото отправляются ИИ-сервис для распознавания и могут немного подождать в очереди (максимум 2 часа). Если даты не видны на фото, укажи их в подписи.\n"
         "2️⃣ <b>Проверь распознанные уроки.</b> Я покажу предварительный просмотр. "
         "Если всё верно, нажми «Подтвердить». Если есть ошибка — отмени и отправь исправленный текст.\n"
-        "3️⃣ <b>Подключи календарь.</b> После подтверждения нажми кнопку подписки "
+        "3️⃣ <b>Получи ссылку на календарь.</b> После подтверждения нажми кнопку подписки "
         "или отправь команду /subscribe.\n"
         "4️⃣ <b>Подключи календарь.</b> Следуй инструкции для выбранного устройства.\n"
         + device_calendar_instructions(device) + "\n\n"
@@ -1826,7 +1826,7 @@ async def cmd_subscribe(message: types.Message):
         "Это твоя персональная ссылка на календарь.\n\n"
         + device_calendar_instructions(device) + "\n\n"
         f"<code>{html.escape(url)}</code>\n"
-        "Нажми на ссылку, что бы скопировать 👆\n\n"
+        "Нажми на ссылку, чтобы скопировать 👆\n\n"
         "Не пересылай ссылку другим: она даёт доступ к твоему расписанию.",
         parse_mode=ParseMode.HTML,
         reply_markup=subscription_keyboard(url),
@@ -3638,10 +3638,10 @@ async def handle_schedule(message: types.Message):
                 try:
                     await bot.send_message(
                         admin_id,
-                        "🆘 <b>Обращение в поддержку</b>\\n"
-                        f"Пользователь: <code>{user.id}</code>\\n"
-                        f"Имя: {html.escape(user.full_name or 'не указано')}\\n"
-                        f"Username: @{html.escape(user.username or 'нет')}\\n\\n"
+                        "🆘 <b>Обращение в поддержку</b>\n"
+                        f"Пользователь: <code>{user.id}</code>\n"
+                        f"Имя: {html.escape(user.full_name or 'не указано')}\n"
+                        f"Username: @{html.escape(user.username or 'нет')}\n\n"
                         f"{html.escape(message.text[:3500])}",
                         parse_mode=ParseMode.HTML,
                     )
@@ -3814,7 +3814,7 @@ async def confirm_week(callback: CallbackQuery):
     if callback.message:
         await callback.message.edit_reply_markup(reply_markup=None)
         await callback.message.answer(
-            f"✅ Добавлено дней: {len(rows)}. Воскресенье пропущено. Уроки — по 40 минут, дистант — 08:00–12:00.\\n"
+            f"✅ Добавлено дней: {len(rows)}. Воскресенье пропущено. Уроки — по 40 минут, дистант — 08:00–12:00.\n"
             "Подписной календарь обновится автоматически при следующей синхронизации.",
             reply_markup=subscription_keyboard(url),
         )
@@ -4352,7 +4352,7 @@ async def cmd_support_reply(message: types.Message):
         await message.answer("Формат: /reply USER_ID текст ответа")
         return
     try:
-        await bot.send_message(int(parts[1]), "💬 <b>Ответ поддержки:</b>\\n" + html.escape(parts[2]), parse_mode=ParseMode.HTML)
+        await bot.send_message(int(parts[1]), "💬 <b>Ответ поддержки:</b>\n" + html.escape(parts[2]), parse_mode=ParseMode.HTML)
         await write_admin_audit(message.from_user.id, "support_reply_sent", int(parts[1]))
         await message.answer("✅ Ответ отправлен.")
     except Exception:
