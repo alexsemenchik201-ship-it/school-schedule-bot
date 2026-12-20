@@ -526,3 +526,33 @@ class BackupRetentionScopeTests(unittest.TestCase):
         self.assertIn('min(30, int(os.environ.get("BACKUP_S3_RETENTION_DAYS", "30")))', source)
 
 
+
+
+class UserMessageFormattingTests(unittest.TestCase):
+    def _function_string_constants(self, function_name):
+        source = SOURCE.read_text(encoding="utf-8")
+        tree = ast.parse(source, filename=str(SOURCE))
+        function = next(
+            node for node in tree.body
+            if isinstance(node, ast.AsyncFunctionDef) and node.name == function_name
+        )
+        return [
+            node.value for node in ast.walk(function)
+            if isinstance(node, ast.Constant) and isinstance(node.value, str)
+        ]
+
+    def test_support_forward_and_reply_use_real_line_breaks(self):
+        support = self._function_string_constants("handle_schedule")
+        self.assertTrue(any("Обращение в поддержку" in value and value.endswith("\\n") for value in support))
+        self.assertTrue(any("Username:" in value and value.endswith("\\n\\n") for value in support))
+        reply = self._function_string_constants("cmd_support_reply")
+        self.assertTrue(any("Ответ поддержки:" in value and value.endswith("\\n") for value in reply))
+
+    def test_week_import_confirmation_uses_a_real_line_break(self):
+        values = self._function_string_constants("confirm_week")
+        self.assertTrue(any("дистант — 08:00–12:00." in value and value.endswith("\\n") for value in values))
+
+    def test_welcome_distinguishes_getting_a_link_from_connecting_calendar(self):
+        values = self._function_string_constants("cmd_start")
+        self.assertTrue(any("Получи ссылку на календарь" in value for value in values))
+        self.assertTrue(any("Подключи календарь" in value for value in values))
