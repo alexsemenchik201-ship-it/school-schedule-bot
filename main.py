@@ -953,11 +953,11 @@ async def create_database_backup():
         )
         try:
             retention_days = max(
-                1, min(14, int(os.environ.get("BACKUP_RETENTION_DAYS", "14")))
+                1, min(30, int(os.environ.get("BACKUP_RETENTION_DAYS", "30")))
             )
         except (TypeError, ValueError):
-            retention_days = 14
-            logger.warning("Invalid BACKUP_RETENTION_DAYS; using 14 days")
+            retention_days = 30
+            logger.warning("Invalid BACKUP_RETENTION_DAYS; using 30 days")
         cutoff_timestamp = (datetime.now(timezone.utc) - timedelta(days=retention_days)).timestamp()
         snapshots = (
             path for path in backup_dir.glob("schedules-*.sqlite3")
@@ -1089,11 +1089,11 @@ async def create_database_backup():
                     try:
                         try:
                             retention_days = max(
-                                1, min(14, int(os.environ.get("BACKUP_S3_RETENTION_DAYS", "14")))
+                                1, min(30, int(os.environ.get("BACKUP_S3_RETENTION_DAYS", "30")))
                             )
                         except (TypeError, ValueError):
-                            retention_days = 14
-                            logger.warning("Invalid BACKUP_S3_RETENTION_DAYS; using 14 days")
+                            retention_days = 30
+                            logger.warning("Invalid BACKUP_S3_RETENTION_DAYS; using 30 days")
                         cutoff = datetime.now(timezone.utc) - timedelta(days=retention_days)
                         paginator = client.get_paginator("list_objects_v2")
                         for page in paginator.paginate(Bucket=bucket, Prefix=f"{prefix}/"):
