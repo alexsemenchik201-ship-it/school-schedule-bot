@@ -363,7 +363,7 @@ class RuntimeIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(response.status, 200)
         self.assertEqual(
             response.text,
-            '{"status": "ok", "database": "ok", "storage": "ok"}',
+            '{"database": "ok", "storage": "ok", "telegram": "ok", "polling": "ok", "status": "ok"}',
         )
 
     async def test_local_backup_round_trip_is_readable_and_does_not_touch_live_database(self):
@@ -544,11 +544,38 @@ class RuntimeIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("восстановился", send_message.await_args_list[1].args[1].lower())
 
 
-    async def test_health_endpoint_reports_database_and_storage_status(self):
-        status = await app.get_health_status()
+    async def test_health_endpoint_reports_database_storage_telegram_and_polling(self):
+        from unittest.mock import AsyncMock
+
+        with patch.object(app.bot, "get_me", AsyncMock(return_value=SimpleNamespace(id=9002275236))):
+            status = await app.get_health_status()
         self.assertEqual(status["status"], "ok")
         self.assertEqual(status["database"], "ok")
         self.assertEqual(status["storage"], "ok")
+        self.assertEqual(status["telegram"], "ok")
+        self.assertEqual(status["polling"], "ok")
+
+    async def test_health_endpoint_reports_telegram_api_failure(self):
+        from unittest.mock import AsyncMock
+
+        with patch.object(app.bot, "get_me", AsyncMock(side_effect=TimeoutError("Telegram timeout"))):
+            status = await app.get_health_status()
+        self.assertEqual(status["status"], "unhealthy")
+        self.assertEqual(status["telegram"], "unavailable")
+
+    async def test_health_endpoint_reports_stopped_polling_task(self):
+        from unittest.mock import AsyncMock
+
+        async def already_finished():
+            return None
+
+        task = asyncio.create_task(already_finished())
+        await task
+        with patch.object(app, "telegram_polling_task", task), \\
+             patch.object(app.bot, "get_me", AsyncMock(return_value=SimpleNamespace(id=9002275236))):
+            status = await app.get_health_status()
+        self.assertEqual(status["status"], "unhealthy")
+        self.assertEqual(status["polling"], "stopped")
 
     async def test_cleanup_removes_expired_confirmation_and_old_support_session_only(self):
         from datetime import datetime, timedelta, timezone
