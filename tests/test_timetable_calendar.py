@@ -348,7 +348,7 @@ class AccountDeletionPhotoQueueRaceTests(unittest.TestCase):
 
 
 class CalendarTokenSecurityTests(unittest.TestCase):
-    def test_calendar_endpoint_treats_token_as_bearer_secret_without_cache_or_access_logs(self):
+    def test_calendar_endpoint_treats_token_as_bearer_secret_without_app_access_logs(self):
         source = SOURCE.read_text(encoding="utf-8")
         tree = ast.parse(source, filename=str(SOURCE))
         endpoint = next(
@@ -359,6 +359,7 @@ class CalendarTokenSecurityTests(unittest.TestCase):
         self.assertIn('"SELECT user_id FROM users WHERE feed_token = ?"', endpoint_source)
         self.assertIn('"Cache-Control": "no-store, no-cache, must-revalidate, max-age=0"', endpoint_source)
         self.assertIn('"Referrer-Policy": "no-referrer"', endpoint_source)
+        self.assertIn('token = request.match_info.get("token") or request.query.get("token", "")', endpoint_source)
         self.assertIn('app = web.Application()', source)
         self.assertIn('web.AppRunner(app, access_log=None)', source)
 
@@ -375,6 +376,15 @@ class CalendarTokenSecurityTests(unittest.TestCase):
         self.assertIn('UPDATE users SET feed_token = ?', endpoint_source)
         self.assertIn('DELETE FROM calendar_link_rotations', endpoint_source)
         self.assertIn('secrets.compare_digest', endpoint_source)
+
+
+    def test_new_calendar_urls_keep_bearer_token_out_of_the_logged_path(self):
+        source = SOURCE.read_text(encoding="utf-8")
+        self.assertIn('return f"{PUBLIC_BASE_URL}/calendar.ics?token={token}"', source)
+        self.assertIn('app.router.add_get("/calendar.ics", calendar_feed)', source)
+        self.assertIn('app.router.add_get("/calendar/{token}.ics", calendar_feed)', source)
+        self.assertNotIn('f"{PUBLIC_BASE_URL}/calendar/{token}.ics"', source)
+        self.assertNotIn('f"{PUBLIC_BASE_URL}/calendar/{new_token}.ics"', source)
 
 
 class AdminAccessControlTests(unittest.TestCase):
