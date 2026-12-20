@@ -54,7 +54,7 @@ sqlite_snapshot_metrics = FUNCTIONS["_sqlite_snapshot_metrics"]
 
 
 class TimetableParserTests(unittest.TestCase):
-    def test_parses_weekdays_and_skips_saturday(self):
+    def test_parses_monday_through_saturday_and_skips_sunday(self):
         source = """Неделя: 14.12 — 20.12.2026
 ПН 14.12 — обычный
 1. 08:30 Математика
@@ -62,12 +62,15 @@ class TimetableParserTests(unittest.TestCase):
 1. 09:20 История
 СБ 19.12 — обычный
 1. 08:30 Субботний урок
+ВС 20.12 — обычный
+1. 08:30 Воскресный урок
 """
         monday, parsed = parse_week_schedule(source)
         self.assertEqual(monday, date(2026, 12, 14))
-        self.assertEqual(list(parsed), [date(2026, 12, 14), date(2026, 12, 15)])
+        self.assertEqual(list(parsed), [date(2026, 12, 14), date(2026, 12, 15), date(2026, 12, 19)])
         self.assertEqual(parsed[date(2026, 12, 14)][0]["subject"], "Математика")
         self.assertEqual(parsed[date(2026, 12, 14)][0]["end"], "09:10")
+        self.assertEqual(parsed[date(2026, 12, 19)][0]["subject"], "Субботний урок")
 
     def test_marks_remote_day(self):
         source = """Неделя: 14.12 — 20.12.2026
