@@ -513,6 +513,35 @@ class RuntimeIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(unhealthy)
         self.assertIsNone(message)
 
+    async def test_health_monitor_worker_notifies_owner_on_failure_and_recovery_only(self):
+        from unittest.mock import AsyncMock
+        from asyncio import CancelledError
+
+        statuses = [
+            {"status": "unhealthy"},
+            {"status": "unhealthy"},
+            {"status": "unhealthy"},
+            {"status": "ok"},
+            {"status": "ok"},
+        ]
+        get_status = AsyncMock(side_effect=statuses)
+        send_message = AsyncMock()
+        sleep = AsyncMock(side_effect=[None, None, None, None, CancelledError()])
+
+        with patch.object(app, "ADMIN_USER_ID", "71299"), \\
+             patch.object(app, "get_health_status", get_status), \\
+             patch.object(app.bot, "send_message", send_message), \\
+             patch.object(app.asyncio, "sleep", sleep):
+            with self.assertRaises(CancelledError):
+                await app.health_monitor_worker(interval_seconds=1, failure_threshold=2)
+
+        self.assertEqual(get_status.await_count, 5)
+        self.assertEqual(send_message.await_count, 2)
+        self.assertEqual(send_message.await_args_list[0].args[0], 71299)
+        self.assertIn("Мониторинг", send_message.await_args_list[0].args[1])
+        self.assertIn("восстановился", send_message.await_args_list[1].args[1].lower())
+
+
     async def test_health_endpoint_reports_database_and_storage_status(self):
         status = await app.get_health_status()
         self.assertEqual(status["status"], "ok")
