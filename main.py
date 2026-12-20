@@ -3415,8 +3415,8 @@ async def receive_period_date_answer(message: types.Message) -> bool:
         end = start + timedelta(days=4)
     else:
         start, end = dates
-        if end < start or (end-start).days > 90:
-            await message.answer("Проверь диапазон: конечная дата должна быть позже начальной, максимум 90 дней.")
+        if end < start or (end-start).days > 180:
+            await message.answer("Проверь диапазон: конечная дата должна быть позже начальной, максимум 180 дней (подходит для учебного семестра).")
             return True
     template = json.loads(raw)
     generated, current = {}, start
