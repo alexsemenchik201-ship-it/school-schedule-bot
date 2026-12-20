@@ -406,8 +406,10 @@ class RuntimeIntegrationTests(unittest.IsolatedAsyncioTestCase):
             legacy_malformed = await client.get("/calendar/not-a-valid-token.ics")
             self.assertEqual(legacy_malformed.status, 404)
         finally:
-            await client.close()
-            access_logger.disabled = previous_access_logger_disabled
+            try:
+                await client.close()
+            finally:
+                access_logger.disabled = previous_access_logger_disabled
 
     async def test_ocr_client_sends_only_image_and_schedule_scoped_prompt_and_parses_json(self):
         import base64
