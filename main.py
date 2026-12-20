@@ -1852,6 +1852,7 @@ def confirmation_keyboard(schedule_date: date):
 
 GROQ_API_KEY = os.environ.get("GROQ_API_KEY", "").strip()
 GROQ_MODEL = os.environ.get("GROQ_MODEL", "qwen/qwen3.8-27b").strip()
+GROQ_MAX_COMPLETION_TOKENS = 900  # Leave headroom under the observed 1,000-token free OTPM limit.
 MAX_PHOTO_BYTES = 8 * 1024 * 1024
 MAX_IMAGE_PIXELS = 16_000_000
 MAX_IMAGE_EDGE = 8_000
@@ -2238,7 +2239,7 @@ async def recognize_schedule_images(images: list, caption: str = ""):
                         {"role": "user", "content": content},
                     ],
                     "temperature": 0.1,
-                    "max_completion_tokens": 8192,
+                    "max_completion_tokens": GROQ_MAX_COMPLETION_TOKENS,
                     "response_format": {"type": "json_object"},
                 },
             ) as response:
@@ -2247,6 +2248,16 @@ async def recognize_schedule_images(images: list, caption: str = ""):
                     break
                 error_info = payload.get("error", {}) if isinstance(payload, dict) else {}
                 error_message = error_info.get("message", str(payload)) if isinstance(error_info, dict) else str(payload)
+                output_token_limit = response.status == 429 and any(
+                    marker in str(error_message).casefold()
+                    for marker in ("output tokens per minute", "otpm")
+                )
+                if output_token_limit:
+                    logger.warning("Groq output-token-per-minute limit would be exceeded; not retrying the same oversized response")
+                    raise RuntimeError(
+                        "Распознавание этого расписания превышает бесплатный лимит выходных токенов. "
+                        "Отправь фото частями — например, по 1–2 дня, чтобы не потерять уроки."
+                    )
                 retryable = response.status in (429, 500, 502, 503, 504)
                 if retryable and attempt < len(retry_delays):
                     retry_after = response.headers.get("Retry-After", "")
@@ -2270,13 +2281,19 @@ async def recognize_schedule_images(images: list, caption: str = ""):
                     if response.status == 413 and ("input tokens per minute" in str(error_message).casefold()
                                                    or "request too large" in str(error_message).casefold()):
                         raise RuntimeError(
-                            "Фотография слишком объёмная для текущего бесплатного лимита распознавания. "
-                            "Я уменьшил размер фрагментов; попробуй отправить фото ещё раз через минуту."
+                            "Фото или набор фрагментов превышает бесплатный лимит входных токенов. "
+                            "Отправь расписание отдельными фрагментами — например, по одному дню."
                         )
                     raise RuntimeError("Сервис распознавания временно недоступен. Попробуй отправить фото позже.")
             await asyncio.sleep(delay)
     try:
-        raw_text = payload["choices"][0]["message"]["content"].strip()
+        choice = payload["choices"][0]
+        if choice.get("finish_reason") in {"length", "max_tokens"}:
+            raise RuntimeError(
+                "Ответ ИИ не вместил всё расписание в бесплатный лимит. "
+                "Раздели фото на несколько частей — например, по 1–2 дня — и отправь отдельно."
+            )
+        raw_text = choice["message"]["content"].strip()
         raw_text = re.sub(r"^\x60{3}(?:json)?\s*|\s*\x60{3}$", "", raw_text, flags=re.IGNORECASE)
         data = json.loads(raw_text)
     except (KeyError, IndexError, TypeError, AttributeError, json.JSONDecodeError):
