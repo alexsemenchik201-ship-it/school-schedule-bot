@@ -385,6 +385,7 @@ class CalendarTokenSecurityTests(unittest.TestCase):
         self.assertIn('app.router.add_get("/calendar/{token}.ics", calendar_feed)', source)
         self.assertNotIn('f"{PUBLIC_BASE_URL}/calendar/{token}.ics"', source)
         self.assertNotIn('f"{PUBLIC_BASE_URL}/calendar/{new_token}.ics"', source)
+        self.assertIn("Если календарь уже подключён по старой ссылке", source)
 
 
 class AdminAccessControlTests(unittest.TestCase):
