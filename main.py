@@ -11,6 +11,7 @@ import os
 import re
 import secrets
 import sqlite3
+import sys
 import time as monotonic_time
 import tempfile
 import warnings
@@ -30,7 +31,23 @@ from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup, ForceReply
 from aiogram.types import BotCommand, BotCommandScopeDefault, BotCommandScopeChat
 from aiogram.types import KeyboardButton, ReplyKeyboardMarkup
 
-logging.basicConfig(level=logging.INFO)
+class BelowWarningFilter(logging.Filter):
+    """Keep INFO logs on stdout while routing warnings and errors to stderr."""
+
+    def filter(self, record):
+        return record.levelno < logging.WARNING
+
+
+stdout_handler = logging.StreamHandler(sys.stdout)
+stdout_handler.setLevel(logging.INFO)
+stdout_handler.addFilter(BelowWarningFilter())
+stderr_handler = logging.StreamHandler(sys.stderr)
+stderr_handler.setLevel(logging.WARNING)
+logging.basicConfig(
+    level=logging.INFO,
+    handlers=[stdout_handler, stderr_handler],
+    force=True,
+)
 logger = logging.getLogger(__name__)
 
 BOT_TOKEN = os.environ.get("BOT_TOKEN")
