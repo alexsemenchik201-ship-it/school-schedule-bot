@@ -1832,6 +1832,7 @@ async def cmd_subscribe(message: types.Message):
         + device_calendar_instructions(device) + "\n\n"
         f"<code>{html.escape(url)}</code>\n"
         "Нажми на ссылку, чтобы скопировать 👆\n\n"
+        "Если календарь уже подключён по старой ссылке, добавь эту ссылку заново. Убедись, что новая подписка работает, и только после этого удали старую.\n\n"
         "Не пересылай ссылку другим: она даёт доступ к твоему расписанию.",
         parse_mode=ParseMode.HTML,
         reply_markup=subscription_keyboard(url),
