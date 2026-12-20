@@ -455,6 +455,10 @@ class RuntimeIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(request["json"]["response_format"], {"type": "json_object"})
         self.assertEqual(request["json"]["max_completion_tokens"], app.GROQ_MAX_COMPLETION_TOKENS)
         self.assertIn("школьного расписания", request["json"]["messages"][0]["content"])
+        ocr_prompt = request["json"]["messages"][1]["content"][0]["text"]
+        self.assertIn("считай такой фрагмент полноценным самостоятельным запросом", ocr_prompt)
+        self.assertIn("НЕ требуй остальные дни недели", ocr_prompt)
+        self.assertIn("не напечатана на фото", ocr_prompt)
         user_content = request["json"]["messages"][1]["content"]
         self.assertIn("класс 7А", user_content[0]["text"])
         encoded = user_content[1]["image_url"]["url"].split(",", 1)[1]
