@@ -453,11 +453,133 @@ class RuntimeIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(request["url"], "https://api.groq.com/openai/v1/chat/completions")
         self.assertEqual(request["headers"]["Authorization"], "Bearer fake-test-key")
         self.assertEqual(request["json"]["response_format"], {"type": "json_object"})
+        self.assertEqual(request["json"]["max_completion_tokens"], app.GROQ_MAX_COMPLETION_TOKENS)
         self.assertIn("школьного расписания", request["json"]["messages"][0]["content"])
         user_content = request["json"]["messages"][1]["content"]
         self.assertIn("класс 7А", user_content[0]["text"])
         encoded = user_content[1]["image_url"]["url"].split(",", 1)[1]
         self.assertEqual(base64.b64decode(encoded), b"fake-image-bytes")
+
+    async def test_ocr_output_token_rate_limit_is_not_retried(self):
+        import aiohttp
+        from unittest.mock import AsyncMock
+
+        class FakeResponse:
+            status = 429
+            headers = {}
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args):
+                return False
+
+            async def json(self, content_type=None):
+                return {"error": {"message": "Output tokens per minute (OTPM): Limit 1000, Requested 1423"}}
+
+        class FakeSession:
+            calls = 0
+
+            def __init__(self, timeout=None):
+                pass
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args):
+                return False
+
+            def post(self, url, **kwargs):
+                type(self).calls += 1
+                return FakeResponse()
+
+        fake_sleep = AsyncMock()
+        with patch.object(app, "GROQ_API_KEY", "fake-test-key"), \\
+             patch.object(aiohttp, "ClientSession", FakeSession), \\
+             patch.object(app.asyncio, "sleep", fake_sleep):
+            with self.assertRaisesRegex(RuntimeError, "бесплатный лимит выходных токенов"):
+                await app.recognize_schedule_images([b"fake-image-bytes"])
+
+        self.assertEqual(FakeSession.calls, 1)
+        fake_sleep.assert_not_awaited()
+
+    async def test_ocr_input_token_limit_returns_actionable_message_without_retry(self):
+        import aiohttp
+
+        class FakeResponse:
+            status = 413
+            headers = {}
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args):
+                return False
+
+            async def json(self, content_type=None):
+                return {"error": {"message": "Input tokens per minute (ITPM): Limit 7000, Requested 7313"}}
+
+        class FakeSession:
+            calls = 0
+
+            def __init__(self, timeout=None):
+                pass
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args):
+                return False
+
+            def post(self, url, **kwargs):
+                type(self).calls += 1
+                return FakeResponse()
+
+        with patch.object(app, "GROQ_API_KEY", "fake-test-key"), \\
+             patch.object(aiohttp, "ClientSession", FakeSession):
+            with self.assertRaisesRegex(RuntimeError, "бесплатный лимит входных токенов"):
+                await app.recognize_schedule_images([b"fake-image-bytes"])
+
+        self.assertEqual(FakeSession.calls, 1)
+
+    async def test_ocr_truncated_response_is_rejected_without_using_partial_json(self):
+        import aiohttp
+
+        class FakeResponse:
+            status = 200
+            headers = {}
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args):
+                return False
+
+            async def json(self, content_type=None):
+                return {
+                    "choices": [{
+                        "message": {"content": '{"days": ['},
+                        "finish_reason": "length",
+                    }]
+                }
+
+        class FakeSession:
+            def __init__(self, timeout=None):
+                pass
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args):
+                return False
+
+            def post(self, url, **kwargs):
+                return FakeResponse()
+
+        with patch.object(app, "GROQ_API_KEY", "fake-test-key"), \\
+             patch.object(aiohttp, "ClientSession", FakeSession):
+            with self.assertRaisesRegex(RuntimeError, "Ответ ИИ не вместил всё расписание"):
+                await app.recognize_schedule_images([b"fake-image-bytes"])
 
     async def test_ocr_authentication_failure_is_reported_without_retry(self):
         import aiohttp
