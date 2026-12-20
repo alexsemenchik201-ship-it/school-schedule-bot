@@ -79,8 +79,9 @@ class OCRScopeGuardTests(unittest.TestCase):
         self.assertEqual(len(tiles), 3)
         for tile_bytes in tiles:
             with app.Image.open(app.io.BytesIO(tile_bytes)) as tile:
-                self.assertGreaterEqual(tile.width, 1400)
-                self.assertGreater(tile.height, 400)
+                self.assertGreaterEqual(tile.width, 960)
+                self.assertLessEqual(tile.width, 1024)
+                self.assertGreater(tile.height, 300)
 
     def test_date_only_missing_info_does_not_block_weekday_template_flow(self):
         self.assertTrue(app.only_calendar_date_missing(["Не указана календарная дата"]))
