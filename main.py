@@ -2264,7 +2264,8 @@ def validate_recognized_days(data: dict):
             "вт": 1, "вторник": 1,
             "ср": 2, "среда": 2,
             "чт": 3, "четверг": 3,
-            "пт": 4, "пятница": 4,\n            "сб": 5, "суббота": 5,
+            "пт": 4, "пятница": 4,
+            "сб": 5, "суббота": 5,
         }
         if weekday_raw:
             if weekday_raw not in weekday_map:
@@ -2808,7 +2809,8 @@ async def process_recognized_photo_batch(message: types.Message, photos: list, c
                 return
         raw_days = data.get("days") if isinstance(data.get("days"), list) else []
         weekday_map = {"пн": 0, "понедельник": 0, "вт": 1, "вторник": 1,
-                       "ср": 2, "среда": 2, "чт": 3, "четверг": 3, "пт": 4, "пятница": 4,\n                       "сб": 5, "суббота": 5}
+                       "ср": 2, "среда": 2, "чт": 3, "четверг": 3, "пт": 4, "пятница": 4,
+                       "сб": 5, "суббота": 5}
         has_dates = any(str(x.get("date", "")).strip() for x in raw_days if isinstance(x, dict))
         if raw_days and not has_dates and (data.get("uncertain_fields") or []):
             await release_photo_quota(request_id) if request_id else None
@@ -3697,7 +3699,7 @@ async def confirm_week(callback: CallbackQuery):
     except ValueError:
         await callback.answer("Некорректная неделя.", show_alert=True)
         return
-    end = start + timedelta(days=4)
+    end = start + timedelta(days=5)
     async with database_connection() as db:
         # Serialize duplicate taps so a pending week can only be applied once.
         await db.execute("BEGIN IMMEDIATE")
@@ -3750,7 +3752,7 @@ async def cancel_week(callback: CallbackQuery):
     except ValueError:
         await callback.answer("Некорректная неделя.", show_alert=True)
         return
-    end = start + timedelta(days=4)
+    end = start + timedelta(days=5)
     async with database_connection() as db:
         await db.execute(
             "DELETE FROM pending_schedules WHERE user_id = ? AND schedule_date BETWEEN ? AND ?",
@@ -3928,7 +3930,7 @@ async def send_schedule_view(target, user_id: int, mode: str):
         title = "Завтра"
     elif mode == "week":
         start = today - timedelta(days=today.weekday())
-        end, title = start + timedelta(days=4), "Эта учебная неделя"
+        end, title = start + timedelta(days=5), "Эта учебная неделя"
     else:
         start, end, title = date.min, date.max, "Все расписание"
     async with database_connection() as db:
