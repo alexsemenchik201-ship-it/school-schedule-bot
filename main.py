@@ -1901,11 +1901,35 @@ def assess_photo_quality(raw: bytes) -> list:
 
 
 def split_complex_image_for_ocr(raw: bytes) -> list:
-    """Split only large, dense images into overlapping tiles for more legible OCR."""
+    """Split dense timetables into overlapping, enlarged crops, including phone photos."""
     try:
         with Image.open(io.BytesIO(raw)) as source:
             image = ImageOps.exif_transpose(source).convert("RGB")
             width, height = image.size
+
+            # Phone photos of printed timetables are often only ~700–1200 px wide.
+            # Keep each horizontal crop full-width so weekday labels, lesson times,
+            # and all group columns remain together; enlarge crops for OCR.
+            if 600 <= width < 2200 and 800 <= height < 2200 and height > width * 1.08:
+                overlap = int(height * 0.045)
+                boundaries = [round(index * height / 3) for index in range(4)]
+                tiles = []
+                for index in range(3):
+                    top = max(0, boundaries[index] - (overlap if index else 0))
+                    bottom = min(height, boundaries[index + 1] + (overlap if index < 2 else 0))
+                    tile = image.crop((0, top, width, bottom))
+                    target_width = min(1800, max(width, 1400))
+                    if tile.width < target_width:
+                        scale = target_width / tile.width
+                        tile = tile.resize(
+                            (target_width, max(1, round(tile.height * scale))),
+                            Image.Resampling.LANCZOS,
+                        )
+                    output = io.BytesIO()
+                    tile.save(output, format="JPEG", quality=95, optimize=True)
+                    tiles.append(output.getvalue())
+                return tiles
+
             if max(width, height) < 2200:
                 return [raw]
             if min(width, height) >= 1500:
@@ -2044,6 +2068,17 @@ def is_instruction_like_ocr_text(value) -> bool:
     """Detect prompt-injection-like text in model-produced schedule fields."""
     text_value = str(value or "").strip()
     return bool(text_value and any(pattern.search(text_value) for pattern in _OCR_INSTRUCTION_PATTERNS))
+
+
+def only_calendar_date_missing(missing_info) -> bool:
+    """Allow weekday templates through when the only missing detail is a calendar date."""
+    if not isinstance(missing_info, list) or not missing_info:
+        return not missing_info
+    date_terms = ("дат", "числ", "calendar date", "date")
+    return all(
+        any(term in str(item or "").casefold() for term in date_terms)
+        for item in missing_info
+    )
 
 
 def format_untrusted_schedule_caption(caption: str) -> str:
@@ -2769,7 +2804,7 @@ async def process_recognized_photo_batch(message: types.Message, photos: list, c
                 "пришли более чёткое фото или отправь расписание частями."
             )
             return
-        if raw_days and not has_dates and not (data.get("missing_info") or []):
+        if raw_days and not has_dates and only_calendar_date_missing(data.get("missing_info") or []):
             template, errors = {}, []
             for item in raw_days:
                 if not isinstance(item, dict):
