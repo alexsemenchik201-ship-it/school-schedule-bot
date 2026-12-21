@@ -15,6 +15,7 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 from work_schedule import build_work_ics_events
+from zoneinfo import ZoneInfo
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -44,6 +45,7 @@ def load_pure_functions():
         "Path": Path,
         "ZoneInfo": ZoneInfo,
         "build_work_ics_events": build_work_ics_events,
+        "ZoneInfo": ZoneInfo,
     }
     module = ast.Module(body=nodes, type_ignores=[])
     exec(compile(module, str(SOURCE), "exec"), namespace)
