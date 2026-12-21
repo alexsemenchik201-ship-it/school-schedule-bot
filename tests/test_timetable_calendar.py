@@ -432,9 +432,20 @@ class AdminAccessControlTests(unittest.TestCase):
             if isinstance(node, ast.AsyncFunctionDef) and node.name == "health"
         )
         health_source = ast.get_source_segment(source, health)
-        self.assertIn("status = await get_health_status()", health_source)
+        self.assertIn("status = await get_health_status(check_telegram=False)", health_source)
         self.assertIn('web.json_response(status, status=200 if status["status"] == "ok" else 503)', health_source)
         self.assertIn('status["status"] == "ok"', health_source)
+        health_check = next(
+            node for node in tree.body
+            if isinstance(node, ast.AsyncFunctionDef) and node.name == "get_health_status"
+        )
+        health_check_source = ast.get_source_segment(source, health_check)
+        self.assertIn("elif check_telegram:", health_check_source)
+        monitor = next(
+            node for node in tree.body
+            if isinstance(node, ast.AsyncFunctionDef) and node.name == "health_monitor_worker"
+        )
+        self.assertIn("status = await get_health_status()", ast.get_source_segment(source, monitor))
         for secret_name in ("BOT_TOKEN", "GROQ_API_KEY", "BACKUP_S3_SECRET_KEY"):
             self.assertNotIn(secret_name, health_source)
 
