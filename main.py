@@ -4994,6 +4994,7 @@ USER_BOT_COMMANDS = [
     BotCommand(command="edit", description="Изменить расписание"),
     BotCommand(command="queue", description="Статус обработки фото"),
     BotCommand(command="settings", description="Настройки уведомлений"),
+    BotCommand(command="timezone", description="Часовой пояс"),
     BotCommand(command="subscribe", description="Ссылка на календарь"),
     BotCommand(command="device", description="Выбрать устройство"),
     BotCommand(command="rotate_link", description="Заменить ссылку календаря"),
