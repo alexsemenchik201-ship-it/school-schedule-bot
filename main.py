@@ -1971,12 +1971,16 @@ async def cmd_stats(message: types.Message):
         started_users = (await cursor.fetchone())[0]
         cursor = await db.execute("SELECT COUNT(*) FROM users")
         calendar_users = (await cursor.fetchone())[0]
-        cursor = await db.execute("SELECT COUNT(DISTINCT user_id), COUNT(*) FROM schedules")
-        schedule_users, schedule_days = await cursor.fetchone()
+        cursor = await db.execute("SELECT COUNT(DISTINCT user_id), COUNT(*) FROM (SELECT user_id FROM schedules UNION SELECT user_id FROM work_shifts)")
+        schedule_users, _ = await cursor.fetchone()
+        cursor = await db.execute("SELECT COUNT(*) FROM schedules")
+        schedule_days = (await cursor.fetchone())[0]
         cursor = await db.execute("SELECT lessons_json FROM schedules")
         rows = await cursor.fetchall()
         total_events = sum(len(json.loads(row[0])) for row in rows)
-        cursor = await db.execute("SELECT MAX(updated_at) FROM schedules")
+        cursor = await db.execute("SELECT COUNT(*) FROM work_shifts")
+        total_events += (await cursor.fetchone())[0]
+        cursor = await db.execute("SELECT MAX(updated_at) FROM (SELECT updated_at FROM schedules UNION ALL SELECT updated_at FROM work_shifts)")
         last_update = (await cursor.fetchone())[0]
 
     text = (
@@ -2194,12 +2198,16 @@ async def cmd_stats_from_callback(callback: CallbackQuery):
         started_users = (await cursor.fetchone())[0]
         cursor = await db.execute("SELECT COUNT(*) FROM users")
         calendar_users = (await cursor.fetchone())[0]
-        cursor = await db.execute("SELECT COUNT(DISTINCT user_id), COUNT(*) FROM schedules")
-        schedule_users, schedule_days = await cursor.fetchone()
+        cursor = await db.execute("SELECT COUNT(DISTINCT user_id), COUNT(*) FROM (SELECT user_id FROM schedules UNION SELECT user_id FROM work_shifts)")
+        schedule_users, _ = await cursor.fetchone()
+        cursor = await db.execute("SELECT COUNT(*) FROM schedules")
+        schedule_days = (await cursor.fetchone())[0]
         cursor = await db.execute("SELECT lessons_json FROM schedules")
         rows = await cursor.fetchall()
         total_events = sum(len(json.loads(row[0])) for row in rows)
-        cursor = await db.execute("SELECT MAX(updated_at) FROM schedules")
+        cursor = await db.execute("SELECT COUNT(*) FROM work_shifts")
+        total_events += (await cursor.fetchone())[0]
+        cursor = await db.execute("SELECT MAX(updated_at) FROM (SELECT updated_at FROM schedules UNION ALL SELECT updated_at FROM work_shifts)")
         last_update = (await cursor.fetchone())[0]
     await callback.message.answer(
         "📊 <b>Статистика школьного бота</b>\n\n"
