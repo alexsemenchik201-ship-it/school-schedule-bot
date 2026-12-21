@@ -723,12 +723,13 @@ class RuntimeIntegrationTests(unittest.IsolatedAsyncioTestCase):
         from unittest.mock import AsyncMock
 
         request = SimpleNamespace()
-        with patch.object(app.bot, "get_me", AsyncMock(return_value=SimpleNamespace(id=9002275236))):
+        with patch.object(app.bot, "get_me", AsyncMock(return_value=SimpleNamespace(id=9002275236))) as get_me:
             response = await app.health(request)
         self.assertEqual(response.status, 200)
+        get_me.assert_not_awaited()
         self.assertEqual(
             response.text,
-            '{"database": "ok", "storage": "ok", "telegram": "ok", "polling": "ok", "status": "ok"}',
+            '{"database": "ok", "storage": "ok", "telegram": "not_checked", "polling": "ok", "status": "ok"}',
         )
 
     async def test_local_backup_round_trip_is_readable_and_does_not_touch_live_database(self):
