@@ -1302,16 +1302,6 @@ class RuntimeIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("latitude", columns)
         self.assertNotIn("longitude", columns)
 
-    async def test_timezone_coordinate_lookup_returns_valid_iana_zone(self):
-        with patch.object(app, "_timezone_finder", SimpleNamespace(
-            timezone_at=lambda **kwargs: "Europe/Warsaw"
-        )):
-            self.assertEqual(app.timezone_for_coordinates(52.2297, 21.0122), "Europe/Warsaw")
-        with patch.object(app, "_timezone_finder", SimpleNamespace(
-            timezone_at=lambda **kwargs: None
-        )):
-            self.assertIsNone(app.timezone_for_coordinates(0, 0))
-
     def test_timezone_aware_ics_uses_correct_winter_and_summer_offsets(self):
         lessons = [{"start": "08:30", "end": "09:10", "subject": "Математика", "teacher": "", "room": ""}]
         winter = app.create_ics(
@@ -1347,10 +1337,10 @@ class RuntimeIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("DTSTART:20260115T073000Z", calendar)
         self.assertNotIn("X-WR-TIMEZONE:", calendar)
 
-    async def test_timezone_location_handler_saves_only_timezone_then_offers_device_choice(self):
-        class FakeLocationMessage:
+    async def test_timezone_command_without_argument_explains_manual_optional_setting(self):
+        class FakeMessage:
             from_user = SimpleNamespace(id=71411)
-            location = SimpleNamespace(latitude=52.2297, longitude=21.0122)
+            text = "/timezone"
 
             def __init__(self):
                 self.answers = []
@@ -1358,49 +1348,12 @@ class RuntimeIntegrationTests(unittest.IsolatedAsyncioTestCase):
             async def answer(self, text, **kwargs):
                 self.answers.append((text, kwargs))
 
-        message = FakeLocationMessage()
-        with patch.object(app, "timezone_for_coordinates", return_value="Europe/Warsaw"):
-            await app.handle_timezone_location(message)
-        self.assertIsNone(await app.get_user_timezone(71411))
+        message = FakeMessage()
+        await app.cmd_timezone(message)
         self.assertEqual(len(message.answers), 1)
-        self.assertIn("Europe/Warsaw", message.answers[0][0])
-        async with app.database_connection() as db:
-            cursor = await db.execute(
-                "SELECT pending_timezone_name FROM user_settings WHERE user_id = ?", (71411,)
-            )
-            self.assertEqual((await cursor.fetchone())[0], "Europe/Warsaw")
-
-        class FakeCallbackMessage:
-            def __init__(self):
-                self.answers = []
-                self.edited = False
-
-            async def edit_reply_markup(self, **kwargs):
-                self.edited = True
-
-            async def answer(self, text, **kwargs):
-                self.answers.append(text)
-
-        class FakeCallback:
-            def __init__(self, user_id, data):
-                self.from_user = SimpleNamespace(id=user_id)
-                self.data = data
-                self.message = FakeCallbackMessage()
-                self.answers = []
-
-            async def answer(self, text, **kwargs):
-                self.answers.append(text)
-
-        forged = FakeCallback(71412, "timezone:confirm:71411")
-        await app.confirm_timezone_choice(forged)
-        self.assertIn("принадлежит другому", forged.answers[0])
+        self.assertIn("/timezone Europe/Warsaw", message.answers[0][0])
+        self.assertIn("Геопозиция не нужна", message.answers[0][0])
         self.assertIsNone(await app.get_user_timezone(71411))
-
-        valid = FakeCallback(71411, "timezone:confirm:71411")
-        await app.confirm_timezone_choice(valid)
-        self.assertEqual(await app.get_user_timezone(71411), "Europe/Warsaw")
-        self.assertTrue(valid.message.edited)
-        self.assertTrue(any("выбери устройство" in answer.lower() for answer in valid.message.answers))
 
 
 class CityAutocompleteTests(unittest.TestCase):
