@@ -6,6 +6,8 @@ Run with the bot stopped for --apply. This tool never changes the database in
 """
 import argparse
 import hashlib
+import hmac
+import json
 import os
 import re
 import sqlite3
@@ -16,6 +18,7 @@ from pathlib import Path
 DATABASE_PATH = Path(os.environ.get("DATABASE_PATH", "./data/schedules.db")).resolve()
 BACKUP_DIR = Path(os.environ.get("BACKUP_DIR", str(DATABASE_PATH.parent / "backups"))).resolve()
 APP_PREFIX = os.environ.get("BACKUP_S3_PREFIX", "school-schedule-bot").strip("/")
+ADMIN_USER_ID = os.environ.get("ADMIN_USER_ID", "").strip()
 
 
 def require_s3():
@@ -66,6 +69,114 @@ def snapshot_metrics(path):
             quoted = '"' + name.replace('"', '""') + '"'
             counts[name] = connection.execute(f"SELECT COUNT(*) FROM {quoted}").fetchone()[0]
         return counts
+    finally:
+        connection.close()
+
+
+
+def deletion_tombstone_digest(user_id):
+    raw_key = os.environ.get("DELETION_TOMBSTONE_KEY", "").strip()
+    try:
+        key = bytes.fromhex(raw_key)
+    except ValueError as exc:
+        raise RuntimeError("Deletion tombstone key is missing or invalid") from exc
+    if len(key) < 32:
+        raise RuntimeError("Deletion tombstone key must contain at least 32 random bytes")
+    return hmac.new(key, f"telegram-user:{int(user_id)}".encode("ascii"), hashlib.sha256).hexdigest()
+
+
+def fetch_deletion_tombstones():
+    """Read verified pseudonymous deletion markers; fail closed if the ledger is unavailable."""
+    if not APP_PREFIX:
+        raise RuntimeError("BACKUP_S3_PREFIX must be configured to read deletion markers")
+    deletion_tombstone_digest(0)  # Validate the persistent HMAC key even when the ledger is empty.
+    client, bucket = require_s3()
+    marker_prefix = f"{APP_PREFIX}/deletion-tombstones/"
+    paginator = client.get_paginator("list_objects_v2")
+    tombstones = {}
+    for page in paginator.paginate(Bucket=bucket, Prefix=marker_prefix):
+        for item in page.get("Contents", []):
+            key = item.get("Key", "")
+            marker_name = key[len(marker_prefix):] if key.startswith(marker_prefix) else ""
+            digest = marker_name[:-5] if marker_name.endswith(".json") else ""
+            if len(digest) != 64 or any(ch not in "0123456789abcdef" for ch in digest):
+                continue
+            response = client.get_object(Bucket=bucket, Key=key)
+            try:
+                marker = json.loads(response["Body"].read().decode("utf-8"))
+            finally:
+                response["Body"].close()
+            if not isinstance(marker, dict) or marker.get("version") != 1:
+                raise RuntimeError("Deletion marker format is invalid; refusing to restore")
+            try:
+                deleted_at = datetime.fromisoformat(marker["deleted_at"])
+            except (KeyError, TypeError, ValueError) as exc:
+                raise RuntimeError("Deletion marker timestamp is invalid; refusing to restore") from exc
+            if deleted_at.tzinfo is None:
+                raise RuntimeError("Deletion marker timestamp has no timezone; refusing to restore")
+            tombstones[digest] = deleted_at.astimezone(timezone.utc)
+    return tombstones
+
+
+def scrub_deleted_accounts(database_path, backup_created_at, tombstones):
+    """Remove only accounts deleted after this snapshot; preserve later re-registrations."""
+    if not tombstones:
+        return 0
+    connection = sqlite3.connect(str(database_path), timeout=20)
+    try:
+        table_columns = {}
+        for (table_name,) in connection.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'"
+        ).fetchall():
+            quoted = '"' + table_name.replace('"', '""') + '"'
+            columns = {
+                row[1] for row in connection.execute(f"PRAGMA table_info({quoted})").fetchall()
+            }
+            table_columns[table_name] = columns
+
+        candidate_ids = set()
+        for table_name, columns in table_columns.items():
+            quoted = '"' + table_name.replace('"', '""') + '"'
+            for column in ("user_id", "actor_id", "target_user_id"):
+                if column in columns:
+                    candidate_ids.update(
+                        int(row[0]) for row in connection.execute(
+                            f"SELECT DISTINCT {column} FROM {quoted} WHERE {column} IS NOT NULL"
+                        ).fetchall()
+                    )
+
+        deleted_ids = []
+        for user_id in candidate_ids:
+            digest = deletion_tombstone_digest(user_id)
+            deleted_at = tombstones.get(digest)
+            if deleted_at and deleted_at > backup_created_at:
+                deleted_ids.append(user_id)
+        if not deleted_ids:
+            return 0
+
+        preserve_owner_id = int(ADMIN_USER_ID) if ADMIN_USER_ID.isdigit() else None
+        connection.execute("BEGIN IMMEDIATE")
+        for user_id in deleted_ids:
+            for table_name, columns in table_columns.items():
+                quoted = '"' + table_name.replace('"', '""') + '"'
+                if "user_id" in columns and not (
+                    table_name == "admin_users" and user_id == preserve_owner_id
+                ):
+                    connection.execute(
+                        f"DELETE FROM {quoted} WHERE user_id = ?", (user_id,)
+                    )
+                if table_name == "admin_audit_log":
+                    audit_columns = columns & {"actor_id", "target_user_id"}
+                    if audit_columns == {"actor_id", "target_user_id"}:
+                        connection.execute(
+                            f"DELETE FROM {quoted} WHERE actor_id = ? OR target_user_id = ?",
+                            (user_id, user_id),
+                        )
+        connection.commit()
+        return len(deleted_ids)
+    except Exception:
+        connection.rollback()
+        raise
     finally:
         connection.close()
 
@@ -165,6 +276,31 @@ def apply_restore(staged_arg, confirmation):
         raise RuntimeError("Staged backup SHA-256 manifest is invalid")
     if sha256_file(staged) != expected_digest:
         raise RuntimeError("Staged backup SHA-256 mismatch; refusing to restore modified file")
+
+    # A stale snapshot must never reintroduce accounts deleted after it was created.
+    timestamp_prefix = "restore-stage-schedules-"
+    timestamp_suffix = ".sqlite3"
+    backup_stamp = staged.name[len(timestamp_prefix):-len(timestamp_suffix)]
+    if (
+        not staged.name.startswith(timestamp_prefix)
+        or not staged.name.endswith(timestamp_suffix)
+        or len(backup_stamp) != 16
+        or backup_stamp[8] != "T"
+        or not backup_stamp.replace("T", "").isdigit()
+    ):
+        raise RuntimeError("Could not determine staged backup creation time")
+    backup_created_at = datetime.strptime(
+        backup_stamp, "%Y%m%dT%H%M%SZ"
+    ).replace(tzinfo=timezone.utc)
+    tombstones = fetch_deletion_tombstones()
+    purged_accounts = scrub_deleted_accounts(staged, backup_created_at, tombstones)
+    if purged_accounts:
+        expected_digest = sha256_file(staged)
+        manifest_tmp = manifest.with_name(manifest.name + ".tmp")
+        manifest_tmp.write_text(expected_digest + "\\n", encoding="ascii")
+        os.chmod(manifest_tmp, 0o600)
+        os.replace(manifest_tmp, manifest)
+        print(f"Applied deletion markers to staged backup: accounts={purged_accounts}")
 
     # Validate the staged source before touching the current database.
     staged_metrics = snapshot_metrics(staged)
