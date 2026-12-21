@@ -254,6 +254,71 @@ class RuntimeIntegrationTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(ValueError, "weekdays"):
             await app.stage_week(71303, {saturday: lessons})
 
+    async def test_confirming_week_removes_legacy_saturday_and_preserves_history(self):
+        from unittest.mock import AsyncMock
+
+        user_id = 71304
+        monday = date(2026, 12, 14)
+        saturday = monday + app.timedelta(days=5)
+        weekday_lessons = [{"start": "08:30", "end": "09:10", "subject": "Математика", "teacher": "", "room": ""}]
+        saturday_lessons = [{"start": "09:20", "end": "10:00", "subject": "Старый субботний урок", "teacher": "", "room": ""}]
+        now = app.datetime.now(app.timezone.utc).isoformat()
+        await app.get_feed_token(user_id)
+        async with app.database_connection() as db:
+            await db.execute(
+                "INSERT INTO pending_schedules (user_id, schedule_date, lessons_json, created_at) VALUES (?, ?, ?, ?)",
+                (user_id, monday.isoformat(), app.json.dumps(weekday_lessons, ensure_ascii=False), now),
+            )
+            await db.execute(
+                "INSERT INTO schedules (user_id, schedule_date, lessons_json, updated_at) VALUES (?, ?, ?, ?)",
+                (user_id, saturday.isoformat(), app.json.dumps(saturday_lessons, ensure_ascii=False), now),
+            )
+            await db.commit()
+
+        class FakeCallbackMessage:
+            def __init__(self):
+                self.answers = []
+                self.edited = False
+
+            async def edit_reply_markup(self, **kwargs):
+                self.edited = True
+
+            async def answer(self, text, **kwargs):
+                self.answers.append(text)
+
+        class FakeCallback:
+            data = f"confirmweek:{monday.isoformat()}"
+            from_user = SimpleNamespace(id=user_id)
+
+            def __init__(self):
+                self.message = FakeCallbackMessage()
+                self.answers = []
+
+            async def answer(self, text, **kwargs):
+                self.answers.append(text)
+
+        callback = FakeCallback()
+        with patch.object(app, "notify_schedule_change", AsyncMock()) as notify:
+            await app.confirm_week(callback)
+
+        self.assertTrue(callback.message.edited)
+        self.assertIn("субботы", callback.message.answers[0].lower())
+        self.assertEqual(await self._scalar(
+            "SELECT COUNT(*) FROM schedules WHERE user_id = ? AND schedule_date = ?",
+            (user_id, saturday.isoformat()),
+        ), 0)
+        saved_weekday = await self._scalar(
+            "SELECT COUNT(*) FROM schedules WHERE user_id = ? AND schedule_date = ?",
+            (user_id, monday.isoformat()),
+        )
+        self.assertEqual(saved_weekday, 1)
+        history = await self._scalar(
+            "SELECT COUNT(*) FROM schedule_history WHERE user_id = ? AND schedule_date = ?",
+            (user_id, saturday.isoformat()),
+        )
+        self.assertEqual(history, 1)
+        notify.assert_awaited_once()
+
     async def test_staging_new_week_replaces_only_same_users_old_pending_drafts(self):
         week_start = date(2026, 12, 14)
         old_lessons = [{"start": "08:30", "end": "09:10", "subject": "Старый черновик", "teacher": "", "room": ""}]
