@@ -264,6 +264,19 @@ def parse_schedule(text: str):
     return schedule_date, lessons
 
 
+def expand_weekday_template(start: date, end: date, template: dict):
+    """Expand a weekday lesson template over a date range, never creating weekend events."""
+    generated = {}
+    current = start
+    while current <= end:
+        weekday = current.weekday()
+        key = str(weekday)
+        if weekday < 5 and key in template:
+            generated[current.isoformat()] = template[key]
+        current += timedelta(days=1)
+    return generated
+
+
 def parse_week_schedule(text: str):
     """Parse weekly school timetable; import weekdays only and ignore weekends."""
     header = re.search(r"Неделя:\s*(\d{1,2})\.(\d{1,2})\s*[—–-]\s*(\d{1,2})\.(\d{1,2})\.(\d{4})", text, re.IGNORECASE)
@@ -4172,11 +4185,7 @@ async def receive_period_date_answer(message: types.Message) -> bool:
             await message.answer("Проверь диапазон: конечная дата должна быть позже начальной, максимум 180 дней (подходит для учебного семестра).")
             return True
     template = json.loads(raw)
-    generated, current = {}, start
-    while current <= end:
-        if current.weekday() < 5 and str(current.weekday()) in template:
-            generated[current.isoformat()] = template[str(current.weekday())]
-        current += timedelta(days=1)
+    generated = expand_weekday_template(start, end, template)
     if not generated:
         await message.answer("В этом периоде нет дней из распознанного расписания.")
         return True
