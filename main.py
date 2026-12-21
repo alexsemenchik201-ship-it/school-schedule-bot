@@ -1582,6 +1582,12 @@ async def cmd_timezone(message: types.Message):
             parse_mode=ParseMode.HTML,
             reply_markup=main_menu_reply_keyboard(),
         )
+        if not await get_user_device(message.from_user.id):
+            await message.answer(
+                "📱 <b>Теперь выбери устройство для календаря:</b>",
+                parse_mode=ParseMode.HTML,
+                reply_markup=device_choice_keyboard(message.from_user.id),
+            )
         return
     await message.answer(
         "🌍 Отправь геопозицию кнопкой ниже, чтобы определить часовой пояс автоматически.\n"
