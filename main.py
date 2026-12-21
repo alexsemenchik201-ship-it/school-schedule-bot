@@ -1169,7 +1169,12 @@ async def database_backup_worker():
 
 async def get_health_status(check_telegram: bool = True):
     """Check local dependencies and, when requested, Telegram API connectivity."""
-    status = {"database": "ok", "storage": "ok", "telegram": "ok", "polling": "ok"}
+    status = {
+        "database": "ok",
+        "storage": "ok",
+        "telegram": "ok" if check_telegram else "not_checked",
+        "polling": "ok",
+    }
     try:
         async with database_connection(timeout=5) as db:
             await db.execute("SELECT 1")
@@ -1196,9 +1201,10 @@ async def get_health_status(check_telegram: bool = True):
             logger.exception("Health check failed: Telegram API is unavailable")
             status["telegram"] = "unavailable"
 
-    status["status"] = "ok" if all(
-        status[key] == "ok" for key in ("database", "storage", "telegram", "polling")
-    ) else "unhealthy"
+    required_checks = ("database", "storage", "polling")
+    if check_telegram:
+        required_checks += ("telegram",)
+    status["status"] = "ok" if all(status[key] == "ok" for key in required_checks) else "unhealthy"
     return status
 
 
