@@ -219,7 +219,7 @@ class ICalendarTests(unittest.TestCase):
             "2026-12-13T10:00:00+00:00",
         )]
         feed = create_ics(schedules).decode("utf-8")
-        self.assertIn("UID:school-2026-12-14-0@helpingrasp", feed)
+        self.assertIn("UID:school-2026-12-14-083000-0@helpingrasp", feed)
         self.assertIn("DTSTAMP:20261213T100000Z", feed)
         self.assertIn("LAST-MODIFIED:20261213T100000Z", feed)
         self.assertIn("SEQUENCE:", feed)
@@ -241,6 +241,31 @@ class ICalendarTests(unittest.TestCase):
             next(line for line in old.splitlines() if line.startswith("LAST-MODIFIED:")),
             next(line for line in new.splitlines() if line.startswith("LAST-MODIFIED:")),
         )
+
+    def test_inserting_earlier_lesson_does_not_change_existing_event_uid(self):
+        old_lessons = [
+            {"start": "09:10", "end": "09:50", "subject": "Математика", "teacher": "", "room": ""},
+            {"start": "10:00", "end": "10:40", "subject": "Физика", "teacher": "", "room": ""},
+        ]
+        new_lessons = [
+            {"start": "08:00", "end": "08:40", "subject": "История", "teacher": "", "room": ""},
+            *old_lessons,
+        ]
+        old_feed = create_ics([("2026-12-14", old_lessons, "2026-12-13T10:00:00+00:00")]).decode()
+        new_feed = create_ics([("2026-12-14", new_lessons, "2026-12-13T11:00:00+00:00")]).decode()
+        for start in ("091000", "100000"):
+            uid = f"UID:school-2026-12-14-{start}-0@helpingrasp"
+            self.assertIn(uid, old_feed)
+            self.assertIn(uid, new_feed)
+
+    def test_duplicate_start_times_receive_distinct_uids(self):
+        lessons = [
+            {"start": "08:30", "end": "09:10", "subject": "Математика", "teacher": "", "room": ""},
+            {"start": "08:30", "end": "09:10", "subject": "Физика", "teacher": "", "room": ""},
+        ]
+        feed = create_ics([("2026-12-14", lessons, "2026-12-13T10:00:00+00:00")]).decode()
+        self.assertIn("UID:school-2026-12-14-083000-0@helpingrasp", feed)
+        self.assertIn("UID:school-2026-12-14-083000-1@helpingrasp", feed)
 
     def test_legacy_two_field_schedule_input_remains_supported(self):
         feed = create_ics([(
