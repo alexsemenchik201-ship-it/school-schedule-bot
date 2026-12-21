@@ -3560,8 +3560,6 @@ async def process_recognized_photo_batch(message: types.Message, photos: list, c
                 await ask_next_field_clarification(message.from_user.id, clarification_id, status)
                 return
         raw_days = data.get("days") if isinstance(data.get("days"), list) else []
-        weekday_map = {"пн": 0, "понедельник": 0, "вт": 1, "вторник": 1,
-                       "ср": 2, "среда": 2, "чт": 3, "четверг": 3, "пт": 4, "пятница": 4}
         has_dates = any(str(x.get("date", "")).strip() for x in raw_days if isinstance(x, dict))
         if raw_days and not has_dates and (data.get("uncertain_fields") or []):
             await release_photo_quota(request_id) if request_id else None
