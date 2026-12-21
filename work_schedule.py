@@ -24,8 +24,11 @@ def validate_work_schedule(data: object) -> tuple[list[dict], list[str]]:
             errors.append(str(issue).strip()[:180])
     employees: list[dict] = []
     seen_names: set[str] = set()
+    if len(data["employees"]) > _MAX_EMPLOYEES:
+        errors.append(f"В таблице больше {_MAX_EMPLOYEES} сотрудников. Отправь фото частями.")
     for raw_employee in data["employees"][:_MAX_EMPLOYEES]:
         if not isinstance(raw_employee, dict):
+            errors.append("Одна из строк сотрудников распознана некорректно.")
             continue
         name = " ".join(str(raw_employee.get("name", "")).split())[:100]
         if not name:
@@ -41,6 +44,8 @@ def validate_work_schedule(data: object) -> tuple[list[dict], list[str]]:
             errors.append(f"Не удалось прочитать смены сотрудника «{name}».")
             continue
         shifts: list[dict] = []
+        if len(raw_shifts) > _MAX_SHIFTS_PER_EMPLOYEE:
+            errors.append(f"У сотрудника «{name}» слишком много смен в одной таблице. Отправь фото частями.")
         for raw_shift in raw_shifts[:_MAX_SHIFTS_PER_EMPLOYEE]:
             if not isinstance(raw_shift, dict):
                 continue
