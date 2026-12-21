@@ -1,6 +1,7 @@
 import asyncio
 import html
 from city_catalog import CITY_CATALOG
+from work_schedule import validate_work_schedule, build_work_ics_events
 import difflib
 import unicodedata
 from contextlib import asynccontextmanager
@@ -379,6 +380,7 @@ def create_ics(
     schedules,
     timezone_name: str | None = None,
     timezone_updated_at: str | None = None,
+    work_shifts: list[dict] | None = None,
 ) -> bytes:
     """Build an RFC 5545 feed; timezone-aware feeds encode each user's local wall time as UTC."""
     try:
@@ -463,6 +465,7 @@ def create_ics(
                 "END:VEVENT",
             ])
 
+    lines.extend(build_work_ics_events(work_shifts or [], timezone_name, fallback_stamp))
     lines.append("END:VCALENDAR")
     return ("\r\n".join(fold_ics_line(line) for line in lines) + "\r\n").encode("utf-8")
 
@@ -569,6 +572,33 @@ async def init_db():
                 user_id INTEGER PRIMARY KEY,
                 feed_token TEXT NOT NULL UNIQUE,
                 created_at TEXT NOT NULL
+            )
+        """)
+        await db.execute("""
+            CREATE TABLE IF NOT EXISTS work_shifts (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER NOT NULL,
+                shift_date TEXT NOT NULL,
+                employee_name TEXT NOT NULL,
+                start_time TEXT NOT NULL,
+                end_time TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                UNIQUE(user_id, shift_date, employee_name, start_time)
+            )
+        """)
+        await db.execute("CREATE INDEX IF NOT EXISTS idx_work_shifts_user_date ON work_shifts(user_id, shift_date)")
+        await db.execute("""
+            CREATE TABLE IF NOT EXISTS work_mode_sessions (
+                user_id INTEGER PRIMARY KEY,
+                expires_at TEXT NOT NULL
+            )
+        """)
+        await db.execute("""
+            CREATE TABLE IF NOT EXISTS pending_work_imports (
+                token TEXT PRIMARY KEY,
+                user_id INTEGER NOT NULL,
+                employees_json TEXT NOT NULL,
+                expires_at TEXT NOT NULL
             )
         """)
         await db.execute("""
@@ -922,7 +952,16 @@ async def calendar_feed(request: web.Request):
         raise web.HTTPNotFound(text="Calendar feed not found")
 
     schedules = await get_user_schedules(row[0])
-    body = create_ics(schedules, timezone_name=row[1], timezone_updated_at=row[2])
+    async with database_connection() as db:
+        cursor = await db.execute(
+            "SELECT shift_date, employee_name, start_time, end_time FROM work_shifts WHERE user_id = ? ORDER BY shift_date, start_time",
+            (row[0],),
+        )
+        work_shifts = [
+            {"shift_date": x[0], "employee_name": x[1], "start_time": x[2], "end_time": x[3]}
+            for x in await cursor.fetchall()
+        ]
+    body = create_ics(schedules, timezone_name=row[1], timezone_updated_at=row[2], work_shifts=work_shifts)
     return web.Response(
         body=body,
         content_type="text/calendar",
@@ -2963,6 +3002,8 @@ async def cleanup_old_data():
         await db.execute("DELETE FROM support_sessions WHERE started_at < ?", (support_session_cutoff,))
         await db.execute("DELETE FROM free_photo_retries WHERE expires_at < ?", (now,))
         await db.execute("DELETE FROM photo_archive WHERE expires_at < ?", (now,))
+        await db.execute("DELETE FROM work_mode_sessions WHERE expires_at < ?", (now,))
+        await db.execute("DELETE FROM pending_work_imports WHERE expires_at < ?", (now,))
         await db.commit()
 
 
@@ -4523,6 +4564,7 @@ def main_menu_reply_keyboard():
 def dashboard_keyboard():
     return InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text="📚 Моё расписание", callback_data="cabinet:view")],
+        [InlineKeyboardButton(text="🕒 Добавить рабочий график", callback_data="work:start")],
         [InlineKeyboardButton(text="✏️ Редактировать расписание", callback_data="cabinet:edit")],
         [InlineKeyboardButton(text="🕘 История и восстановление", callback_data="cabinet:history")],
         [InlineKeyboardButton(text="⚙️ Настройки", callback_data="cabinet:settings")],
