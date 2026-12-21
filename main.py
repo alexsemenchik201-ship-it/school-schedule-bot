@@ -717,6 +717,13 @@ async def init_db():
             )
         """)
         await db.execute("""
+            CREATE TABLE IF NOT EXISTS support_reply_sessions (
+                admin_id INTEGER PRIMARY KEY,
+                user_id INTEGER NOT NULL,
+                started_at TEXT NOT NULL
+            )
+        """)
+        await db.execute("""
             CREATE TABLE IF NOT EXISTS photo_archive (
                 request_id TEXT PRIMARY KEY,
                 user_id INTEGER NOT NULL,
@@ -1357,6 +1364,17 @@ async def get_user_device(user_id: int):
     return row[0] if row and row[0] in {"iphone", "android"} else None
 
 
+def beta_notice_text():
+    return (
+        "🧪 <b>Бот работает в бета-версии</b>\n\n"
+        "Сервис активно разрабатывается и тестируется. Некоторые функции могут работать "
+        "нестабильно, а распознавание расписания или обновление календаря иногда могут "
+        "ошибаться. Пожалуйста, проверяй уроки перед подтверждением и сверяй важные "
+        "изменения с расписанием школы.\n\n"
+        "Если заметишь ошибку или что-то не сработает, напиши через /support — "
+        "это поможет нам улучшить бота. Спасибо, что участвуешь в тестировании! 💙"
+    )
+
 def device_calendar_instructions(device: str):
     if device == "android":
         return (
@@ -1517,6 +1535,7 @@ async def continue_start_flow(message, user_id: int):
     if already_seen:
         await message.answer(
             "С возвращением! 😊\n\n"
+            "🧪 Напоминание: бот пока работает в бета-версии. Подробности — /beta.\n\n"
             "Пришли новое расписание, чтобы добавить его в календарь.\n"
             "/subscribe — получить свою постоянную ссылку на календарь.\n"
             "/help — посмотреть инструкцию.",
@@ -1525,6 +1544,7 @@ async def continue_start_flow(message, user_id: int):
         return
 
     await message.answer(
+        beta_notice_text() + "\n\n"
         "👋 <b>Добро пожаловать в школьный календарь!</b>\n\n"
         "Я помогу добавить расписание в календарь на iPhone или Android. "
         "У каждого пользователя свой отдельный календарь и постоянная ссылка.\n\n"
@@ -1766,6 +1786,26 @@ async def save_device_choice(callback: CallbackQuery):
             + device_calendar_instructions(device)
             + "\n\nКоманда /subscribe покажет персональную ссылку, а /help — полную инструкцию. "
             "Если поменяешь телефон, используй /device.",
+            parse_mode=ParseMode.HTML,
+            reply_markup=main_menu_reply_keyboard(),
+        )
+
+
+@dp.message(Command("beta"))
+async def cmd_beta(message: types.Message):
+    await message.answer(
+        beta_notice_text(),
+        parse_mode=ParseMode.HTML,
+        reply_markup=main_menu_reply_keyboard(),
+    )
+
+
+@dp.callback_query(F.data == "beta:info")
+async def beta_info_callback(callback: CallbackQuery):
+    await callback.answer()
+    if callback.message:
+        await callback.message.answer(
+            beta_notice_text(),
             parse_mode=ParseMode.HTML,
             reply_markup=main_menu_reply_keyboard(),
         )
@@ -4069,6 +4109,37 @@ async def cancel_period_import(callback: CallbackQuery):
 
 @dp.message(F.text, ~F.text.startswith("/"))
 async def handle_schedule(message: types.Message):
+    # A support team member can reply directly after pressing the button on a forwarded request.
+    async with database_connection() as db:
+        cursor = await db.execute(
+            "SELECT user_id FROM support_reply_sessions WHERE admin_id = ?",
+            (message.from_user.id,),
+        )
+        reply_session = await cursor.fetchone()
+    if reply_session:
+        target_user_id = int(reply_session[0])
+        if not await admin_has_access(message.from_user.id, ("owner", "admin", "moderator")):
+            async with database_connection() as db:
+                await db.execute("DELETE FROM support_reply_sessions WHERE admin_id = ?", (message.from_user.id,))
+                await db.commit()
+            await message.answer("У тебя больше нет доступа к ответам поддержки.")
+            return
+        try:
+            await bot.send_message(
+                target_user_id,
+                "💬 <b>Ответ поддержки:</b>\n" + html.escape(message.text[:3500]),
+                parse_mode=ParseMode.HTML,
+            )
+            await write_admin_audit(message.from_user.id, "support_reply_sent", target_user_id, "quick_reply")
+            await message.answer("✅ Ответ отправлен пользователю.")
+        except Exception as exc:
+            logger.warning("Support reply delivery failed (error_type=%s)", type(exc).__name__)
+            await message.answer("Не удалось доставить ответ. Проверь, не заблокировал ли пользователь бота.")
+        finally:
+            async with database_connection() as db:
+                await db.execute("DELETE FROM support_reply_sessions WHERE admin_id = ?", (message.from_user.id,))
+                await db.commit()
+        return
     if await try_receive_field_clarification(message):
         return
     if await receive_period_date_answer(message):
@@ -4093,6 +4164,12 @@ async def handle_schedule(message: types.Message):
                         f"Username: @{html.escape(user.username or 'нет')}\n\n"
                         f"{html.escape(message.text[:3500])}",
                         parse_mode=ParseMode.HTML,
+                        reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
+                            InlineKeyboardButton(
+                                text="↩️ Ответить пользователю",
+                                callback_data=f"supportreply:{user.id}",
+                            )
+                        ]]),
                     )
                     delivered += 1
                 except Exception as exc:
@@ -4397,6 +4474,7 @@ def dashboard_keyboard():
         [InlineKeyboardButton(text="🕘 История и восстановление", callback_data="cabinet:history")],
         [InlineKeyboardButton(text="⚙️ Настройки", callback_data="cabinet:settings")],
         [InlineKeyboardButton(text="👤 Личный кабинет", callback_data="cabinet:open")],
+        [InlineKeyboardButton(text="🧪 О бета-версии", callback_data="beta:info")],
     ])
 
 
@@ -4421,7 +4499,7 @@ async def show_main_menu(message: types.Message):
     await message.answer(
         "🏠 <b>Главное меню</b>\n\n"
         "Отправь фото или текст расписания, чтобы добавить уроки в календарь.\n\n"
-        "Выбери нужный раздел:",
+        "Выбери нужный раздел:\n\n🧪 Бета-версия: возможны ошибки. Подробности — /beta.",
         parse_mode=ParseMode.HTML,
         reply_markup=main_menu_reply_keyboard(),
     )
@@ -4785,6 +4863,8 @@ async def cmd_cancel(message: types.Message):
     async with database_connection() as db:
         cursor = await db.execute("DELETE FROM support_sessions WHERE user_id = ?", (message.from_user.id,))
         support_was_active = cursor.rowcount > 0
+        reply_cursor = await db.execute("DELETE FROM support_reply_sessions WHERE admin_id = ?", (message.from_user.id,))
+        reply_was_active = reply_cursor.rowcount > 0
         city_cursor = await db.execute(
             "UPDATE user_cities SET prompt_pending = 0, suggestions_json = '[]', updated_at = ? "
             "WHERE user_id = ? AND prompt_pending = 1",
@@ -4794,6 +4874,8 @@ async def cmd_cancel(message: types.Message):
         await db.commit()
     if support_was_active:
         await message.answer("Режим обращения в поддержку закрыт.")
+    elif reply_was_active:
+        await message.answer("Ответ пользователю отменён.")
     elif city_was_active:
         await message.answer("Выбор города отменён.")
     else:
@@ -4820,6 +4902,32 @@ async def cmd_support(message: types.Message):
         )
         await db.commit()
     await message.answer("🆘 Напиши одним сообщением, что случилось. Я передам его администратору. Для выхода отправь /cancel.")
+
+
+@dp.callback_query(F.data.startswith("supportreply:"))
+async def start_quick_support_reply(callback: CallbackQuery):
+    if not await admin_has_access(callback.from_user.id, ("owner", "admin", "moderator")):
+        await callback.answer("Нет доступа к поддержке.", show_alert=True)
+        return
+    try:
+        target_user_id = int(callback.data.split(":", 1)[1])
+    except (ValueError, IndexError):
+        await callback.answer("Некорректное обращение.", show_alert=True)
+        return
+    async with database_connection() as db:
+        await db.execute(
+            "INSERT INTO support_reply_sessions (admin_id, user_id, started_at) VALUES (?, ?, ?) "
+            "ON CONFLICT(admin_id) DO UPDATE SET user_id=excluded.user_id, started_at=excluded.started_at",
+            (callback.from_user.id, target_user_id, datetime.now(timezone.utc).isoformat()),
+        )
+        await db.commit()
+    await callback.answer("Режим ответа включён.")
+    if callback.message:
+        await callback.message.answer(
+            f"✍️ Напиши ответ пользователю <code>{target_user_id}</code> одним сообщением. "
+            "Для отмены отправь /cancel.",
+            parse_mode=ParseMode.HTML,
+        )
 
 
 @dp.message(Command("reply"))
