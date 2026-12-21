@@ -4784,9 +4784,18 @@ async def toggle_settings_callback(callback: CallbackQuery):
 async def cmd_cancel(message: types.Message):
     async with database_connection() as db:
         cursor = await db.execute("DELETE FROM support_sessions WHERE user_id = ?", (message.from_user.id,))
+        support_was_active = cursor.rowcount > 0
+        city_cursor = await db.execute(
+            "UPDATE user_cities SET prompt_pending = 0, suggestions_json = '[]', updated_at = ? "
+            "WHERE user_id = ? AND prompt_pending = 1",
+            (datetime.now(timezone.utc).isoformat(), message.from_user.id),
+        )
+        city_was_active = city_cursor.rowcount > 0
         await db.commit()
-    if cursor.rowcount:
+    if support_was_active:
         await message.answer("Режим обращения в поддержку закрыт.")
+    elif city_was_active:
+        await message.answer("Выбор города отменён.")
     else:
         await message.answer("Нет активного режима, который нужно закрыть.")
 
@@ -4797,6 +4806,13 @@ async def cmd_support(message: types.Message):
         await message.answer("Поддержка пока не подключена. Владелец должен проверить настройку ADMIN_USER_ID в Railway.")
         return
     async with database_connection() as db:
+        # A new command must take precedence over any unfinished conversational flow.
+        # Otherwise a stale city prompt can consume the user's support message.
+        await db.execute(
+            "UPDATE user_cities SET prompt_pending = 0, suggestions_json = '[]', updated_at = ? "
+            "WHERE user_id = ? AND prompt_pending = 1",
+            (datetime.now(timezone.utc).isoformat(), message.from_user.id),
+        )
         await db.execute(
             "INSERT INTO support_sessions (user_id, started_at) VALUES (?, ?) "
             "ON CONFLICT(user_id) DO UPDATE SET started_at=excluded.started_at",
