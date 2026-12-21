@@ -2919,7 +2919,7 @@ def validate_recognized_days(data: dict):
         except (ValueError, TypeError):
             missing.append("Не удалось определить точную дату расписания.")
             continue
-        if day_date.weekday() > 5:
+        if day_date.weekday() >= 5:
             continue
         weekday_raw = str(item.get("weekday", "") or "").strip().casefold()
         weekday_map = {
@@ -2928,7 +2928,6 @@ def validate_recognized_days(data: dict):
             "ср": 2, "среда": 2,
             "чт": 3, "четверг": 3,
             "пт": 4, "пятница": 4,
-            "сб": 5, "суббота": 5,
         }
         if weekday_raw:
             if weekday_raw not in weekday_map:
