@@ -4220,7 +4220,7 @@ async def handle_schedule(message: types.Message):
                         reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
                             InlineKeyboardButton(
                                 text="↩️ Ответить пользователю",
-                                callback_data=f"supportreply:{ticket_id}",
+                                callback_data=f"supportticketreply:{ticket_id}",
                             )
                         ]]),
                     )
@@ -5024,7 +5024,7 @@ async def cmd_support(message: types.Message):
     await message.answer("🆘 Напиши одним сообщением, что случилось. Я передам его администратору. Для выхода отправь /cancel.")
 
 
-@dp.callback_query(F.data.startswith("supportreply:"))
+@dp.callback_query(F.data.startswith("supportticketreply:"))
 async def start_quick_support_reply(callback: CallbackQuery):
     if not await admin_has_access(callback.from_user.id, ("owner", "admin", "moderator")):
         await callback.answer("Нет доступа к поддержке.", show_alert=True)
