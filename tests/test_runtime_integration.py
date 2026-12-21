@@ -846,8 +846,30 @@ class RuntimeIntegrationTests(unittest.IsolatedAsyncioTestCase):
         request_id = "active-ocr-delete-test"
         token = "delete-confirmation-test-token"
         await app.get_feed_token(user_id)
+        await app.save_schedule(
+            user_id,
+            date(2026, 12, 22),
+            [{"start": "08:30", "end": "09:10", "subject": "Delete-Test", "teacher": "", "room": ""}],
+        )
+        other_user_id = user_id + 1
+        await app.get_feed_token(other_user_id)
+        await app.save_schedule(
+            other_user_id,
+            date(2026, 12, 22),
+            [{"start": "09:20", "end": "10:00", "subject": "Keep-Test", "teacher": "", "room": ""}],
+        )
         async with app.database_connection() as db:
             now = datetime.now(timezone.utc).isoformat()
+            await db.execute(
+                "INSERT INTO calendar_link_rotations(user_id, token, created_at) VALUES (?, ?, ?)",
+                (user_id, "rotation-token", now),
+            )
+            await db.execute(
+                """INSERT INTO photo_archive
+                   (request_id, user_id, photo_file_ids_json, photo_file_sizes_json, caption, created_at, expires_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                ("delete-archive-test", user_id, '["archive-photo"]', "[1024]", "caption", now, now),
+            )
             await db.execute(
                 "INSERT INTO delete_confirmations(user_id, token, created_at) VALUES (?, ?, ?)",
                 (user_id, token, now),
@@ -904,6 +926,11 @@ class RuntimeIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await self._scalar("SELECT COUNT(*) FROM users WHERE user_id = ?", (user_id,)), 0)
         self.assertEqual(await self._scalar("SELECT COUNT(*) FROM photo_queue WHERE user_id = ?", (user_id,)), 0)
         self.assertEqual(await self._scalar("SELECT COUNT(*) FROM photo_usage WHERE user_id = ?", (user_id,)), 0)
+        self.assertEqual(await self._scalar("SELECT COUNT(*) FROM schedules WHERE user_id = ?", (user_id,)), 0)
+        self.assertEqual(await self._scalar("SELECT COUNT(*) FROM photo_archive WHERE user_id = ?", (user_id,)), 0)
+        self.assertEqual(await self._scalar("SELECT COUNT(*) FROM calendar_link_rotations WHERE user_id = ?", (user_id,)), 0)
+        self.assertEqual(await self._scalar("SELECT COUNT(*) FROM users WHERE user_id = ?", (other_user_id,)), 1)
+        self.assertEqual(await self._scalar("SELECT COUNT(*) FROM schedules WHERE user_id = ?", (other_user_id,)), 1)
         self.assertNotIn(user_id, app._deleting_users)
         self.assertIn("Данные удалены.", callback.answers)
 
