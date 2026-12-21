@@ -1403,5 +1403,82 @@ class RuntimeIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(any("выбери устройство" in answer.lower() for answer in valid.message.answers))
 
 
+class CityAutocompleteTests(unittest.TestCase):
+    def test_prefix_match_places_expected_city_first(self):
+        self.assertEqual(app.city_suggestions("Екате")[0], "Екатеринбург")
+
+    def test_case_and_yo_variants_are_normalized(self):
+        self.assertEqual(app.city_suggestions("ЕКАТЕ")[0], "Екатеринбург")
+        self.assertIn("Артемовск", app.city_suggestions("Артёмовск"))
+
+    def test_minor_typo_uses_fuzzy_match(self):
+        self.assertIn("Екатеринбург", app.city_suggestions("Екатеринбуг"))
+
+    def test_qualified_city_names_remain_distinct(self):
+        matches = app.city_suggestions("Артёмовск")
+        self.assertIn("Артемовск", matches)
+        self.assertIn("Артёмовск (Донецкая Народная Республика)", matches)
+
+    def test_catalog_is_deduplicated_and_suggestions_are_bounded(self):
+        normalized = [app.normalize_city_name(city) for city in app.CITY_CATALOG]
+        self.assertEqual(len(normalized), len(set(normalized)))
+        self.assertLessEqual(len(app.city_suggestions("А")), 5)
+        self.assertGreater(len(app.CITY_CATALOG), 500)
+
+
+class CityProfilePersistenceTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.temp = tempfile.TemporaryDirectory(prefix="city-profile-tests-")
+        self.original_database_path = app.DATABASE_PATH
+        app.DATABASE_PATH = str(Path(self.temp.name) / "city-tests.sqlite3")
+        await app.init_db()
+
+    async def asyncTearDown(self):
+        app.DATABASE_PATH = self.original_database_path
+        self.temp.cleanup()
+
+    async def test_city_statistics_show_aggregates_not_user_identifiers(self):
+        async with app.database_connection() as db:
+            for user_id in (10101, 10102, 10103):
+                await db.execute(
+                    "INSERT INTO onboarding (user_id, completed_at) VALUES (?, ?)",
+                    (user_id, "2026-12-21T00:00:00+00:00"),
+                )
+            await db.executemany(
+                "INSERT INTO user_cities (user_id, city, prompt_pending, suggestions_json, updated_at) "
+                "VALUES (?, ?, 0, '[]', ?)",
+                [
+                    (10101, "Екатеринбург", "2026-12-21T00:00:00+00:00"),
+                    (10102, "Екатеринбург", "2026-12-21T00:00:00+00:00"),
+                    (10103, None, "2026-12-21T00:00:00+00:00"),
+                ],
+            )
+            await db.commit()
+
+        message = FakeMessage(999)
+        await app.send_city_statistics(message)
+        report = "\n".join(message.answers)
+        self.assertIn("Екатеринбург — <b>2</b>", report)
+        self.assertIn("Не указали город: <b>1</b>", report)
+        self.assertNotIn("10101", report)
+        self.assertNotIn("10102", report)
+        self.assertNotIn("10103", report)
+
+    async def test_start_creates_optional_city_prompt_before_completing_onboarding(self):
+        message = FakeMessage(20202)
+        await app.continue_start_flow(message, 20202)
+        self.assertTrue(message.answers)
+        self.assertIn("Из какого ты города", message.answers[0])
+        async with app.database_connection() as db:
+            city_row = await (await db.execute(
+                "SELECT city, prompt_pending FROM user_cities WHERE user_id = ?", (20202,)
+            )).fetchone()
+            onboarding_row = await (await db.execute(
+                "SELECT 1 FROM onboarding WHERE user_id = ?", (20202,)
+            )).fetchone()
+        self.assertEqual(city_row, (None, 1))
+        self.assertIsNone(onboarding_row)
+
+
 if __name__ == "__main__":
     unittest.main()

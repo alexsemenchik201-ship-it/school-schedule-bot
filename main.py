@@ -1,5 +1,8 @@
 import asyncio
 import html
+from city_catalog import CITY_CATALOG
+import difflib
+import unicodedata
 from contextlib import asynccontextmanager
 import io
 import base64
@@ -592,6 +595,15 @@ async def init_db():
             CREATE TABLE IF NOT EXISTS onboarding (
                 user_id INTEGER PRIMARY KEY,
                 completed_at TEXT NOT NULL
+            )
+        """)
+        await db.execute("""
+            CREATE TABLE IF NOT EXISTS user_cities (
+                user_id INTEGER PRIMARY KEY,
+                city TEXT,
+                prompt_pending INTEGER NOT NULL DEFAULT 0,
+                suggestions_json TEXT NOT NULL DEFAULT '[]',
+                updated_at TEXT NOT NULL
             )
         """)
         await db.execute("""
@@ -1412,20 +1424,119 @@ def subscription_keyboard(url: str):
 async def handle_main_menu_button(message: types.Message):
     await show_main_menu(message)
 
-@dp.message(CommandStart())
-async def cmd_start(message: types.Message):
-    user_id = message.from_user.id
+async def city_prompt_keyboard(user_id: int, has_city: bool = False):
+    label = "Отмена" if has_city else "Пропустить"
+    action = "cancel" if has_city else "skip"
+    return InlineKeyboardMarkup(inline_keyboard=[[
+        InlineKeyboardButton(text=label, callback_data=f"city:{action}:{user_id}")
+    ]])
+
+
+async def ask_for_city(message, user_id: int, current_city: str | None = None):
+    intro = (
+        "🏙 <b>Из какого ты города?</b>\n\n"
+        "Город нужен только для общей статистики. Администраторам будут видны "
+        "только количества пользователей по городам — без списка людей. "
+        "Начни вводить название и отправь первые буквы, я предложу варианты.\n"
+        "Например: <code>Екате</code> → Екатеринбург.\n\n"
+        "Можно пропустить этот шаг."
+    )
+    if current_city:
+        intro = (
+            f"🏙 Сейчас указан город: <b>{html.escape(current_city)}</b>.\n"
+            "Отправь новое название, чтобы изменить его. Администраторам видны "
+            "только общие количества по городам."
+        )
+    await message.answer(
+        intro,
+        parse_mode=ParseMode.HTML,
+        reply_markup=await city_prompt_keyboard(user_id, bool(current_city)),
+    )
+
+
+def normalize_city_name(value: str) -> str:
+    value = unicodedata.normalize("NFKC", str(value or "")).casefold()
+    return re.sub(r"\s+", " ", value).strip()
+
+
+def normalize_city_loose(value: str) -> str:
+    return normalize_city_name(value).replace("ё", "е")
+
+
+def city_suggestions(query: str, limit: int = 5) -> list[str]:
+    needle = normalize_city_name(query)
+    loose_needle = normalize_city_loose(query)
+    if len(needle) < 2:
+        return []
+    ranked = []
+    for position, city in enumerate(CITY_CATALOG):
+        candidate = normalize_city_name(city)
+        loose_candidate = normalize_city_loose(city)
+        if candidate == needle:
+            score = (0, 0, position)
+        elif candidate.startswith(needle):
+            score = (1, len(candidate) - len(needle), position)
+        elif needle in candidate:
+            score = (2, candidate.index(needle), position)
+        elif loose_candidate == loose_needle:
+            score = (3, 0, position)
+        elif loose_candidate.startswith(loose_needle):
+            score = (4, len(loose_candidate) - len(loose_needle), position)
+        elif loose_needle in loose_candidate:
+            score = (5, loose_candidate.index(loose_needle), position)
+        else:
+            ratio = difflib.SequenceMatcher(None, loose_needle, loose_candidate).ratio()
+            if ratio < 0.56:
+                continue
+            score = (6, -ratio, position)
+        ranked.append((score, city))
+    ranked.sort(key=lambda item: item[0])
+    result = []
+    seen = set()
+    for _, city in ranked:
+        key = normalize_city_name(city)
+        if key not in seen:
+            seen.add(key)
+            result.append(city)
+        if len(result) >= limit:
+            break
+    return result
+
+
+async def continue_start_flow(message, user_id: int):
+    needs_city_prompt = False
+    current_city = None
     async with database_connection() as db:
         cursor = await db.execute(
-            "SELECT 1 FROM onboarding WHERE user_id = ?", (user_id,)
+            "SELECT city, prompt_pending FROM user_cities WHERE user_id = ?", (user_id,)
         )
-        already_seen = await cursor.fetchone()
-        if not already_seen:
+        city_row = await cursor.fetchone()
+        if city_row is None:
             await db.execute(
-                "INSERT INTO onboarding (user_id, completed_at) VALUES (?, ?)",
+                "INSERT INTO user_cities (user_id, city, prompt_pending, suggestions_json, updated_at) "
+                "VALUES (?, NULL, 1, '[]', ?)",
                 (user_id, datetime.now(timezone.utc).isoformat()),
             )
             await db.commit()
+            needs_city_prompt = True
+        elif city_row[1]:
+            needs_city_prompt = True
+            current_city = city_row[0]
+        else:
+            cursor = await db.execute(
+                "SELECT 1 FROM onboarding WHERE user_id = ?", (user_id,)
+            )
+            already_seen = await cursor.fetchone()
+            if not already_seen:
+                await db.execute(
+                    "INSERT INTO onboarding (user_id, completed_at) VALUES (?, ?)",
+                    (user_id, datetime.now(timezone.utc).isoformat()),
+                )
+                await db.commit()
+
+    if needs_city_prompt:
+        await ask_for_city(message, user_id, current_city)
+        return
 
     timezone_name = await get_user_timezone(user_id)
     if not timezone_name:
@@ -1480,6 +1591,153 @@ async def cmd_start(message: types.Message):
         "/subscribe — получить свою ссылку на календарь\n"
         "/help — открыть эту инструкцию"
     , parse_mode=ParseMode.HTML, reply_markup=main_menu_reply_keyboard())
+
+
+@dp.message(CommandStart())
+async def cmd_start(message: types.Message):
+    await continue_start_flow(message, message.from_user.id)
+
+
+@dp.message(Command("city"))
+async def cmd_city(message: types.Message):
+    user_id = message.from_user.id
+    async with database_connection() as db:
+        await db.execute(
+            "INSERT INTO user_cities (user_id, city, prompt_pending, suggestions_json, updated_at) "
+            "VALUES (?, NULL, 1, '[]', ?) "
+            "ON CONFLICT(user_id) DO UPDATE SET prompt_pending=1, suggestions_json='[]', updated_at=excluded.updated_at",
+            (user_id, datetime.now(timezone.utc).isoformat()),
+        )
+        cursor = await db.execute("SELECT city FROM user_cities WHERE user_id = ?", (user_id,))
+        row = await cursor.fetchone()
+        await db.commit()
+    await ask_for_city(message, user_id, row[0] if row else None)
+
+
+async def city_input_is_pending(message: types.Message) -> bool:
+    if not message.from_user:
+        return False
+    async with database_connection() as db:
+        cursor = await db.execute(
+            "SELECT prompt_pending FROM user_cities WHERE user_id = ?",
+            (message.from_user.id,),
+        )
+        row = await cursor.fetchone()
+    return bool(row and row[0])
+
+
+@dp.message(F.text & ~F.text.startswith("/"), city_input_is_pending)
+async def handle_city_input(message: types.Message):
+    query = (message.text or "").strip()
+    if len(query) > 80:
+        await message.answer("Название слишком длинное. Отправь только название города.")
+        return
+    if len(normalize_city_name(query)) < 2:
+        await message.answer("Напиши хотя бы две буквы названия города.")
+        return
+    matches = city_suggestions(query)
+    if not matches:
+        async with database_connection() as db:
+            cursor = await db.execute(
+                "SELECT city FROM user_cities WHERE user_id = ?", (message.from_user.id,)
+            )
+            current = await cursor.fetchone()
+        await message.answer(
+            "Не нашёл подходящий город. Попробуй написать больше букв или проверь название.",
+            reply_markup=await city_prompt_keyboard(message.from_user.id, bool(current and current[0])),
+        )
+        return
+    serialized_matches = json.dumps(matches, ensure_ascii=False)
+    options_token = hashlib.sha256(serialized_matches.encode("utf-8")).hexdigest()[:8]
+    async with database_connection() as db:
+        await db.execute(
+            "UPDATE user_cities SET suggestions_json = ?, updated_at = ? "
+            "WHERE user_id = ? AND prompt_pending = 1",
+            (serialized_matches, datetime.now(timezone.utc).isoformat(), message.from_user.id),
+        )
+        cursor = await db.execute("SELECT city FROM user_cities WHERE user_id = ?", (message.from_user.id,))
+        current = await cursor.fetchone()
+        await db.commit()
+    rows = [
+        [InlineKeyboardButton(
+            text=city[:60],
+            callback_data=f"city:pick:{message.from_user.id}:{index}:{options_token}",
+        )]
+        for index, city in enumerate(matches)
+    ]
+    skip_action = "cancel" if current and current[0] else "skip"
+    skip_label = "Оставить прежний город" if skip_action == "cancel" else "Пропустить"
+    rows.append([InlineKeyboardButton(text=skip_label, callback_data=f"city:{skip_action}:{message.from_user.id}")])
+    await message.answer(
+        "Выбери правильное название города. Если нужного нет, отправь ещё несколько букв:",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=rows),
+    )
+
+
+@dp.callback_query(F.data.startswith("city:"))
+async def handle_city_choice(callback: CallbackQuery):
+    try:
+        parts = callback.data.split(":")
+        action = parts[1]
+        owner_id = int(parts[2])
+        index = int(parts[3]) if action == "pick" and len(parts) == 5 else None
+        options_token = parts[4] if action == "pick" and len(parts) == 5 else None
+        if action not in {"pick", "skip", "cancel"}:
+            raise ValueError("Unsupported city action")
+    except (ValueError, IndexError, AttributeError):
+        await callback.answer("Не удалось распознать выбор города.", show_alert=True)
+        return
+    if owner_id != callback.from_user.id:
+        await callback.answer("Этот выбор принадлежит другому пользователю.", show_alert=True)
+        return
+
+    selected_city = None
+    async with database_connection() as db:
+        await db.execute("BEGIN IMMEDIATE")
+        cursor = await db.execute(
+            "SELECT city, prompt_pending, suggestions_json FROM user_cities WHERE user_id = ?",
+            (owner_id,),
+        )
+        row = await cursor.fetchone()
+        if not row or not row[1]:
+            await db.rollback()
+            await callback.answer("Запрос выбора города уже завершён.", show_alert=True)
+            return
+        if action == "pick":
+            try:
+                options = json.loads(row[2])
+                expected_token = hashlib.sha256(
+                    json.dumps(options, ensure_ascii=False).encode("utf-8")
+                ).hexdigest()[:8]
+                if not secrets.compare_digest(str(options_token or ""), expected_token):
+                    raise ValueError("Stale city suggestion")
+                selected_city = options[index]
+            except (TypeError, ValueError, IndexError, json.JSONDecodeError):
+                await db.rollback()
+                await callback.answer("Список вариантов устарел. Отправь название ещё раз.", show_alert=True)
+                return
+            await db.execute(
+                "UPDATE user_cities SET city = ?, prompt_pending = 0, suggestions_json = '[]', updated_at = ? "
+                "WHERE user_id = ?",
+                (selected_city, datetime.now(timezone.utc).isoformat(), owner_id),
+            )
+        else:
+            await db.execute(
+                "UPDATE user_cities SET prompt_pending = 0, suggestions_json = '[]', updated_at = ? "
+                "WHERE user_id = ?",
+                (datetime.now(timezone.utc).isoformat(), owner_id),
+            )
+        await db.commit()
+
+    await callback.answer("Город сохранён." if selected_city else ("Город не указан." if action == "skip" else "Изменение отменено."))
+    if callback.message:
+        await callback.message.edit_reply_markup(reply_markup=None)
+        if selected_city:
+            await callback.message.answer(
+                f"✅ Город сохранён: <b>{html.escape(selected_city)}</b>.",
+                parse_mode=ParseMode.HTML,
+            )
+        await continue_start_flow(callback.message, owner_id)
 
 
 @dp.message(F.location)
@@ -1672,6 +1930,7 @@ async def cmd_help(message: types.Message):
         "/queue — статус обработки фото\n"
         "/settings — настройки уведомлений\n"
         "/timezone — определить или изменить часовой пояс\n"
+        "/city — указать или изменить город для общей статистики\n"
         "/delete_data — удалить мои данные\n"
         "/rotate_link — заменить ссылку календаря\n"
         "/support — помощь\n"
@@ -1683,6 +1942,42 @@ async def cmd_help(message: types.Message):
 @dp.message(Command("myid"))
 async def cmd_myid(message: types.Message):
     await message.answer(f"Твой Telegram ID: <code>{message.from_user.id}</code>", parse_mode=ParseMode.HTML)
+
+
+async def send_city_statistics(target):
+    async with database_connection() as db:
+        cursor = await db.execute(
+            "SELECT city, COUNT(*) FROM user_cities "
+            "WHERE city IS NOT NULL AND trim(city) != '' "
+            "GROUP BY city ORDER BY COUNT(*) DESC, city COLLATE NOCASE"
+        )
+        rows = await cursor.fetchall()
+        cursor = await db.execute(
+            "SELECT COUNT(*) FROM user_cities WHERE city IS NULL OR trim(city) = ''"
+        )
+        skipped_or_pending = (await cursor.fetchone())[0]
+        cursor = await db.execute(
+            "SELECT COUNT(*) FROM onboarding o LEFT JOIN user_cities c ON c.user_id = o.user_id "
+            "WHERE c.user_id IS NULL"
+        )
+        not_prompted = (await cursor.fetchone())[0]
+
+    lines = ["🏙 <b>Пользователи по городам</b>"]
+    if rows:
+        lines.extend(f"{html.escape(city)} — <b>{count}</b>" for city, count in rows)
+    else:
+        lines.append("Пока нет данных по городам.")
+    lines.append(f"\nНе указали город: <b>{skipped_or_pending + not_prompted}</b>")
+    chunk = ""
+    for line in lines:
+        candidate = f"{chunk}\n{line}" if chunk else line
+        if len(candidate) > 3500 and chunk:
+            await target.answer(chunk, parse_mode=ParseMode.HTML)
+            chunk = line
+        else:
+            chunk = candidate
+    if chunk:
+        await target.answer(chunk, parse_mode=ParseMode.HTML)
 
 
 @dp.message(Command("stats"))
@@ -1714,6 +2009,7 @@ async def cmd_stats(message: types.Message):
         f"🕒 Последнее обновление расписания: <code>{html.escape(last_update or 'пока нет')}</code>"
     )
     await message.answer(text, parse_mode=ParseMode.HTML)
+    await send_city_statistics(message)
 
 
 
@@ -1935,6 +2231,7 @@ async def cmd_stats_from_callback(callback: CallbackQuery):
         f"🕒 Последнее обновление: <code>{html.escape(last_update or 'пока нет')}</code>",
         parse_mode=ParseMode.HTML,
     )
+    await send_city_statistics(callback.message)
     await write_admin_audit(callback.from_user.id, "view_statistics")
 
 
@@ -4844,7 +5141,7 @@ async def delete_data_confirm(callback: CallbackQuery):
                 (owner_id, int(ADMIN_USER_ID) if ADMIN_USER_ID.isdigit() else -1),
             )
             admin_access_removed = admin_cursor.rowcount > 0
-            for table in ("schedules", "pending_schedules", "photo_usage", "photo_clarifications", "photo_queue", "schedule_history", "edit_sessions", "free_photo_retries", "user_settings", "support_sessions", "photo_archive", "photo_field_clarifications", "timetable_period_clarifications", "pending_period_imports", "calendar_link_rotations", "users", "onboarding"):
+            for table in ("schedules", "pending_schedules", "photo_usage", "photo_clarifications", "photo_queue", "schedule_history", "edit_sessions", "free_photo_retries", "user_settings", "user_cities", "support_sessions", "photo_archive", "photo_field_clarifications", "timetable_period_clarifications", "pending_period_imports", "calendar_link_rotations", "users", "onboarding"):
                 await db.execute(f"DELETE FROM {table} WHERE user_id = ?", (owner_id,))
             await db.commit()
 
@@ -5068,6 +5365,7 @@ USER_BOT_COMMANDS = [
     BotCommand(command="timezone", description="Часовой пояс"),
     BotCommand(command="subscribe", description="Ссылка на календарь"),
     BotCommand(command="device", description="Выбрать устройство"),
+    BotCommand(command="city", description="Указать или изменить город"),
     BotCommand(command="rotate_link", description="Заменить ссылку календаря"),
     BotCommand(command="help", description="Инструкция"),
     BotCommand(command="support", description="Написать в поддержку"),
