@@ -1937,7 +1937,7 @@ async def cmd_help(message: types.Message):
                     media=FSInputFile(str(path)),
                     caption="📱 Инструкция для iPhone" if index == 1 else None,
                 )
-                for index, path in enumerate(photo_paths)
+                for index, path in enumerate(photo_paths, start=1)
             ]
             await message.answer_media_group(media)
         except Exception:
