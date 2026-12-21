@@ -283,7 +283,7 @@ def parse_week_schedule(text: str):
         return None, {}
     week_start = min(start_candidates, key=lambda value: (week_end - value).days)
     day_pattern = re.compile(r"^\s*(?:▶\s*)?(ПН|ВТ|СР|ЧТ|ПТ|СБ)\s+(\d{1,2})\.(\d{1,2})\s*[—–-](.*)$", re.IGNORECASE)
-    lesson_pattern = re.compile(r"^\s*\d+\.\s*(\d{1,2}):(\d{2})\s+(.+?)\s*$")
+    lesson_pattern = re.compile(r"^\s*(?:\d+\.\s*)?(\d{1,2}):(\d{2})\s+(.+?)\s*$")
     day_codes = {"ПН": 0, "ВТ": 1, "СР": 2, "ЧТ": 3, "ПТ": 4, "СБ": 5}
     parsed = {}
     current_date = None
