@@ -250,6 +250,46 @@ class RuntimeIntegrationTests(unittest.IsolatedAsyncioTestCase):
             row = await cursor.fetchone()
             return row[0]
 
+    async def test_support_command_clears_pending_city_prompt(self):
+        user_id = 71311
+        async with app.database_connection() as db:
+            await db.execute(
+                "INSERT INTO user_cities(user_id, city, prompt_pending, suggestions_json, updated_at) "
+                "VALUES (?, NULL, 1, '[\\"Екатеринбург\\"]', ?)",
+                (user_id, app.datetime.now(app.timezone.utc).isoformat()),
+            )
+            await db.execute(
+                "INSERT INTO admin_users(user_id, role, added_by, created_at) VALUES (?, 'owner', ?, ?)",
+                (79999, 79999, app.datetime.now(app.timezone.utc).isoformat()),
+            )
+            await db.commit()
+
+        message = FakeMessage(user_id)
+        await app.cmd_support(message)
+
+        self.assertIn("Напиши одним сообщением", message.answers[-1])
+        self.assertFalse(await app.city_input_is_pending(message))
+        self.assertEqual(
+            await self._scalar("SELECT COUNT(*) FROM support_sessions WHERE user_id = ?", (user_id,)),
+            1,
+        )
+
+    async def test_cancel_closes_pending_city_prompt(self):
+        user_id = 71312
+        async with app.database_connection() as db:
+            await db.execute(
+                "INSERT INTO user_cities(user_id, city, prompt_pending, suggestions_json, updated_at) "
+                "VALUES (?, NULL, 1, '[]', ?)",
+                (user_id, app.datetime.now(app.timezone.utc).isoformat()),
+            )
+            await db.commit()
+
+        message = FakeMessage(user_id)
+        await app.cmd_cancel(message)
+
+        self.assertEqual(message.answers, ["Выбор города отменён."])
+        self.assertFalse(await app.city_input_is_pending(message))
+
     async def test_staging_new_week_replaces_only_same_users_old_pending_drafts(self):
         week_start = date(2026, 12, 14)
         old_lessons = [{"start": "08:30", "end": "09:10", "subject": "Старый черновик", "teacher": "", "room": ""}]
