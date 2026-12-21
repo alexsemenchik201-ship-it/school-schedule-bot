@@ -9,7 +9,7 @@ from datetime import date, datetime, time, timedelta, timezone
 from zoneinfo import ZoneInfo
 
 
-_TIME_RE = re.compile(r"^(?:[01]\\d|2[0-3]):[0-5]\\d$")
+_TIME_RE = re.compile(r"^(?:[01]\d|2[0-3]):[0-5]\d$")
 _MAX_EMPLOYEES = 30
 _MAX_SHIFTS_PER_EMPLOYEE = 180
 
