@@ -129,8 +129,9 @@ class OCRScopeGuardTests(unittest.TestCase):
         parsed = app.parse_caption_weekday_dates(caption)
         self.assertEqual(parsed, {
             0: "2026-08-03", 1: "2026-08-04", 2: "2026-08-05",
-            3: "2026-08-06", 4: "2026-08-07", 5: "2026-08-08",
+            3: "2026-08-06", 4: "2026-08-07",
         })
+        self.assertNotIn(5, parsed)
         data = {"days": [
             {"date": "", "weekday": "ВТ", "lessons": []},
             {"date": "", "weekday": "ЧТ", "lessons": []},
