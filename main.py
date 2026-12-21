@@ -5506,12 +5506,14 @@ USER_BOT_COMMANDS = [
     BotCommand(command="rotate_link", description="Заменить ссылку календаря"),
     BotCommand(command="help", description="Инструкция"),
     BotCommand(command="support", description="Написать в поддержку"),
+    BotCommand(command="history", description="История моих обращений"),
     BotCommand(command="cancel", description="Отменить действие"),
     BotCommand(command="delete_data", description="Удалить мои данные"),
 ]
 
 SUPPORT_BOT_COMMANDS = USER_BOT_COMMANDS + [
     BotCommand(command="admin", description="Панель команды"),
+    BotCommand(command="support_history", description="История всех обращений"),
     BotCommand(command="reply", description="Ответить пользователю"),
     BotCommand(command="myid", description="Показать мой Telegram ID"),
 ]
