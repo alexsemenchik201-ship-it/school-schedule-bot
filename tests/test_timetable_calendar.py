@@ -62,18 +62,13 @@ device_calendar_instructions = FUNCTIONS["device_calendar_instructions"]
 
 
 class AndroidCalendarInstructionTests(unittest.TestCase):
-    def test_android_guide_explains_desktop_web_subscription_and_sync(self):
-        guide = device_calendar_instructions("android")
-        self.assertIn("Версия для ПК", guide)
-        self.assertIn("Добавить по URL", guide)
-        self.assertIn("синхронизацию", guide)
-        self.assertIn("импорт файла", guide)
-        self.assertIn("support.google.com/calendar", guide)
-
-    def test_iphone_guide_remains_device_specific(self):
-        guide = device_calendar_instructions("iphone")
-        self.assertIn("iPhone", guide)
-        self.assertNotIn("Версия для ПК", guide)
+    def test_android_is_explicitly_unavailable_while_iphone_is_supported(self):
+        android = device_calendar_instructions("android")
+        self.assertIn("Android временно не поддерживается", android)
+        self.assertIn("iPhone", android)
+        iphone = device_calendar_instructions("iphone")
+        self.assertIn("iPhone", iphone)
+        self.assertNotIn("calendar.google.com", iphone)
 
 
 

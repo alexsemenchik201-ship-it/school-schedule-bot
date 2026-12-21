@@ -1241,7 +1241,7 @@ class RuntimeIntegrationTests(unittest.IsolatedAsyncioTestCase):
     async def test_device_choice_keyboard_offers_only_supported_devices_and_binds_user(self):
         keyboard = app.device_choice_keyboard(71201)
         callbacks = [button.callback_data for row in keyboard.inline_keyboard for button in row]
-        self.assertEqual(callbacks, ["device:iphone:71201", "device:android:71201"])
+        self.assertEqual(callbacks, ["device:iphone:71201"])
 
     async def test_device_selection_is_saved_and_cannot_be_changed_by_another_user(self):
         class FakeCallbackMessage:
@@ -1265,22 +1265,27 @@ class RuntimeIntegrationTests(unittest.IsolatedAsyncioTestCase):
             async def answer(self, text, **kwargs):
                 self.answers.append(text)
 
-        forged = FakeCallback(71202, "device:android:71201")
+        forged = FakeCallback(71202, "device:iphone:71201")
         await app.save_device_choice(forged)
         self.assertIn("принадлежит другому", forged.answers[0])
         self.assertIsNone(await app.get_user_device(71201))
 
-        valid = FakeCallback(71201, "device:android:71201")
-        await app.save_device_choice(valid)
-        self.assertEqual(await app.get_user_device(71201), "android")
-        self.assertTrue(valid.message.edited)
-        self.assertIn("Android", valid.message.answers[0])
+        android = FakeCallback(71201, "device:android:71201")
+        await app.save_device_choice(android)
+        self.assertIn("Android временно недоступен", android.answers[0])
+        self.assertIsNone(await app.get_user_device(71201))
 
-    async def test_device_instructions_are_platform_specific_and_android_uses_google_calendar(self):
+        valid = FakeCallback(71201, "device:iphone:71201")
+        await app.save_device_choice(valid)
+        self.assertEqual(await app.get_user_device(71201), "iphone")
+        self.assertTrue(valid.message.edited)
+        self.assertIn("iPhone", valid.message.answers[0])
+
+    async def test_device_instructions_are_platform_specific_and_android_is_unavailable(self):
         android = app.device_calendar_instructions("android")
         iphone = app.device_calendar_instructions("iphone")
-        self.assertIn("calendar.google.com/calendar/u/0/r/settings/addbyurl", android)
-        self.assertIn("Android", android)
+        self.assertIn("Android временно не поддерживается", android)
+        self.assertIn("iPhone", android)
         self.assertIn("iPhone", iphone)
         self.assertNotIn("calendar.google.com", iphone)
 
