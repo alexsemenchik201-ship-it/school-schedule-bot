@@ -1455,28 +1455,40 @@ async def ask_for_city(message, user_id: int, current_city: str | None = None):
 
 
 def normalize_city_name(value: str) -> str:
-    value = unicodedata.normalize("NFKC", str(value or "")).casefold().replace("ё", "е")
+    value = unicodedata.normalize("NFKC", str(value or "")).casefold()
     return re.sub(r"\s+", " ", value).strip()
+
+
+def normalize_city_loose(value: str) -> str:
+    return normalize_city_name(value).replace("ё", "е")
 
 
 def city_suggestions(query: str, limit: int = 5) -> list[str]:
     needle = normalize_city_name(query)
+    loose_needle = normalize_city_loose(query)
     if len(needle) < 2:
         return []
     ranked = []
     for position, city in enumerate(CITY_CATALOG):
         candidate = normalize_city_name(city)
+        loose_candidate = normalize_city_loose(city)
         if candidate == needle:
             score = (0, 0, position)
         elif candidate.startswith(needle):
             score = (1, len(candidate) - len(needle), position)
         elif needle in candidate:
             score = (2, candidate.index(needle), position)
+        elif loose_candidate == loose_needle:
+            score = (3, 0, position)
+        elif loose_candidate.startswith(loose_needle):
+            score = (4, len(loose_candidate) - len(loose_needle), position)
+        elif loose_needle in loose_candidate:
+            score = (5, loose_candidate.index(loose_needle), position)
         else:
-            ratio = difflib.SequenceMatcher(None, needle, candidate).ratio()
+            ratio = difflib.SequenceMatcher(None, loose_needle, loose_candidate).ratio()
             if ratio < 0.56:
                 continue
-            score = (3, -ratio, position)
+            score = (6, -ratio, position)
         ranked.append((score, city))
     ranked.sort(key=lambda item: item[0])
     result = []
