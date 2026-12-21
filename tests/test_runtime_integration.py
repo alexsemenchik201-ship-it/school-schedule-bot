@@ -254,6 +254,8 @@ class RuntimeIntegrationTests(unittest.IsolatedAsyncioTestCase):
         week_start = date(2026, 12, 14)
         old_lessons = [{"start": "08:30", "end": "09:10", "subject": "Старый черновик", "teacher": "", "room": ""}]
         saved_lessons = [{"start": "09:20", "end": "10:00", "subject": "Уже сохранено", "teacher": "", "room": ""}]
+        await app.get_feed_token(71301)
+        await app.get_feed_token(71302)
         async with app.database_connection() as db:
             for user_id, day in ((71301, week_start), (71301, week_start + app.timedelta(days=1)),
                                  (71302, week_start + app.timedelta(days=1))):
