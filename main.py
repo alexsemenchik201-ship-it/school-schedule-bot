@@ -1625,21 +1625,27 @@ async def handle_city_input(message: types.Message):
             reply_markup=await city_prompt_keyboard(message.from_user.id),
         )
         return
+    serialized_matches = json.dumps(matches, ensure_ascii=False)
+    options_token = hashlib.sha256(serialized_matches.encode("utf-8")).hexdigest()[:8]
     async with database_connection() as db:
         await db.execute(
             "UPDATE user_cities SET suggestions_json = ?, updated_at = ? "
             "WHERE user_id = ? AND prompt_pending = 1",
-            (json.dumps(matches, ensure_ascii=False), datetime.now(timezone.utc).isoformat(), message.from_user.id),
+            (serialized_matches, datetime.now(timezone.utc).isoformat(), message.from_user.id),
         )
+        cursor = await db.execute("SELECT city FROM user_cities WHERE user_id = ?", (message.from_user.id,))
+        current = await cursor.fetchone()
         await db.commit()
     rows = [
         [InlineKeyboardButton(
             text=city[:60],
-            callback_data=f"city:pick:{message.from_user.id}:{index}",
+            callback_data=f"city:pick:{message.from_user.id}:{index}:{options_token}",
         )]
         for index, city in enumerate(matches)
     ]
-    rows.append([InlineKeyboardButton(text="Пропустить", callback_data=f"city:skip:{message.from_user.id}")])
+    skip_action = "cancel" if current and current[0] else "skip"
+    skip_label = "Оставить прежний город" if skip_action == "cancel" else "Пропустить"
+    rows.append([InlineKeyboardButton(text=skip_label, callback_data=f"city:{skip_action}:{message.from_user.id}")])
     await message.answer(
         "Выбери правильное название города. Если нужного нет, отправь ещё несколько букв:",
         reply_markup=InlineKeyboardMarkup(inline_keyboard=rows),
@@ -1652,7 +1658,8 @@ async def handle_city_choice(callback: CallbackQuery):
         parts = callback.data.split(":")
         action = parts[1]
         owner_id = int(parts[2])
-        index = int(parts[3]) if action == "pick" and len(parts) == 4 else None
+        index = int(parts[3]) if action == "pick" and len(parts) == 5 else None
+        options_token = parts[4] if action == "pick" and len(parts) == 5 else None
         if action not in {"pick", "skip", "cancel"}:
             raise ValueError("Unsupported city action")
     except (ValueError, IndexError, AttributeError):
@@ -1677,6 +1684,11 @@ async def handle_city_choice(callback: CallbackQuery):
         if action == "pick":
             try:
                 options = json.loads(row[2])
+                expected_token = hashlib.sha256(
+                    json.dumps(options, ensure_ascii=False).encode("utf-8")
+                ).hexdigest()[:8]
+                if not secrets.compare_digest(str(options_token or ""), expected_token):
+                    raise ValueError("Stale city suggestion")
                 selected_city = options[index]
             except (TypeError, ValueError, IndexError, json.JSONDecodeError):
                 await db.rollback()
