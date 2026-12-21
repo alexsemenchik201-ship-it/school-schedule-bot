@@ -73,12 +73,14 @@ class AndroidCalendarInstructionTests(unittest.TestCase):
 
 
 class TimetableParserTests(unittest.TestCase):
-    def test_parses_monday_through_saturday_and_skips_sunday(self):
+    def test_parses_weekdays_only_and_skips_weekend_without_leaking_lessons(self):
         source = """Неделя: 14.12 — 20.12.2026
 ПН 14.12 — обычный
 1. 08:30 Математика
 ВТ 15.12 — обычный
 1. 09:20 История
+ПТ 18.12 — обычный
+1. 10:10 Физика
 СБ 19.12 — обычный
 1. 08:30 Субботний урок
 ВС 20.12 — обычный
@@ -86,12 +88,25 @@ class TimetableParserTests(unittest.TestCase):
 """
         monday, parsed = parse_week_schedule(source)
         self.assertEqual(monday, date(2026, 12, 14))
-        self.assertEqual(list(parsed), [date(2026, 12, 14), date(2026, 12, 15), date(2026, 12, 19)])
+        self.assertEqual(list(parsed), [date(2026, 12, 14), date(2026, 12, 15), date(2026, 12, 18)])
         self.assertEqual(parsed[date(2026, 12, 14)][0]["subject"], "Математика")
         self.assertEqual(parsed[date(2026, 12, 14)][0]["end"], "09:10")
-        self.assertEqual(parsed[date(2026, 12, 19)][0]["subject"], "Субботний урок")
+        self.assertEqual([x["subject"] for x in parsed[date(2026, 12, 18)]], ["Физика"])
 
-    def test_parses_max_plain_text_after_format_reset_and_keeps_saturday(self):
+    def test_accepts_day_headers_without_dash_and_full_weekday_names(self):
+        source = """📅 Неделя: 21.12 — 26.12.2026
+Понедельник 21.12
+12:40 Математика
+ВТОРНИК 22.12.2026 — базовое
+13:40 История
+"""
+        week_start, parsed = parse_week_schedule(source)
+        self.assertEqual(week_start, date(2026, 12, 21))
+        self.assertEqual(list(parsed), [date(2026, 12, 21), date(2026, 12, 22)])
+        self.assertEqual(parsed[date(2026, 12, 21)][0]["subject"], "Математика")
+        self.assertEqual(parsed[date(2026, 12, 22)][0]["subject"], "[Базовое] История")
+
+    def test_parses_max_plain_text_after_format_reset_and_ignores_saturday(self):
         source = """📅 Неделя: 21.12 — 26.12.2026
 📚 Класс: 7Б
 ⚠️ Дни с пометкой «базовое» — предварительное расписание без учёта замен; дневное расписание ещё не загружено.
@@ -104,7 +119,7 @@ class TimetableParserTests(unittest.TestCase):
 16:30 Алгебра (30)
 17:20 Физическая куль (сп/зал)
 18:10 Русский язык (6)
-ВТ 22.12 — 7 ур.
+ВТ 22.12 — 7 ур. · базовое
 ─────────────────
 12:40 География (23)
 13:40 Вероятность и с (32)
@@ -146,13 +161,13 @@ class TimetableParserTests(unittest.TestCase):
         self.assertEqual(
             list(parsed),
             [date(2026, 12, 21), date(2026, 12, 22), date(2026, 12, 23),
-             date(2026, 12, 24), date(2026, 12, 25), date(2026, 12, 26)],
+             date(2026, 12, 24), date(2026, 12, 25)],
         )
-        self.assertEqual(sum(len(lessons) for lessons in parsed.values()), 32)
+        self.assertEqual(sum(len(lessons) for lessons in parsed.values()), 27)
         self.assertEqual(parsed[date(2026, 12, 21)][0]["start"], "12:40")
         self.assertEqual(parsed[date(2026, 12, 21)][0]["end"], "13:20")
-        self.assertEqual(parsed[date(2026, 12, 26)][0]["subject"], "[Базовое] Занимательная м")
-        self.assertEqual(len(parsed[date(2026, 12, 26)]), 5)
+        self.assertEqual(parsed[date(2026, 12, 22)][0]["subject"], "[Базовое] География (23)")
+        self.assertNotIn(date(2026, 12, 26), parsed)
 
     def test_marks_remote_day(self):
         source = """Неделя: 14.12 — 20.12.2026
