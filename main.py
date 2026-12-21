@@ -34,7 +34,6 @@ from aiogram.filters import Command, CommandStart
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup, ForceReply
 from aiogram.types import BotCommand, BotCommandScopeDefault, BotCommandScopeChat
 from aiogram.types import KeyboardButton, ReplyKeyboardMarkup, ReplyKeyboardRemove
-from timezonefinder import TimezoneFinder
 
 class BelowWarningFilter(logging.Filter):
     """Keep INFO logs on stdout while routing warnings and errors to stderr."""
@@ -1316,37 +1315,6 @@ async def health(request: web.Request):
     return web.json_response(status, status=200 if status["status"] == "ok" else 503)
 
 
-def timezone_confirmation_keyboard(user_id: int):
-    return InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="✅ Всё верно", callback_data=f"timezone:confirm:{user_id}")],
-        [InlineKeyboardButton(text="↩️ Отменить", callback_data=f"timezone:cancel:{user_id}")],
-    ])
-
-
-def timezone_location_keyboard():
-    return ReplyKeyboardMarkup(
-        keyboard=[[KeyboardButton(text="📍 Отправить геопозицию", request_location=True)]],
-        resize_keyboard=True,
-        one_time_keyboard=True,
-        input_field_placeholder="Нажми кнопку, чтобы определить часовой пояс",
-    )
-
-
-_timezone_finder = TimezoneFinder()
-
-
-def timezone_for_coordinates(latitude: float, longitude: float):
-    """Resolve coordinates to an IANA timezone; never persist the coordinates."""
-    try:
-        name = _timezone_finder.timezone_at(lat=float(latitude), lng=float(longitude))
-        if name:
-            ZoneInfo(name)
-            return name
-    except (TypeError, ValueError, KeyError, OSError):
-        return None
-    return None
-
-
 async def get_user_timezone(user_id: int):
     async with database_connection() as db:
         cursor = await db.execute(
@@ -1371,17 +1339,6 @@ async def save_user_timezone(user_id: int, timezone_name: str):
             "timezone_name=excluded.timezone_name, timezone_updated_at=excluded.timezone_updated_at, "
             "pending_timezone_name=NULL",
             (user_id, timezone_name, datetime.now(timezone.utc).isoformat()),
-        )
-        await db.commit()
-
-
-async def save_pending_timezone(user_id: int, timezone_name: str):
-    ZoneInfo(timezone_name)
-    async with database_connection() as db:
-        await db.execute(
-            "INSERT INTO user_settings (user_id, pending_timezone_name) VALUES (?, ?) "
-            "ON CONFLICT(user_id) DO UPDATE SET pending_timezone_name=excluded.pending_timezone_name",
-            (user_id, timezone_name),
         )
         await db.commit()
 
@@ -1541,13 +1498,10 @@ async def continue_start_flow(message, user_id: int):
     timezone_name = await get_user_timezone(user_id)
     if not timezone_name:
         await message.answer(
-            "🌍 <b>Определим твой часовой пояс</b>\n\n"
-            "Нажми кнопку ниже и отправь геопозицию. Я сохраню только часовой пояс — сами координаты не записываю.\n"
-            "Если не хочешь отправлять геопозицию, используй команду /timezone Europe/Warsaw, заменив её на свой часовой пояс.",
+            "🌍 Часовой пояс можно указать по желанию командой "
+            "<code>/timezone Europe/Warsaw</code>. Геопозиция не требуется.",
             parse_mode=ParseMode.HTML,
-            reply_markup=timezone_location_keyboard(),
         )
-        return
 
     device = await get_user_device(user_id)
     if not device:
@@ -1740,87 +1694,6 @@ async def handle_city_choice(callback: CallbackQuery):
         await continue_start_flow(callback.message, owner_id)
 
 
-@dp.message(F.location)
-async def handle_timezone_location(message: types.Message):
-    location = message.location
-    timezone_name = timezone_for_coordinates(location.latitude, location.longitude)
-    if not timezone_name:
-        await message.answer(
-            "Не удалось определить часовой пояс по этой геопозиции.\n"
-            "Укажи его вручную командой, например <code>/timezone Europe/Warsaw</code>.",
-            parse_mode=ParseMode.HTML,
-            reply_markup=ReplyKeyboardRemove(),
-        )
-        return
-    await save_pending_timezone(message.from_user.id, timezone_name)
-    await message.answer(
-        f"📍 Определён часовой пояс: <b>{html.escape(timezone_name)}</b>.\n"
-        "Проверь, всё ли верно. Координаты не сохраняются — только выбранный часовой пояс.",
-        parse_mode=ParseMode.HTML,
-        reply_markup=timezone_confirmation_keyboard(message.from_user.id),
-    )
-
-
-@dp.callback_query(F.data.startswith("timezone:"))
-async def confirm_timezone_choice(callback: CallbackQuery):
-    try:
-        _, action, raw_user_id = callback.data.split(":")
-        owner_id = int(raw_user_id)
-        if action not in {"confirm", "cancel"}:
-            raise ValueError("Unsupported timezone action")
-    except (ValueError, AttributeError):
-        await callback.answer("Не удалось распознать выбор часового пояса.", show_alert=True)
-        return
-    if owner_id != callback.from_user.id:
-        await callback.answer("Этот выбор принадлежит другому пользователю.", show_alert=True)
-        return
-
-    async with database_connection() as db:
-        cursor = await db.execute(
-            "SELECT pending_timezone_name FROM user_settings WHERE user_id = ?", (owner_id,)
-        )
-        row = await cursor.fetchone()
-        pending_name = row[0] if row else None
-        if not pending_name:
-            await callback.answer("Предложение уже использовано или устарело.", show_alert=True)
-            return
-        if action == "confirm":
-            await db.execute(
-                "UPDATE user_settings SET timezone_name = ?, timezone_updated_at = ?, "
-                "pending_timezone_name = NULL WHERE user_id = ?",
-                (pending_name, datetime.now(timezone.utc).isoformat(), owner_id),
-            )
-        else:
-            await db.execute(
-                "UPDATE user_settings SET pending_timezone_name = NULL WHERE user_id = ?",
-                (owner_id,),
-            )
-        await db.commit()
-
-    await callback.answer("Часовой пояс сохранён." if action == "confirm" else "Выбор отменён.")
-    if callback.message:
-        await callback.message.edit_reply_markup(reply_markup=None)
-        if action == "cancel":
-            await callback.message.answer(
-                "Определение отменено. Можешь повторить /timezone или указать часовой пояс вручную.",
-                reply_markup=main_menu_reply_keyboard(),
-            )
-            return
-        device = await get_user_device(owner_id)
-        await callback.message.answer(
-            f"✅ Часовой пояс сохранён: <b>{html.escape(pending_name)}</b>.\n"
-            "Календарь будет учитывать переходы на летнее и зимнее время.",
-            parse_mode=ParseMode.HTML,
-            reply_markup=main_menu_reply_keyboard(),
-        )
-        if not device:
-            await callback.message.answer(
-                "📱 <b>Теперь выбери устройство для календаря:</b>",
-                parse_mode=ParseMode.HTML,
-                reply_markup=device_choice_keyboard(owner_id),
-            )
-
-
 @dp.message(Command("timezone"))
 async def cmd_timezone(message: types.Message):
     parts = (message.text or "").split(maxsplit=1)
@@ -1848,10 +1721,9 @@ async def cmd_timezone(message: types.Message):
             )
         return
     await message.answer(
-        "🌍 Отправь геопозицию кнопкой ниже, чтобы определить часовой пояс автоматически.\n"
-        "Если не хочешь делиться геопозицией, отправь команду с часовым поясом, например: <code>/timezone Europe/Warsaw</code>.",
+        "Укажи часовой пояс командой, например: <code>/timezone Europe/Warsaw</code>. "
+        "Геопозиция не нужна. Если не указывать часовой пояс, календарь продолжит работать без него.",
         parse_mode=ParseMode.HTML,
-        reply_markup=timezone_location_keyboard(),
     )
 
 
