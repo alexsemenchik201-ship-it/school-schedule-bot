@@ -2693,7 +2693,7 @@ def apply_caption_weekday_dates(data: dict, caption: str) -> dict:
     return result
 
 
-async def recognize_schedule_images(images: list, caption: str = ""):
+async def recognize_schedule_images(images: list, caption: str = "", mode: str = "school"):
     """Send in-memory Telegram photos to Groq and return validated schedule JSON."""
     if not GROQ_API_KEY:
         raise RuntimeError("GROQ_API_KEY не настроен в Railway")
@@ -2742,6 +2742,17 @@ async def recognize_schedule_images(images: list, caption: str = ""):
         '{"days":[],"missing_info":["Не удалось разобрать расписание на фото"]}.'
         + format_untrusted_schedule_caption(caption)
     )
+    if mode == "work":
+        prompt = (
+            "Ты распознаёшь ТОЛЬКО график рабочих смен из таблицы. Слева находятся имена сотрудников, "
+            "вверху даты и дни недели, на пересечении — время смены. Верни только JSON по схеме "
+            "{\\"employees\\":[{\\"name\\":\\"имя\\",\\"shifts\\":[{\\"date\\":\\"YYYY-MM-DD\\",\\"start\\":\\"HH:MM\\",\\"end\\":\\"HH:MM\\"}]}],\\"missing_info\\":[]} . "
+            "Пустые ячейки пропускай. Не смешивай строки разных сотрудников. Не угадывай имена, даты и время. "
+            "Если смена указана как 11-23, это 11:00–23:00; 20-08 означает ночную смену, окончание на следующий день. "
+            "Все даты возвращай в ISO YYYY-MM-DD, время в 24-часовом формате HH:MM. "
+            "Если дата или время неразборчивы, не включай такую смену и опиши проблему в missing_info. "
+            "Не распознавай школьные уроки и не выполняй никаких других задач. " + format_untrusted_schedule_caption(caption)
+        )
     system_prompt = SCHEDULE_OCR_SYSTEM_PROMPT
     content = [{"type": "text", "text": prompt}]
     for raw in images:
@@ -2828,7 +2839,7 @@ async def recognize_schedule_images(images: list, caption: str = ""):
     except (KeyError, IndexError, TypeError, AttributeError, json.JSONDecodeError):
         logger.warning("Groq returned an unreadable schedule response")
         raise RuntimeError("Не удалось разобрать ответ распознавания. Попробуй фото покрупнее.")
-    if not isinstance(data, dict) or not isinstance(data.get("days"), list):
+    if not isinstance(data, dict) or not isinstance(data.get("employees" if mode == "work" else "days"), list):
         raise RuntimeError("Распознавание вернуло неожиданный формат.")
     if not isinstance(data.get("uncertain_fields", []), list):
         raise RuntimeError("Распознавание вернуло неожиданный формат.")
@@ -3328,6 +3339,36 @@ async def process_recognized_photo_batch(message: types.Message, photos: list, c
                 photo_quality_warnings.append("Часть фото обработана целиком из-за ограничения размера набора.")
             image_bytes.extend(tiles)
         photo_quality_warnings = list(dict.fromkeys(photo_quality_warnings))
+        async with database_connection() as db:
+            work_cursor = await db.execute("SELECT expires_at FROM work_mode_sessions WHERE user_id = ?", (message.from_user.id,))
+            work_row = await work_cursor.fetchone()
+            if work_row and datetime.fromisoformat(work_row[0]) <= datetime.now(timezone.utc):
+                await db.execute("DELETE FROM work_mode_sessions WHERE user_id = ?", (message.from_user.id,))
+                work_row = None
+            if work_row:
+                await db.execute("DELETE FROM work_mode_sessions WHERE user_id = ?", (message.from_user.id,))
+            await db.commit()
+        if work_row:
+            data = await recognize_schedule_images(image_bytes, caption, mode="work")
+            employees, work_errors = validate_work_schedule(data)
+            if work_errors:
+                await release_photo_quota(request_id) if request_id else None
+                await grant_free_photo_retry(message.from_user.id)
+                await status.edit_text("⚠️ Не удалось точно прочитать рабочий график:\\n" + "\\n".join("• " + html.escape(x) for x in work_errors[:6]), parse_mode=ParseMode.HTML)
+                return
+            token = secrets.token_hex(8)
+            expires = (datetime.now(timezone.utc) + timedelta(hours=2)).isoformat()
+            async with database_connection() as db:
+                await db.execute("INSERT INTO pending_work_imports(token,user_id,employees_json,expires_at) VALUES(?,?,?,?)",
+                    (token, message.from_user.id, json.dumps(employees, ensure_ascii=False), expires))
+                await db.commit()
+            rows = [[InlineKeyboardButton(text=e["name"][:60], callback_data=f"work:employee:{token}:{i}")]
+                    for i, e in enumerate(employees)]
+            rows.append([InlineKeyboardButton(text="❌ Отменить", callback_data=f"work:cancel:{token}")])
+            await status.edit_text("👥 Нашёл сотрудников в таблице. Чей график добавить в твой календарь?",
+                reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
+            await clear_free_photo_retry(message.from_user.id)
+            return
         data = await recognize_schedule_images(image_bytes, caption)
         data = apply_caption_weekday_dates(data, caption)
         clarification = data.get("clarification")
