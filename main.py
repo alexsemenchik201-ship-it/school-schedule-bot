@@ -1247,7 +1247,7 @@ async def health_monitor_worker(interval_seconds: int = 300, failure_threshold: 
 
 
 async def health(request: web.Request):
-    status = await get_health_status()
+    status = await get_health_status(check_telegram=False)
     return web.json_response(status, status=200 if status["status"] == "ok" else 503)
 
 
