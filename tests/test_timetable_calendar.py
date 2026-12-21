@@ -408,7 +408,9 @@ class CalendarTokenSecurityTests(unittest.TestCase):
             if isinstance(node, ast.AsyncFunctionDef) and node.name == "calendar_feed"
         )
         endpoint_source = ast.get_source_segment(source, endpoint)
-        self.assertIn('"SELECT user_id FROM users WHERE feed_token = ?"', endpoint_source)
+        self.assertIn('"SELECT users.user_id, user_settings.timezone_name, user_settings.timezone_updated_at "', endpoint_source)
+        self.assertIn('"FROM users LEFT JOIN user_settings ON user_settings.user_id = users.user_id "', endpoint_source)
+        self.assertIn("\"WHERE users.feed_token = ?\"", endpoint_source)
         self.assertIn('"Cache-Control": "no-store, no-cache, must-revalidate, max-age=0"', endpoint_source)
         self.assertIn('"Referrer-Policy": "no-referrer"', endpoint_source)
         self.assertIn('token = request.match_info.get("token") or request.query.get("token", "")', endpoint_source)

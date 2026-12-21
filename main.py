@@ -18,6 +18,7 @@ import warnings
 from collections import deque
 from datetime import date, datetime, time, timezone, timedelta
 from pathlib import Path
+from zoneinfo import ZoneInfo
 from types import SimpleNamespace
 
 from PIL import Image, ImageEnhance, ImageOps, ImageStat
@@ -29,7 +30,8 @@ from aiogram.enums import ParseMode
 from aiogram.filters import Command, CommandStart
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup, ForceReply
 from aiogram.types import BotCommand, BotCommandScopeDefault, BotCommandScopeChat
-from aiogram.types import KeyboardButton, ReplyKeyboardMarkup
+from aiogram.types import KeyboardButton, ReplyKeyboardMarkup, ReplyKeyboardRemove
+from timezonefinder import TimezoneFinder
 
 class BelowWarningFilter(logging.Filter):
     """Keep INFO logs on stdout while routing warnings and errors to stderr."""
@@ -371,8 +373,16 @@ def fold_ics_line(line: str) -> str:
     return "\r\n".join(chunks)
 
 
-def create_ics(schedules) -> bytes:
-    """Build an RFC 5545 feed, using each schedule row's update time for revisions."""
+def create_ics(
+    schedules,
+    timezone_name: str | None = None,
+    timezone_updated_at: str | None = None,
+) -> bytes:
+    """Build an RFC 5545 feed; timezone-aware feeds encode each user's local wall time as UTC."""
+    try:
+        event_timezone = ZoneInfo(timezone_name) if timezone_name else None
+    except (TypeError, ValueError):
+        event_timezone = None
     lines = [
         "BEGIN:VCALENDAR",
         "VERSION:2.0",
@@ -381,6 +391,8 @@ def create_ics(schedules) -> bytes:
         "METHOD:PUBLISH",
         "X-WR-CALNAME:Школьное расписание",
     ]
+    if event_timezone:
+        lines.append(f"X-WR-TIMEZONE:{timezone_name}")
     fallback_stamp = datetime.now(timezone.utc)
 
     for schedule in schedules:
@@ -398,8 +410,18 @@ def create_ics(schedules) -> bytes:
                 revision = revision.astimezone(timezone.utc)
         except (TypeError, ValueError):
             revision = fallback_stamp
+        if timezone_updated_at:
+            try:
+                timezone_revision = datetime.fromisoformat(timezone_updated_at)
+                if timezone_revision.tzinfo is None:
+                    timezone_revision = timezone_revision.replace(tzinfo=timezone.utc)
+                else:
+                    timezone_revision = timezone_revision.astimezone(timezone.utc)
+                revision = max(revision, timezone_revision)
+            except (TypeError, ValueError):
+                pass
         stamp = revision.strftime("%Y%m%dT%H%M%SZ")
-        # SEQUENCE is an integer revision derived from the persisted update timestamp.
+        # SEQUENCE is an integer revision derived from the latest schedule or timezone update.
         sequence = max(0, int(revision.timestamp() * 1_000_000))
 
         # Identify an event by its date and start time, not its list position.
@@ -414,6 +436,14 @@ def create_ics(schedules) -> bytes:
             end_dt = datetime.combine(
                 date.fromisoformat(schedule_date), time.fromisoformat(lesson["end"])
             )
+            if event_timezone:
+                start_dt = start_dt.replace(tzinfo=event_timezone).astimezone(timezone.utc)
+                end_dt = end_dt.replace(tzinfo=event_timezone).astimezone(timezone.utc)
+                start_text = start_dt.strftime("%Y%m%dT%H%M%SZ")
+                end_text = end_dt.strftime("%Y%m%dT%H%M%SZ")
+            else:
+                start_text = start_dt.strftime("%Y%m%dT%H%M%S")
+                end_text = end_dt.strftime("%Y%m%dT%H%M%S")
             title = lesson["subject"]
             if lesson.get("room"):
                 title += f" · каб. {lesson['room']}"
@@ -424,8 +454,8 @@ def create_ics(schedules) -> bytes:
                 f"DTSTAMP:{stamp}",
                 f"LAST-MODIFIED:{stamp}",
                 f"SEQUENCE:{sequence}",
-                f"DTSTART:{start_dt.strftime('%Y%m%dT%H%M%S')}",
-                f"DTEND:{end_dt.strftime('%Y%m%dT%H%M%S')}",
+                f"DTSTART:{start_text}",
+                f"DTEND:{end_text}",
                 f"SUMMARY:{ics_escape(title)}",
                 f"DESCRIPTION:{ics_escape(description)}",
                 "END:VEVENT",
@@ -660,8 +690,15 @@ async def init_db():
             )
         """)
         columns = await (await db.execute("PRAGMA table_info(user_settings)")).fetchall()
-        if "device_type" not in {row[1] for row in columns}:
+        column_names = {row[1] for row in columns}
+        if "device_type" not in column_names:
             await db.execute("ALTER TABLE user_settings ADD COLUMN device_type TEXT")
+        if "timezone_name" not in column_names:
+            await db.execute("ALTER TABLE user_settings ADD COLUMN timezone_name TEXT")
+        if "timezone_updated_at" not in column_names:
+            await db.execute("ALTER TABLE user_settings ADD COLUMN timezone_updated_at TEXT")
+        if "pending_timezone_name" not in column_names:
+            await db.execute("ALTER TABLE user_settings ADD COLUMN pending_timezone_name TEXT")
         await db.execute("""
             CREATE TABLE IF NOT EXISTS support_sessions (
                 user_id INTEGER PRIMARY KEY,
@@ -829,7 +866,9 @@ async def calendar_feed(request: web.Request):
         )
     async with database_connection() as db:
         cursor = await db.execute(
-            "SELECT user_id FROM users WHERE feed_token = ?", (token,)
+            "SELECT users.user_id, user_settings.timezone_name, user_settings.timezone_updated_at "
+            "FROM users LEFT JOIN user_settings ON user_settings.user_id = users.user_id "
+            "WHERE users.feed_token = ?", (token,)
         )
         row = await cursor.fetchone()
 
@@ -837,7 +876,7 @@ async def calendar_feed(request: web.Request):
         raise web.HTTPNotFound(text="Calendar feed not found")
 
     schedules = await get_user_schedules(row[0])
-    body = create_ics(schedules)
+    body = create_ics(schedules, timezone_name=row[1], timezone_updated_at=row[2])
     return web.Response(
         body=body,
         content_type="text/calendar",
@@ -1265,6 +1304,76 @@ async def health(request: web.Request):
     return web.json_response(status, status=200 if status["status"] == "ok" else 503)
 
 
+def timezone_confirmation_keyboard(user_id: int):
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="✅ Всё верно", callback_data=f"timezone:confirm:{user_id}")],
+        [InlineKeyboardButton(text="↩️ Отменить", callback_data=f"timezone:cancel:{user_id}")],
+    ])
+
+
+def timezone_location_keyboard():
+    return ReplyKeyboardMarkup(
+        keyboard=[[KeyboardButton(text="📍 Отправить геопозицию", request_location=True)]],
+        resize_keyboard=True,
+        one_time_keyboard=True,
+        input_field_placeholder="Нажми кнопку, чтобы определить часовой пояс",
+    )
+
+
+_timezone_finder = TimezoneFinder()
+
+
+def timezone_for_coordinates(latitude: float, longitude: float):
+    """Resolve coordinates to an IANA timezone; never persist the coordinates."""
+    try:
+        name = _timezone_finder.timezone_at(lat=float(latitude), lng=float(longitude))
+        if name:
+            ZoneInfo(name)
+            return name
+    except (TypeError, ValueError, KeyError, OSError):
+        return None
+    return None
+
+
+async def get_user_timezone(user_id: int):
+    async with database_connection() as db:
+        cursor = await db.execute(
+            "SELECT timezone_name FROM user_settings WHERE user_id = ?", (user_id,)
+        )
+        row = await cursor.fetchone()
+    if not row or not row[0]:
+        return None
+    try:
+        ZoneInfo(row[0])
+    except (TypeError, ValueError, KeyError):
+        return None
+    return row[0]
+
+
+async def save_user_timezone(user_id: int, timezone_name: str):
+    ZoneInfo(timezone_name)
+    async with database_connection() as db:
+        await db.execute(
+            "INSERT INTO user_settings (user_id, timezone_name, timezone_updated_at) VALUES (?, ?, ?) "
+            "ON CONFLICT(user_id) DO UPDATE SET "
+            "timezone_name=excluded.timezone_name, timezone_updated_at=excluded.timezone_updated_at, "
+            "pending_timezone_name=NULL",
+            (user_id, timezone_name, datetime.now(timezone.utc).isoformat()),
+        )
+        await db.commit()
+
+
+async def save_pending_timezone(user_id: int, timezone_name: str):
+    ZoneInfo(timezone_name)
+    async with database_connection() as db:
+        await db.execute(
+            "INSERT INTO user_settings (user_id, pending_timezone_name) VALUES (?, ?) "
+            "ON CONFLICT(user_id) DO UPDATE SET pending_timezone_name=excluded.pending_timezone_name",
+            (user_id, timezone_name),
+        )
+        await db.commit()
+
+
 def device_choice_keyboard(user_id: int):
     return InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text="🍎 iPhone", callback_data=f"device:iphone:{user_id}")],
@@ -1318,6 +1427,17 @@ async def cmd_start(message: types.Message):
             )
             await db.commit()
 
+    timezone_name = await get_user_timezone(user_id)
+    if not timezone_name:
+        await message.answer(
+            "🌍 <b>Определим твой часовой пояс</b>\n\n"
+            "Нажми кнопку ниже и отправь геопозицию. Я сохраню только часовой пояс — сами координаты не записываю.\n"
+            "Если не хочешь отправлять геопозицию, используй команду /timezone Europe/Warsaw, заменив её на свой часовой пояс.",
+            parse_mode=ParseMode.HTML,
+            reply_markup=timezone_location_keyboard(),
+        )
+        return
+
     device = await get_user_device(user_id)
     if not device:
         await message.answer(
@@ -1360,6 +1480,121 @@ async def cmd_start(message: types.Message):
         "/subscribe — получить свою ссылку на календарь\n"
         "/help — открыть эту инструкцию"
     , parse_mode=ParseMode.HTML, reply_markup=main_menu_reply_keyboard())
+
+
+@dp.message(F.location)
+async def handle_timezone_location(message: types.Message):
+    location = message.location
+    timezone_name = timezone_for_coordinates(location.latitude, location.longitude)
+    if not timezone_name:
+        await message.answer(
+            "Не удалось определить часовой пояс по этой геопозиции.\n"
+            "Укажи его вручную командой, например <code>/timezone Europe/Warsaw</code>.",
+            parse_mode=ParseMode.HTML,
+            reply_markup=ReplyKeyboardRemove(),
+        )
+        return
+    await save_pending_timezone(message.from_user.id, timezone_name)
+    await message.answer(
+        f"📍 Определён часовой пояс: <b>{html.escape(timezone_name)}</b>.\n"
+        "Проверь, всё ли верно. Координаты не сохраняются — только выбранный часовой пояс.",
+        parse_mode=ParseMode.HTML,
+        reply_markup=timezone_confirmation_keyboard(message.from_user.id),
+    )
+
+
+@dp.callback_query(F.data.startswith("timezone:"))
+async def confirm_timezone_choice(callback: CallbackQuery):
+    try:
+        _, action, raw_user_id = callback.data.split(":")
+        owner_id = int(raw_user_id)
+        if action not in {"confirm", "cancel"}:
+            raise ValueError("Unsupported timezone action")
+    except (ValueError, AttributeError):
+        await callback.answer("Не удалось распознать выбор часового пояса.", show_alert=True)
+        return
+    if owner_id != callback.from_user.id:
+        await callback.answer("Этот выбор принадлежит другому пользователю.", show_alert=True)
+        return
+
+    async with database_connection() as db:
+        cursor = await db.execute(
+            "SELECT pending_timezone_name FROM user_settings WHERE user_id = ?", (owner_id,)
+        )
+        row = await cursor.fetchone()
+        pending_name = row[0] if row else None
+        if not pending_name:
+            await callback.answer("Предложение уже использовано или устарело.", show_alert=True)
+            return
+        if action == "confirm":
+            await db.execute(
+                "UPDATE user_settings SET timezone_name = ?, timezone_updated_at = ?, "
+                "pending_timezone_name = NULL WHERE user_id = ?",
+                (pending_name, datetime.now(timezone.utc).isoformat(), owner_id),
+            )
+        else:
+            await db.execute(
+                "UPDATE user_settings SET pending_timezone_name = NULL WHERE user_id = ?",
+                (owner_id,),
+            )
+        await db.commit()
+
+    await callback.answer("Часовой пояс сохранён." if action == "confirm" else "Выбор отменён.")
+    if callback.message:
+        await callback.message.edit_reply_markup(reply_markup=None)
+        if action == "cancel":
+            await callback.message.answer(
+                "Определение отменено. Можешь повторить /timezone или указать часовой пояс вручную.",
+                reply_markup=main_menu_reply_keyboard(),
+            )
+            return
+        device = await get_user_device(owner_id)
+        await callback.message.answer(
+            f"✅ Часовой пояс сохранён: <b>{html.escape(pending_name)}</b>.\n"
+            "Календарь будет учитывать переходы на летнее и зимнее время.",
+            parse_mode=ParseMode.HTML,
+            reply_markup=main_menu_reply_keyboard(),
+        )
+        if not device:
+            await callback.message.answer(
+                "📱 <b>Теперь выбери устройство для календаря:</b>",
+                parse_mode=ParseMode.HTML,
+                reply_markup=device_choice_keyboard(owner_id),
+            )
+
+
+@dp.message(Command("timezone"))
+async def cmd_timezone(message: types.Message):
+    parts = (message.text or "").split(maxsplit=1)
+    if len(parts) == 2:
+        timezone_name = parts[1].strip()
+        try:
+            ZoneInfo(timezone_name)
+        except (TypeError, ValueError, KeyError):
+            await message.answer(
+                "Неизвестный часовой пояс. Используй формат IANA, например <code>Europe/Warsaw</code> или <code>Asia/Yekaterinburg</code>.",
+                parse_mode=ParseMode.HTML,
+            )
+            return
+        await save_user_timezone(message.from_user.id, timezone_name)
+        await message.answer(
+            f"✅ Часовой пояс сохранён: <b>{html.escape(timezone_name)}</b>. Календарь будет учитывать переходы на летнее и зимнее время.",
+            parse_mode=ParseMode.HTML,
+            reply_markup=main_menu_reply_keyboard(),
+        )
+        if not await get_user_device(message.from_user.id):
+            await message.answer(
+                "📱 <b>Теперь выбери устройство для календаря:</b>",
+                parse_mode=ParseMode.HTML,
+                reply_markup=device_choice_keyboard(message.from_user.id),
+            )
+        return
+    await message.answer(
+        "🌍 Отправь геопозицию кнопкой ниже, чтобы определить часовой пояс автоматически.\n"
+        "Если не хочешь делиться геопозицией, отправь команду с часовым поясом, например: <code>/timezone Europe/Warsaw</code>.",
+        parse_mode=ParseMode.HTML,
+        reply_markup=timezone_location_keyboard(),
+    )
 
 
 @dp.message(Command("device"))
@@ -1436,6 +1671,7 @@ async def cmd_help(message: types.Message):
         "/edit — редактирование уроков\n"
         "/queue — статус обработки фото\n"
         "/settings — настройки уведомлений\n"
+        "/timezone — определить или изменить часовой пояс\n"
         "/delete_data — удалить мои данные\n"
         "/rotate_link — заменить ссылку календаря\n"
         "/support — помощь\n"
@@ -4035,18 +4271,20 @@ async def show_cabinet(target, user_id: int):
             (user_id, date.today().isoformat()),
         )
         next_day = await cursor.fetchone()
-        cursor = await db.execute("SELECT change_notifications FROM user_settings WHERE user_id = ?", (user_id,))
+        cursor = await db.execute("SELECT change_notifications, timezone_name FROM user_settings WHERE user_id = ?", (user_id,))
         setting = await cursor.fetchone()
     next_text = "Пока нет сохранённых уроков."
     if next_day:
         next_text = f"{date.fromisoformat(next_day[0]).strftime('%d.%m.%Y')}: {len(json.loads(next_day[1]))} уроков"
     notifications = "включены" if not setting or setting[0] else "выключены"
+    timezone_label = setting[1] if setting and setting[1] else "не определён"
     await target.answer(
         "👤 <b>Личный кабинет</b>\n\n"
         f"📅 Ближайшее расписание: <b>{html.escape(next_text)}</b>\n"
         f"📷 Фото за последние 24 часа: <b>{used}/{MAX_PHOTOS_PER_24H}</b>\n"
         f"⏳ Запросов в очереди: <b>{queued}</b>\n"
-        f"🔔 Уведомления об изменениях: <b>{notifications}</b>\n\n"
+        f"🔔 Уведомления об изменениях: <b>{notifications}</b>\n"
+        f"🌍 Часовой пояс: <b>{html.escape(timezone_label)}</b>\n\n"
         "Твоя персональная ссылка на календарь:\n"
         f"<code>{html.escape(url)}</code>",
         parse_mode=ParseMode.HTML,
@@ -4827,6 +5065,7 @@ USER_BOT_COMMANDS = [
     BotCommand(command="edit", description="Изменить расписание"),
     BotCommand(command="queue", description="Статус обработки фото"),
     BotCommand(command="settings", description="Настройки уведомлений"),
+    BotCommand(command="timezone", description="Часовой пояс"),
     BotCommand(command="subscribe", description="Ссылка на календарь"),
     BotCommand(command="device", description="Выбрать устройство"),
     BotCommand(command="rotate_link", description="Заменить ссылку календаря"),
