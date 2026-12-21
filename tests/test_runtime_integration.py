@@ -1356,6 +1356,71 @@ class RuntimeIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(await app.get_user_timezone(71411))
 
 
+    async def test_support_ticket_history_is_persistent_and_scoped_to_requesting_user(self):
+        now = app.datetime.now(app.timezone.utc).isoformat()
+        async with app.database_connection() as db:
+            first = await db.execute(
+                "INSERT INTO support_tickets (user_id, username, full_name, status, created_at, updated_at) VALUES (?, ?, ?, 'answered', ?, ?)",
+                (81001, "student_a", "Student A", now, now),
+            )
+            first_id = first.lastrowid
+            await db.execute(
+                "INSERT INTO support_messages (ticket_id, sender_id, sender_role, body, created_at) VALUES (?, ?, 'user', ?, ?)",
+                (first_id, 81001, "Моё обращение", now),
+            )
+            await db.execute(
+                "INSERT INTO support_messages (ticket_id, sender_id, sender_role, body, created_at) VALUES (?, ?, 'staff', ?, ?)",
+                (first_id, 90001, "Ответ поддержки", now),
+            )
+            second = await db.execute(
+                "INSERT INTO support_tickets (user_id, username, full_name, status, created_at, updated_at) VALUES (?, ?, ?, 'open', ?, ?)",
+                (81002, "student_b", "Student B", now, now),
+            )
+            await db.execute(
+                "INSERT INTO support_messages (ticket_id, sender_id, sender_role, body, created_at) VALUES (?, ?, 'user', ?, ?)",
+                (second.lastrowid, 81002, "Чужое обращение", now),
+            )
+            await db.commit()
+
+        own_history = FakeMessage(81001)
+        await app.send_support_history(own_history, 81001, staff_view=False)
+        own_text = "\n".join(own_history.answers)
+        self.assertIn("Моё обращение", own_text)
+        self.assertIn("Ответ поддержки", own_text)
+        self.assertNotIn("Чужое обращение", own_text)
+        self.assertNotIn("Student B", own_text)
+
+        async with app.database_connection() as db:
+            await db.execute(
+                "INSERT INTO admin_users (user_id, role, added_by, created_at) VALUES (?, 'owner', ?, ?)",
+                (90001, 90001, now),
+            )
+            await db.commit()
+        staff_history = FakeMessage(90001)
+        await app.send_support_history(staff_history, 90001, staff_view=True)
+        staff_text = "\n".join(staff_history.answers)
+        self.assertIn("Student A", staff_text)
+        self.assertIn("Student B", staff_text)
+
+    async def test_ordinary_user_cannot_open_staff_support_history(self):
+        now = app.datetime.now(app.timezone.utc).isoformat()
+        async with app.database_connection() as db:
+            await db.execute(
+                "INSERT INTO support_tickets (user_id, full_name, status, created_at, updated_at) VALUES (?, ?, 'open', ?, ?)",
+                (81003, "Student C", now, now),
+            )
+            await db.commit()
+        denied = FakeMessage(81003)
+        await app.send_support_history(denied, 81003, staff_view=True)
+        self.assertTrue(any("Нет доступа" in answer for answer in denied.answers))
+        self.assertFalse(any("Student C" in answer for answer in denied.answers))
+
+    async def test_support_reply_session_schema_migrates_ticket_id_column(self):
+        async with app.database_connection() as db:
+            columns = await (await db.execute("PRAGMA table_info(support_reply_sessions)")).fetchall()
+        self.assertIn("ticket_id", {row[1] for row in columns})
+
+
 class CityAutocompleteTests(unittest.TestCase):
     def test_prefix_match_places_expected_city_first(self):
         self.assertEqual(app.city_suggestions("Екате")[0], "Екатеринбург")

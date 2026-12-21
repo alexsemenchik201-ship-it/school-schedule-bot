@@ -720,9 +720,37 @@ async def init_db():
             CREATE TABLE IF NOT EXISTS support_reply_sessions (
                 admin_id INTEGER PRIMARY KEY,
                 user_id INTEGER NOT NULL,
+                ticket_id INTEGER,
                 started_at TEXT NOT NULL
             )
         """)
+        reply_session_columns = await (await db.execute("PRAGMA table_info(support_reply_sessions)")).fetchall()
+        if "ticket_id" not in {row[1] for row in reply_session_columns}:
+            await db.execute("ALTER TABLE support_reply_sessions ADD COLUMN ticket_id INTEGER")
+        await db.execute("""
+            CREATE TABLE IF NOT EXISTS support_tickets (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER NOT NULL,
+                username TEXT,
+                full_name TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'open' CHECK(status IN ('open', 'answered', 'closed')),
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            )
+        """)
+        await db.execute("""
+            CREATE TABLE IF NOT EXISTS support_messages (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                ticket_id INTEGER NOT NULL,
+                sender_id INTEGER NOT NULL,
+                sender_role TEXT NOT NULL CHECK(sender_role IN ('user', 'staff')),
+                body TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                FOREIGN KEY(ticket_id) REFERENCES support_tickets(id) ON DELETE CASCADE
+            )
+        """)
+        await db.execute("CREATE INDEX IF NOT EXISTS idx_support_tickets_user_created ON support_tickets(user_id, created_at DESC)")
+        await db.execute("CREATE INDEX IF NOT EXISTS idx_support_messages_ticket_created ON support_messages(ticket_id, created_at)")
         await db.execute("""
             CREATE TABLE IF NOT EXISTS photo_archive (
                 request_id TEXT PRIMARY KEY,
@@ -4112,12 +4140,13 @@ async def handle_schedule(message: types.Message):
     # A support team member can reply directly after pressing the button on a forwarded request.
     async with database_connection() as db:
         cursor = await db.execute(
-            "SELECT user_id FROM support_reply_sessions WHERE admin_id = ?",
+            "SELECT user_id, ticket_id FROM support_reply_sessions WHERE admin_id = ?",
             (message.from_user.id,),
         )
         reply_session = await cursor.fetchone()
     if reply_session:
         target_user_id = int(reply_session[0])
+        ticket_id = reply_session[1]
         if not await admin_has_access(message.from_user.id, ("owner", "admin", "moderator")):
             async with database_connection() as db:
                 await db.execute("DELETE FROM support_reply_sessions WHERE admin_id = ?", (message.from_user.id,))
@@ -4130,6 +4159,18 @@ async def handle_schedule(message: types.Message):
                 "💬 <b>Ответ поддержки:</b>\n" + html.escape(message.text[:3500]),
                 parse_mode=ParseMode.HTML,
             )
+            if ticket_id:
+                now = datetime.now(timezone.utc).isoformat()
+                async with database_connection() as db:
+                    await db.execute(
+                        "INSERT INTO support_messages (ticket_id, sender_id, sender_role, body, created_at) VALUES (?, ?, 'staff', ?, ?)",
+                        (ticket_id, message.from_user.id, message.text[:3500], now),
+                    )
+                    await db.execute(
+                        "UPDATE support_tickets SET status='answered', updated_at=? WHERE id=?",
+                        (now, ticket_id),
+                    )
+                    await db.commit()
             await write_admin_audit(message.from_user.id, "support_reply_sent", target_user_id, "quick_reply")
             await message.answer("✅ Ответ отправлен пользователю.")
         except Exception as exc:
@@ -4153,6 +4194,18 @@ async def handle_schedule(message: types.Message):
             await message.answer("Обращения в поддержку пока не настроены. Попробуй позже.")
         else:
             user = message.from_user
+            now = datetime.now(timezone.utc).isoformat()
+            async with database_connection() as db:
+                cursor = await db.execute(
+                    "INSERT INTO support_tickets (user_id, username, full_name, status, created_at, updated_at) VALUES (?, ?, ?, 'open', ?, ?)",
+                    (user.id, user.username, user.full_name or "не указано", now, now),
+                )
+                ticket_id = cursor.lastrowid
+                await db.execute(
+                    "INSERT INTO support_messages (ticket_id, sender_id, sender_role, body, created_at) VALUES (?, ?, 'user', ?, ?)",
+                    (ticket_id, user.id, message.text[:3500], now),
+                )
+                await db.commit()
             delivered = 0
             for admin_id in admin_ids:
                 try:
@@ -4167,7 +4220,7 @@ async def handle_schedule(message: types.Message):
                         reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
                             InlineKeyboardButton(
                                 text="↩️ Ответить пользователю",
-                                callback_data=f"supportreply:{user.id}",
+                                callback_data=f"supportticketreply:{ticket_id}",
                             )
                         ]]),
                     )
@@ -4474,6 +4527,7 @@ def dashboard_keyboard():
         [InlineKeyboardButton(text="🕘 История и восстановление", callback_data="cabinet:history")],
         [InlineKeyboardButton(text="⚙️ Настройки", callback_data="cabinet:settings")],
         [InlineKeyboardButton(text="👤 Личный кабинет", callback_data="cabinet:open")],
+        [InlineKeyboardButton(text="📨 История обращений", callback_data="supporthistory:user")],
         [InlineKeyboardButton(text="🧪 О бета-версии", callback_data="beta:info")],
     ])
 
@@ -4882,6 +4936,72 @@ async def cmd_cancel(message: types.Message):
         await message.answer("Нет активного режима, который нужно закрыть.")
 
 
+@dp.message(Command("support_history"))
+async def cmd_support_history(message: types.Message):
+    if not await admin_has_access(message.from_user.id, ("owner", "admin", "moderator")):
+        await message.answer("История обращений доступна только владельцу, администраторам и модераторам.")
+        return
+    await send_support_history(message, message.from_user.id, staff_view=True)
+
+
+@dp.message(Command("history"))
+async def cmd_user_support_history(message: types.Message):
+    await send_support_history(message, message.from_user.id, staff_view=False)
+
+
+async def send_support_history(target, user_id: int, staff_view: bool):
+    if staff_view and not await admin_has_access(user_id, ("owner", "admin", "moderator")):
+        await target.answer("Нет доступа к истории поддержки.")
+        return
+    async with database_connection() as db:
+        if staff_view:
+            cursor = await db.execute(
+                "SELECT id, user_id, full_name, username, status, created_at FROM support_tickets ORDER BY updated_at DESC LIMIT 10"
+            )
+        else:
+            cursor = await db.execute(
+                "SELECT id, user_id, full_name, username, status, created_at FROM support_tickets WHERE user_id=? ORDER BY updated_at DESC LIMIT 10",
+                (user_id,),
+            )
+        tickets = await cursor.fetchall()
+        if not tickets:
+            await target.answer("📨 История обращений пока пуста.")
+            return
+        blocks = ["📨 <b>История обращений</b>"]
+        for ticket_id, ticket_user_id, full_name, username, status, created_at in tickets:
+            cursor = await db.execute(
+                "SELECT sender_role, body FROM support_messages WHERE ticket_id=? ORDER BY created_at DESC LIMIT 4",
+                (ticket_id,),
+            )
+            messages = list(reversed(await cursor.fetchall()))
+            status_text = {"open": "ожидает ответа", "answered": "есть ответ", "closed": "закрыто"}.get(status, status)
+            date_text = created_at[:16].replace("T", " ")
+            ticket_lines = [f"<b>№{ticket_id} · {date_text} · {status_text}</b>"]
+            if staff_view:
+                ticket_lines.append(f"Пользователь: {html.escape(full_name)} (@{html.escape(username or 'нет')}, <code>{ticket_user_id}</code>)")
+            for role, body in messages:
+                label = "Пользователь" if role == "user" else "Поддержка"
+                ticket_lines.append(f"{label}: {html.escape(body[:700])}")
+            blocks.append("\n".join(ticket_lines))
+    chunk = blocks[0]
+    for block in blocks[1:]:
+        candidate = chunk + "\n\n" + block
+        if len(candidate) > 3800:
+            await target.answer(chunk, parse_mode=ParseMode.HTML)
+            chunk = block
+        else:
+            chunk = candidate
+    if chunk:
+        await target.answer(chunk, parse_mode=ParseMode.HTML)
+
+
+@dp.callback_query(F.data == "supporthistory:user")
+async def support_history_button(callback: CallbackQuery):
+    await callback.answer()
+    if callback.message:
+        await send_support_history(callback.message, callback.from_user.id, staff_view=False)
+
+
 @dp.message(Command("support"))
 async def cmd_support(message: types.Message):
     if not await get_support_admin_ids():
@@ -4904,27 +5024,33 @@ async def cmd_support(message: types.Message):
     await message.answer("🆘 Напиши одним сообщением, что случилось. Я передам его администратору. Для выхода отправь /cancel.")
 
 
-@dp.callback_query(F.data.startswith("supportreply:"))
+@dp.callback_query(F.data.startswith("supportticketreply:"))
 async def start_quick_support_reply(callback: CallbackQuery):
     if not await admin_has_access(callback.from_user.id, ("owner", "admin", "moderator")):
         await callback.answer("Нет доступа к поддержке.", show_alert=True)
         return
     try:
-        target_user_id = int(callback.data.split(":", 1)[1])
+        ticket_id = int(callback.data.split(":", 1)[1])
     except (ValueError, IndexError):
         await callback.answer("Некорректное обращение.", show_alert=True)
         return
     async with database_connection() as db:
+        cursor = await db.execute("SELECT user_id FROM support_tickets WHERE id = ?", (ticket_id,))
+        ticket = await cursor.fetchone()
+        if not ticket:
+            await callback.answer("Обращение не найдено.", show_alert=True)
+            return
+        target_user_id = int(ticket[0])
         await db.execute(
-            "INSERT INTO support_reply_sessions (admin_id, user_id, started_at) VALUES (?, ?, ?) "
-            "ON CONFLICT(admin_id) DO UPDATE SET user_id=excluded.user_id, started_at=excluded.started_at",
-            (callback.from_user.id, target_user_id, datetime.now(timezone.utc).isoformat()),
+            "INSERT INTO support_reply_sessions (admin_id, user_id, ticket_id, started_at) VALUES (?, ?, ?, ?) "
+            "ON CONFLICT(admin_id) DO UPDATE SET user_id=excluded.user_id, ticket_id=excluded.ticket_id, started_at=excluded.started_at",
+            (callback.from_user.id, target_user_id, ticket_id, datetime.now(timezone.utc).isoformat()),
         )
         await db.commit()
     await callback.answer("Режим ответа включён.")
     if callback.message:
         await callback.message.answer(
-            f"✍️ Напиши ответ пользователю <code>{target_user_id}</code> одним сообщением. "
+            f"✍️ Ответ на обращение №{ticket_id} пользователю <code>{target_user_id}</code>. "
             "Для отмены отправь /cancel.",
             parse_mode=ParseMode.HTML,
         )
@@ -4940,8 +5066,23 @@ async def cmd_support_reply(message: types.Message):
         await message.answer("Формат: /reply USER_ID текст ответа")
         return
     try:
-        await bot.send_message(int(parts[1]), "💬 <b>Ответ поддержки:</b>\n" + html.escape(parts[2]), parse_mode=ParseMode.HTML)
-        await write_admin_audit(message.from_user.id, "support_reply_sent", int(parts[1]))
+        target_user_id = int(parts[1])
+        await bot.send_message(target_user_id, "💬 <b>Ответ поддержки:</b>\n" + html.escape(parts[2]), parse_mode=ParseMode.HTML)
+        now = datetime.now(timezone.utc).isoformat()
+        async with database_connection() as db:
+            cursor = await db.execute(
+                "SELECT id FROM support_tickets WHERE user_id = ? ORDER BY created_at DESC LIMIT 1",
+                (target_user_id,),
+            )
+            ticket = await cursor.fetchone()
+            if ticket:
+                await db.execute(
+                    "INSERT INTO support_messages (ticket_id, sender_id, sender_role, body, created_at) VALUES (?, ?, 'staff', ?, ?)",
+                    (ticket[0], message.from_user.id, parts[2][:3500], now),
+                )
+                await db.execute("UPDATE support_tickets SET status='answered', updated_at=? WHERE id=?", (now, ticket[0]))
+                await db.commit()
+        await write_admin_audit(message.from_user.id, "support_reply_sent", target_user_id)
         await message.answer("✅ Ответ отправлен.")
     except Exception:
         await message.answer("Не удалось отправить ответ этому пользователю.")
@@ -5365,12 +5506,14 @@ USER_BOT_COMMANDS = [
     BotCommand(command="rotate_link", description="Заменить ссылку календаря"),
     BotCommand(command="help", description="Инструкция"),
     BotCommand(command="support", description="Написать в поддержку"),
+    BotCommand(command="history", description="История моих обращений"),
     BotCommand(command="cancel", description="Отменить действие"),
     BotCommand(command="delete_data", description="Удалить мои данные"),
 ]
 
 SUPPORT_BOT_COMMANDS = USER_BOT_COMMANDS + [
     BotCommand(command="admin", description="Панель команды"),
+    BotCommand(command="support_history", description="История всех обращений"),
     BotCommand(command="reply", description="Ответить пользователю"),
     BotCommand(command="myid", description="Показать мой Telegram ID"),
 ]
