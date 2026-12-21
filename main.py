@@ -465,7 +465,8 @@ def create_ics(
                 "END:VEVENT",
             ])
 
-    lines.extend(build_work_ics_events(work_shifts or [], timezone_name, fallback_stamp))
+    if work_shifts:
+        lines.extend(build_work_ics_events(work_shifts, timezone_name, fallback_stamp))
     lines.append("END:VCALENDAR")
     return ("\r\n".join(fold_ics_line(line) for line in lines) + "\r\n").encode("utf-8")
 
