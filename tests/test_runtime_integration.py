@@ -71,6 +71,23 @@ class OCRScopeGuardTests(unittest.TestCase):
         )
         self.assertEqual(app.SCHEDULE_OCR_SYSTEM_PROMPT, expected)
 
+    def test_ocr_provider_error_logging_never_includes_response_payload(self):
+        import ast
+        import inspect
+
+        source = inspect.getsource(app.recognize_schedule_images)
+        tree = ast.parse(source)
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Attribute):
+                continue
+            if not isinstance(node.func.value, ast.Name) or node.func.value.id != "logger":
+                continue
+            if node.func.attr not in {"debug", "info", "warning", "error", "exception"}:
+                continue
+            rendered_call = ast.unparse(node)
+            self.assertNotIn("error_message", rendered_call)
+            self.assertNotIn("payload", rendered_call)
+
     def test_small_portrait_timetable_is_split_and_enlarged_for_ocr(self):
         image = app.Image.new("RGB", (720, 1024), "white")
         output = app.io.BytesIO()
