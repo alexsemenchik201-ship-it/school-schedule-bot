@@ -354,7 +354,7 @@ def parse_week_schedule(text: str):
 def ics_escape(value: str) -> str:
     value = str(value or "")
     value = value.replace("\\", "\\\\").replace("\r\n", "\n")
-    value = value.replace("\n", "\\n").replace("\r", "\\n")
+    value = value.replace("\n", "\n").replace("\r", "\n")
     value = value.replace(";", "\\;").replace(",", "\\,")
     return value
 
@@ -1447,20 +1447,20 @@ def beta_notice_text():
 def device_calendar_instructions(device: str):
     if device == "android":
         return (
-            "<b>Android — подключение Google Calendar:</b>\\n"
+            "<b>Android — подключение Google Calendar:</b>\n"
             "1️⃣ Открой Chrome на телефоне и перейди на "
-            "<a href=\"https://calendar.google.com/calendar/u/0/r/settings/addbyurl\">страницу добавления календаря Google</a>.\\n"
-            "2️⃣ Войди в тот же Google-аккаунт, который добавлен в приложение Google Calendar.\\n"
+            "<a href=\"https://calendar.google.com/calendar/u/0/r/settings/addbyurl\">страницу добавления календаря Google</a>.\n"
+            "2️⃣ Войди в тот же Google-аккаунт, который добавлен в приложение Google Calendar.\n"
             "3️⃣ Нажми ⋮ в Chrome и включи «Версия для ПК» (Desktop site). "
-            "В мобильном приложении Google Calendar подписка по URL недоступна.\\n"
-            "4️⃣ В веб-версии найди слева «Другие календари», нажми «+» и выбери «Добавить по URL» (From URL).\\n"
+            "В мобильном приложении Google Calendar подписка по URL недоступна.\n"
+            "4️⃣ В веб-версии найди слева «Другие календари», нажми «+» и выбери «Добавить по URL» (From URL).\n"
             "5️⃣ Вставь персональную ссылку бота и нажми «Добавить календарь». "
-            "Не выбирай импорт файла — нужна именно подписка по URL, чтобы получать обновления.\\n"
+            "Не выбирай импорт файла — нужна именно подписка по URL, чтобы получать обновления.\n"
             "6️⃣ Открой приложение Google Calendar на Android → ☰ → «Настройки». "
-            "Выбери нужный Google-аккаунт и новый календарь, затем включи синхронизацию.\\n"
+            "Выбери нужный Google-аккаунт и новый календарь, затем включи синхронизацию.\n"
             "Если на телефоне не получается открыть форму в режиме «Версия для ПК», "
             "добавь календарь с компьютера в том же Google-аккаунте. "
-            "После добавления календарь появится в приложении Android после синхронизации.\\n"
+            "После добавления календарь появится в приложении Android после синхронизации.\n"
             "Подробнее: <a href=\"https://support.google.com/calendar/answer/37100?hl=ru\">справка Google Calendar</a>."
         )
     return (
