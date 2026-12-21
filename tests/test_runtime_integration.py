@@ -1328,6 +1328,18 @@ class RuntimeIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("DTSTART:20260715T063000Z", summer)
         self.assertIn("DTEND:20260715T071000Z", summer)
 
+
+    def test_timezone_change_advances_event_revision_without_changing_uid(self):
+        lesson = [{"start": "08:30", "end": "09:10", "subject": "Математика", "teacher": "", "room": ""}]
+        feed = app.create_ics(
+            [("2026-01-15", lesson, "2026-01-01T00:00:00+00:00")],
+            timezone_name="Europe/Warsaw",
+            timezone_updated_at="2026-01-02T00:00:00+00:00",
+        ).decode("utf-8")
+        self.assertIn("UID:school-2026-01-15-083000-0@helpingrasp", feed)
+        self.assertIn("DTSTAMP:20260102T000000Z", feed)
+        self.assertIn("LAST-MODIFIED:20260102T000000Z", feed)
+
     def test_ics_without_saved_timezone_keeps_legacy_floating_times(self):
         lessons = [{"start": "08:30", "end": "09:10", "subject": "Математика", "teacher": "", "room": ""}]
         calendar = app.create_ics([("2026-01-15", lessons)]).decode("utf-8")
