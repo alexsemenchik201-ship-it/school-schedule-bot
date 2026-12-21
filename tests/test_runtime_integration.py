@@ -250,6 +250,51 @@ class RuntimeIntegrationTests(unittest.IsolatedAsyncioTestCase):
             row = await cursor.fetchone()
             return row[0]
 
+    async def test_staging_new_week_replaces_only_same_users_old_pending_drafts(self):
+        week_start = date(2026, 12, 14)
+        old_lessons = [{"start": "08:30", "end": "09:10", "subject": "Старый черновик", "teacher": "", "room": ""}]
+        saved_lessons = [{"start": "09:20", "end": "10:00", "subject": "Уже сохранено", "teacher": "", "room": ""}]
+        await app.get_feed_token(71301)
+        await app.get_feed_token(71302)
+        async with app.database_connection() as db:
+            for user_id, day in ((71301, week_start), (71301, week_start + app.timedelta(days=1)),
+                                 (71302, week_start + app.timedelta(days=1))):
+                await db.execute(
+                    "INSERT INTO pending_schedules (user_id, schedule_date, lessons_json, created_at) VALUES (?, ?, ?, ?)",
+                    (user_id, day.isoformat(), app.json.dumps(old_lessons, ensure_ascii=False), app.datetime.now(app.timezone.utc).isoformat()),
+                )
+            await db.execute(
+                "INSERT INTO schedules (user_id, schedule_date, lessons_json, updated_at) VALUES (?, ?, ?, ?)",
+                (71301, (week_start + app.timedelta(days=1)).isoformat(), app.json.dumps(saved_lessons, ensure_ascii=False), app.datetime.now(app.timezone.utc).isoformat()),
+            )
+            await db.commit()
+
+        new_lessons = [{"start": "08:00", "end": "08:40", "subject": "Новый черновик", "teacher": "", "room": ""}]
+        await app.stage_week(71301, {week_start: new_lessons})
+
+        async with app.database_connection() as db:
+            cursor = await db.execute(
+                "SELECT schedule_date, lessons_json FROM pending_schedules WHERE user_id = ? ORDER BY schedule_date",
+                (71301,),
+            )
+            user_pending = await cursor.fetchall()
+            cursor = await db.execute(
+                "SELECT COUNT(*) FROM pending_schedules WHERE user_id = ?",
+                (71302,),
+            )
+            other_user_pending = (await cursor.fetchone())[0]
+            cursor = await db.execute(
+                "SELECT lessons_json FROM schedules WHERE user_id = ? AND schedule_date = ?",
+                (71301, (week_start + app.timedelta(days=1)).isoformat()),
+            )
+            preserved_saved_schedule = (await cursor.fetchone())[0]
+
+        self.assertEqual(len(user_pending), 1)
+        self.assertEqual(user_pending[0][0], week_start.isoformat())
+        self.assertEqual(app.json.loads(user_pending[0][1]), new_lessons)
+        self.assertEqual(other_user_pending, 1)
+        self.assertEqual(app.json.loads(preserved_saved_schedule), saved_lessons)
+
     async def test_parallel_first_use_creates_one_stable_calendar_token(self):
         tokens = await asyncio.gather(*(app.get_feed_token(71001) for _ in range(20)))
         self.assertEqual(len(set(tokens)), 1)

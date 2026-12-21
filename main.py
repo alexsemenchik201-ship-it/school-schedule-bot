@@ -3794,15 +3794,28 @@ def week_confirmation_keyboard(week_start: date):
 
 
 async def stage_week(user_id: int, schedules: dict):
+    """Replace this user's pending drafts for the target week as one transaction."""
+    if not schedules:
+        return
+    week_start = min(schedules) - timedelta(days=min(schedules).weekday())
+    week_end = week_start + timedelta(days=5)
+    if any(day < week_start or day > week_end for day in schedules):
+        raise ValueError("A staged timetable must contain dates from one Monday-Saturday week")
+
     async with database_connection() as db:
+        # A newer upload supersedes all earlier unconfirmed drafts for this week.
+        # Saved schedules are deliberately untouched until confirm_week is pressed.
+        await db.execute("BEGIN IMMEDIATE")
+        await db.execute(
+            "DELETE FROM pending_schedules WHERE user_id = ? AND schedule_date BETWEEN ? AND ?",
+            (user_id, week_start.isoformat(), week_end.isoformat()),
+        )
+        now = datetime.now(timezone.utc).isoformat()
         for schedule_date, lessons in schedules.items():
             await db.execute(
                 """INSERT INTO pending_schedules (user_id, schedule_date, lessons_json, created_at)
-                   VALUES (?, ?, ?, ?)
-                   ON CONFLICT(user_id, schedule_date) DO UPDATE SET
-                     lessons_json = excluded.lessons_json, created_at = excluded.created_at""",
-                (user_id, schedule_date.isoformat(), json.dumps(lessons, ensure_ascii=False),
-                 datetime.now(timezone.utc).isoformat()),
+                   VALUES (?, ?, ?, ?)""",
+                (user_id, schedule_date.isoformat(), json.dumps(lessons, ensure_ascii=False), now),
             )
         await db.commit()
 
