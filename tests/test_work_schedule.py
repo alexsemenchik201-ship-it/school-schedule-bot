@@ -28,6 +28,14 @@ class WorkScheduleTests(unittest.TestCase):
         self.assertEqual(employees, [])
         self.assertEqual(len(errors), 3)
 
+    def test_rejects_employee_overflow_without_silent_truncation(self):
+        employees, errors = validate_work_schedule({
+            "employees": [{"name": f"Сотрудник {i}", "shifts": [{"date": "2026-12-11", "start": "11:00", "end": "23:00"}]} for i in range(31)],
+            "missing_info": [],
+        })
+        self.assertEqual(len(employees), 30)
+        self.assertTrue(any("больше 30 сотрудников" in error for error in errors))
+
     def test_overnight_shift_ends_on_following_calendar_day(self):
         lines = build_work_ics_events(
             [{
