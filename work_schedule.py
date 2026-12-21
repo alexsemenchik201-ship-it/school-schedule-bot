@@ -98,7 +98,7 @@ def build_work_ics_events(shifts: list[dict], timezone_name: str | None, stamp: 
         import hashlib
         uid = hashlib.sha256(uid_source.encode("utf-8")).hexdigest()[:24]
         # Escaping follows RFC 5545 text-value rules.
-        summary = "Работа"
+        summary = "Работа · " + employee.replace("\\", "\\\\").replace(";", "\\;").replace(",", "\\,").replace("\n", "\\n")
         description = employee.replace("\\", "\\\\").replace(";", "\\;").replace(",", "\\,").replace("\n", "\\n")
         lines.extend([
             "BEGIN:VEVENT",
