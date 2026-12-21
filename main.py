@@ -4941,16 +4941,16 @@ async def cmd_support_history(message: types.Message):
     if not await admin_has_access(message.from_user.id, ("owner", "admin", "moderator")):
         await message.answer("История обращений доступна только владельцу, администраторам и модераторам.")
         return
-    await send_support_history(message, staff_view=True)
+    await send_support_history(message, message.from_user.id, staff_view=True)
 
 
 @dp.message(Command("history"))
 async def cmd_user_support_history(message: types.Message):
-    await send_support_history(message, staff_view=False)
+    await send_support_history(message, message.from_user.id, staff_view=False)
 
 
-async def send_support_history(target, staff_view: bool):
-    if staff_view and not await admin_has_access(target.from_user.id, ("owner", "admin", "moderator")):
+async def send_support_history(target, user_id: int, staff_view: bool):
+    if staff_view and not await admin_has_access(user_id, ("owner", "admin", "moderator")):
         await target.answer("Нет доступа к истории поддержки.")
         return
     async with database_connection() as db:
@@ -4961,33 +4961,32 @@ async def send_support_history(target, staff_view: bool):
         else:
             cursor = await db.execute(
                 "SELECT id, user_id, full_name, username, status, created_at FROM support_tickets WHERE user_id=? ORDER BY updated_at DESC LIMIT 10",
-                (target.from_user.id,),
+                (user_id,),
             )
         tickets = await cursor.fetchall()
         if not tickets:
             await target.answer("📨 История обращений пока пуста.")
             return
         blocks = ["📨 <b>История обращений</b>"]
-        for ticket_id, user_id, full_name, username, status, created_at in tickets:
+        for ticket_id, ticket_user_id, full_name, username, status, created_at in tickets:
             cursor = await db.execute(
-                "SELECT sender_role, body, created_at FROM support_messages WHERE ticket_id=? ORDER BY created_at DESC LIMIT 4",
+                "SELECT sender_role, body FROM support_messages WHERE ticket_id=? ORDER BY created_at DESC LIMIT 4",
                 (ticket_id,),
             )
             messages = list(reversed(await cursor.fetchall()))
             status_text = {"open": "ожидает ответа", "answered": "есть ответ", "closed": "закрыто"}.get(status, status)
             date_text = created_at[:16].replace("T", " ")
-            header = f"\n<b>№{ticket_id} · {date_text} · {status_text}</b>"
+            ticket_lines = [f"<b>№{ticket_id} · {date_text} · {status_text}</b>"]
             if staff_view:
-                header += f"\nПользователь: {html.escape(full_name)} (@{html.escape(username or 'нет')}, <code>{user_id}</code>)"
-            blocks.append(header)
-            for role, body, msg_date in messages:
+                ticket_lines.append(f"Пользователь: {html.escape(full_name)} (@{html.escape(username or 'нет')}, <code>{ticket_user_id}</code>)")
+            for role, body in messages:
                 label = "Пользователь" if role == "user" else "Поддержка"
-                blocks.append(f"{label}: {html.escape(body[:700])}")
-        output = "\n".join(blocks)
-    chunk = ""
-    for block in output.split("\n\n"):
-        candidate = (chunk + "\n\n" + block).strip()
-        if len(candidate) > 3800 and chunk:
+                ticket_lines.append(f"{label}: {html.escape(body[:700])}")
+            blocks.append("\n".join(ticket_lines))
+    chunk = blocks[0]
+    for block in blocks[1:]:
+        candidate = chunk + "\n\n" + block
+        if len(candidate) > 3800:
             await target.answer(chunk, parse_mode=ParseMode.HTML)
             chunk = block
         else:
@@ -5000,7 +4999,7 @@ async def send_support_history(target, staff_view: bool):
 async def support_history_button(callback: CallbackQuery):
     await callback.answer()
     if callback.message:
-        await send_support_history(callback.message, staff_view=False)
+        await send_support_history(callback.message, callback.from_user.id, staff_view=False)
 
 
 @dp.message(Command("support"))
