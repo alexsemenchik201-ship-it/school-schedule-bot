@@ -4579,6 +4579,10 @@ async def delete_data_confirm(callback: CallbackQuery):
                 "DELETE FROM admin_audit_log WHERE actor_id = ? OR target_user_id = ?",
                 (owner_id, owner_id),
             )
+            await db.execute(
+                "UPDATE admin_users SET added_by = NULL WHERE added_by = ?",
+                (owner_id,),
+            )
             admin_cursor = await db.execute(
                 "DELETE FROM admin_users WHERE user_id = ? AND user_id != ?",
                 (owner_id, int(ADMIN_USER_ID) if ADMIN_USER_ID.isdigit() else -1),

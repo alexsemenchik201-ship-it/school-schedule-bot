@@ -165,6 +165,11 @@ def scrub_deleted_accounts(database_path, backup_created_at, tombstones):
                     connection.execute(
                         f"DELETE FROM {quoted} WHERE user_id = ?", (user_id,)
                     )
+                if table_name == "admin_users" and "added_by" in columns:
+                    connection.execute(
+                        f"UPDATE {quoted} SET added_by = NULL WHERE added_by = ?",
+                        (user_id,),
+                    )
                 if table_name == "admin_audit_log":
                     audit_columns = columns & {"actor_id", "target_user_id"}
                     if audit_columns == {"actor_id", "target_user_id"}:
@@ -286,7 +291,8 @@ def apply_restore(staged_arg, confirmation):
         or not staged.name.endswith(timestamp_suffix)
         or len(backup_stamp) != 16
         or backup_stamp[8] != "T"
-        or not backup_stamp.replace("T", "").isdigit()
+        or not backup_stamp.endswith("Z")
+        or not backup_stamp[:-1].replace("T", "").isdigit()
     ):
         raise RuntimeError("Could not determine staged backup creation time")
     backup_created_at = datetime.strptime(

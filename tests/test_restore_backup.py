@@ -165,32 +165,32 @@ class RestoreBackupSafetyTests(unittest.TestCase):
             connection.executescript("""
                 CREATE TABLE users (user_id INTEGER PRIMARY KEY);
                 CREATE TABLE schedules (user_id INTEGER, schedule_date TEXT);
-                CREATE TABLE admin_users (user_id INTEGER PRIMARY KEY, role TEXT);
+                CREATE TABLE admin_users (user_id INTEGER PRIMARY KEY, role TEXT, added_by INTEGER);
                 CREATE TABLE admin_audit_log (actor_id INTEGER, target_user_id INTEGER, action TEXT);
                 INSERT INTO users VALUES (11), (22), (33), (99);
                 INSERT INTO schedules VALUES (11, '2026-12-20'), (22, '2026-12-20'), (33, '2026-12-20');
-                INSERT INTO admin_users VALUES (11, 'admin'), (99, 'owner');
+                INSERT INTO admin_users VALUES (11, 'admin', 99), (99, 'owner', 11);
                 INSERT INTO admin_audit_log VALUES (11, 22, 'test'), (22, 11, 'test');
             """)
             connection.commit()
             connection.close()
 
             backup_time = datetime(2026, 12, 18, 12, 0, tzinfo=timezone.utc)
-            tombstones = {
-                restore_backup.deletion_tombstone_digest(11): datetime(2026, 12, 19, tzinfo=timezone.utc),
-                # This account was deleted, then re-registered before this snapshot.
-                restore_backup.deletion_tombstone_digest(22): datetime(2026, 12, 10, tzinfo=timezone.utc),
-            }
-            with patch.dict(os.environ, {"DELETION_TOMBSTONE_KEY": "ab" * 32}), \
-                 patch.object(restore_backup, "ADMIN_USER_ID", "99"):
-                purged = restore_backup.scrub_deleted_accounts(database, backup_time, tombstones)
+            with patch.dict(os.environ, {"DELETION_TOMBSTONE_KEY": "ab" * 32}):
+                tombstones = {
+                    restore_backup.deletion_tombstone_digest(11): datetime(2026, 12, 19, tzinfo=timezone.utc),
+                    # This account was deleted, then re-registered before this snapshot.
+                    restore_backup.deletion_tombstone_digest(22): datetime(2026, 12, 10, tzinfo=timezone.utc),
+                }
+                with patch.object(restore_backup, "ADMIN_USER_ID", "99"):
+                    purged = restore_backup.scrub_deleted_accounts(database, backup_time, tombstones)
 
             self.assertEqual(purged, 1)
             connection = sqlite3.connect(database)
             try:
                 self.assertEqual(connection.execute("SELECT user_id FROM users ORDER BY user_id").fetchall(), [(22,), (33,), (99,)])
                 self.assertEqual(connection.execute("SELECT user_id FROM schedules ORDER BY user_id").fetchall(), [(22,), (33,)])
-                self.assertEqual(connection.execute("SELECT user_id, role FROM admin_users").fetchall(), [(99, "owner")])
+                self.assertEqual(connection.execute("SELECT user_id, role, added_by FROM admin_users").fetchall(), [(99, "owner", None)])
                 self.assertEqual(connection.execute("SELECT COUNT(*) FROM admin_audit_log").fetchone()[0], 0)
             finally:
                 connection.close()
@@ -205,7 +205,7 @@ class RestoreBackupSafetyTests(unittest.TestCase):
             make_database(database, [1])
             make_database(staged, [2])
             manifest = staged.with_suffix(staged.suffix + ".sha256")
-            manifest.write_text(restore_backup.sha256_file(staged) + "\\n", encoding="ascii")
+            manifest.write_text(restore_backup.sha256_file(staged) + "\n", encoding="ascii")
             with patch.object(restore_backup, "DATABASE_PATH", database), \
                  patch.object(restore_backup, "BACKUP_DIR", backup_dir), \
                  patch.object(restore_backup, "fetch_deletion_tombstones", side_effect=RuntimeError("ledger unavailable")), \
