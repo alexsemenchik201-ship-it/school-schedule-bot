@@ -1390,6 +1390,12 @@ class RuntimeIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("Чужое обращение", own_text)
         self.assertNotIn("Student B", own_text)
 
+        async with app.database_connection() as db:
+            await db.execute(
+                "INSERT INTO admin_users (user_id, role, added_by, created_at) VALUES (?, 'owner', ?, ?)",
+                (90001, 90001, now),
+            )
+            await db.commit()
         staff_history = FakeMessage(90001)
         await app.send_support_history(staff_history, 90001, staff_view=True)
         staff_text = "\n".join(staff_history.answers)
