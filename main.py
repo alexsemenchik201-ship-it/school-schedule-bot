@@ -1504,6 +1504,8 @@ def city_suggestions(query: str, limit: int = 5) -> list[str]:
 
 
 async def continue_start_flow(message, user_id: int):
+    needs_city_prompt = False
+    current_city = None
     async with database_connection() as db:
         cursor = await db.execute(
             "SELECT city, prompt_pending FROM user_cities WHERE user_id = ?", (user_id,)
@@ -1516,22 +1518,25 @@ async def continue_start_flow(message, user_id: int):
                 (user_id, datetime.now(timezone.utc).isoformat()),
             )
             await db.commit()
-            await ask_for_city(message, user_id)
-            return
-        if city_row[1]:
-            await ask_for_city(message, user_id, city_row[0])
-            return
-
-        cursor = await db.execute(
-            "SELECT 1 FROM onboarding WHERE user_id = ?", (user_id,)
-        )
-        already_seen = await cursor.fetchone()
-        if not already_seen:
-            await db.execute(
-                "INSERT INTO onboarding (user_id, completed_at) VALUES (?, ?)",
-                (user_id, datetime.now(timezone.utc).isoformat()),
+            needs_city_prompt = True
+        elif city_row[1]:
+            needs_city_prompt = True
+            current_city = city_row[0]
+        else:
+            cursor = await db.execute(
+                "SELECT 1 FROM onboarding WHERE user_id = ?", (user_id,)
             )
-            await db.commit()
+            already_seen = await cursor.fetchone()
+            if not already_seen:
+                await db.execute(
+                    "INSERT INTO onboarding (user_id, completed_at) VALUES (?, ?)",
+                    (user_id, datetime.now(timezone.utc).isoformat()),
+                )
+                await db.commit()
+
+    if needs_city_prompt:
+        await ask_for_city(message, user_id, current_city)
+        return
 
     timezone_name = await get_user_timezone(user_id)
     if not timezone_name:
@@ -1632,9 +1637,14 @@ async def handle_city_input(message: types.Message):
         return
     matches = city_suggestions(query)
     if not matches:
+        async with database_connection() as db:
+            cursor = await db.execute(
+                "SELECT city FROM user_cities WHERE user_id = ?", (message.from_user.id,)
+            )
+            current = await cursor.fetchone()
         await message.answer(
             "Не нашёл подходящий город. Попробуй написать больше букв или проверь название.",
-            reply_markup=await city_prompt_keyboard(message.from_user.id),
+            reply_markup=await city_prompt_keyboard(message.from_user.id, bool(current and current[0])),
         )
         return
     serialized_matches = json.dumps(matches, ensure_ascii=False)
