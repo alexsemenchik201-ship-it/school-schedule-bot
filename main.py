@@ -1422,7 +1422,6 @@ async def save_user_timezone(user_id: int, timezone_name: str):
 def device_choice_keyboard(user_id: int):
     return InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text="🍎 iPhone", callback_data=f"device:iphone:{user_id}")],
-        [InlineKeyboardButton(text="🤖 Android", callback_data=f"device:android:{user_id}")],
     ])
 
 
@@ -1430,7 +1429,9 @@ async def get_user_device(user_id: int):
     async with database_connection() as db:
         cursor = await db.execute("SELECT device_type FROM user_settings WHERE user_id = ?", (user_id,))
         row = await cursor.fetchone()
-    return row[0] if row and row[0] in {"iphone", "android"} else None
+    # Android calendar support is temporarily disabled. Existing Android selections
+    # are treated as unset so the user is prompted to choose iPhone.
+    return "iphone" if row and row[0] == "iphone" else None
 
 
 def beta_notice_text():
@@ -1445,24 +1446,8 @@ def beta_notice_text():
     )
 
 def device_calendar_instructions(device: str):
-    if device == "android":
-        return (
-            "<b>Android — подключение Google Calendar:</b>\n"
-            "1️⃣ Открой Chrome на телефоне и перейди на "
-            "<a href=\"https://calendar.google.com/calendar/u/0/r/settings/addbyurl\">страницу добавления календаря Google</a>.\n"
-            "2️⃣ Войди в тот же Google-аккаунт, который добавлен в приложение Google Calendar.\n"
-            "3️⃣ Нажми ⋮ в Chrome и включи «Версия для ПК» (Desktop site). "
-            "В мобильном приложении Google Calendar подписка по URL недоступна.\n"
-            "4️⃣ В веб-версии найди слева «Другие календари», нажми «+» и выбери «Добавить по URL» (From URL).\n"
-            "5️⃣ Вставь персональную ссылку бота и нажми «Добавить календарь». "
-            "Не выбирай импорт файла — нужна именно подписка по URL, чтобы получать обновления.\n"
-            "6️⃣ Открой приложение Google Calendar на Android → ☰ → «Настройки». "
-            "Выбери нужный Google-аккаунт и новый календарь, затем включи синхронизацию.\n"
-            "Если на телефоне не получается открыть форму в режиме «Версия для ПК», "
-            "добавь календарь с компьютера в том же Google-аккаунте. "
-            "После добавления календарь появится в приложении Android после синхронизации.\n"
-            "Подробнее: <a href=\"https://support.google.com/calendar/answer/37100?hl=ru\">справка Google Calendar</a>."
-        )
+    if device != "iphone":
+        return "Android временно не поддерживается. Сейчас подключение календаря доступно только на iPhone."
     return (
         "<b>iPhone:</b> открой персональную ссылку на iPhone и подтверди добавление подписного календаря. "
         "Если появится выбор приложения, выбери системный календарь."
@@ -1626,8 +1611,8 @@ async def continue_start_flow(message, user_id: int):
     await message.answer(
         beta_notice_text() + "\n\n"
         "👋 <b>Добро пожаловать в школьный календарь!</b>\n\n"
-        "Я помогу добавить расписание в календарь на iPhone или Android. "
-        "У каждого пользователя свой отдельный календарь и постоянная ссылка.\n\n"
+        "Я помогу добавить расписание в календарь на iPhone. "
+        "Поддержка Android временно отключена. У каждого пользователя свой отдельный календарь и постоянная ссылка.\n\n"
         "<b>Как пользоваться:</b>\n"
         "1️⃣ <b>Отправь расписание.</b> Перешли сюда сообщение с расписанием на один день "
         "или на неделю. Также можно отправить до 3 фото расписания за 24 часа. Фото отправляются ИИ-сервис для распознавания и могут немного подождать в очереди (максимум 2 часа). Если даты не видны на фото, укажи их в подписи.\n"
@@ -1830,7 +1815,9 @@ async def cmd_timezone(message: types.Message):
 @dp.message(Command("device"))
 async def cmd_device(message: types.Message):
     await message.answer(
-        "📱 <b>Выбери устройство для календаря:</b>",
+        "📱 <b>Сейчас поддерживается только iPhone.</b>\\n\\n"
+        "Подключение календаря на Android временно недоступно. "
+        "Если у тебя iPhone, выбери его ниже.",
         parse_mode=ParseMode.HTML,
         reply_markup=device_choice_keyboard(message.from_user.id),
     )
@@ -1841,7 +1828,13 @@ async def save_device_choice(callback: CallbackQuery):
     try:
         _, device, raw_user_id = callback.data.split(":")
         owner_id = int(raw_user_id)
-        if device not in {"iphone", "android"}:
+        if device == "android":
+            await callback.answer(
+                "Android временно недоступен. Сейчас бот работает только на iPhone.",
+                show_alert=True,
+            )
+            return
+        if device != "iphone":
             raise ValueError("Unsupported device")
     except (ValueError, AttributeError):
         await callback.answer("Не удалось распознать устройство.", show_alert=True)
@@ -1859,7 +1852,7 @@ async def save_device_choice(callback: CallbackQuery):
     await callback.answer("Устройство сохранено.")
     if callback.message:
         await callback.message.edit_reply_markup(reply_markup=None)
-        label = "iPhone" if device == "iphone" else "Android"
+        label = "iPhone"
         await callback.message.answer(
             f"✅ Выбрано устройство: <b>{label}</b>.\n\n"
             "Теперь отправь расписание текстом или фотографией. После проверки подключи календарь по инструкции:\n\n"
