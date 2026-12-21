@@ -1447,10 +1447,21 @@ def beta_notice_text():
 def device_calendar_instructions(device: str):
     if device == "android":
         return (
-            "<b>Android:</b> открой "
-            "<a href=\"https://calendar.google.com/calendar/u/0/r/settings/addbyurl\">Google Calendar — добавление по URL</a> "
-            "в браузере, войди в Google-аккаунт, вставь персональную ссылку и нажми «Добавить календарь». "
-            "Затем открой приложение Google Calendar на Android и включи синхронизацию этого календаря."
+            "<b>Android — подключение Google Calendar:</b>\\n"
+            "1️⃣ Открой Chrome на телефоне и перейди на "
+            "<a href=\"https://calendar.google.com/calendar/u/0/r/settings/addbyurl\">страницу добавления календаря Google</a>.\\n"
+            "2️⃣ Войди в тот же Google-аккаунт, который добавлен в приложение Google Calendar.\\n"
+            "3️⃣ Нажми ⋮ в Chrome и включи «Версия для ПК» (Desktop site). "
+            "В мобильном приложении Google Calendar подписка по URL недоступна.\\n"
+            "4️⃣ В веб-версии найди слева «Другие календари», нажми «+» и выбери «Добавить по URL» (From URL).\\n"
+            "5️⃣ Вставь персональную ссылку бота и нажми «Добавить календарь». "
+            "Не выбирай импорт файла — нужна именно подписка по URL, чтобы получать обновления.\\n"
+            "6️⃣ Открой приложение Google Calendar на Android → ☰ → «Настройки». "
+            "Выбери нужный Google-аккаунт и новый календарь, затем включи синхронизацию.\\n"
+            "Если на телефоне не получается открыть форму в режиме «Версия для ПК», "
+            "добавь календарь с компьютера в том же Google-аккаунте. "
+            "После добавления календарь появится в приложении Android после синхронизации.\\n"
+            "Подробнее: <a href=\"https://support.google.com/calendar/answer/37100?hl=ru\">справка Google Calendar</a>."
         )
     return (
         "<b>iPhone:</b> открой персональную ссылку на iPhone и подтверди добавление подписного календаря. "
