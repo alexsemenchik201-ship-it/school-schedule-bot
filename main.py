@@ -3016,13 +3016,22 @@ async def reserve_photo_quota(user_id: int, request_id: str, photo_count: int):
         cursor = await db.execute("SELECT expires_at FROM free_photo_retries WHERE user_id = ?", (user_id,))
         retry = await cursor.fetchone()
         if retry and datetime.fromisoformat(retry[0]) > now:
-            # Consume the free clarification allowance atomically so it cannot
-            # exempt every unrelated upload during the two-hour window.
-            await db.execute("DELETE FROM free_photo_retries WHERE user_id = ?", (user_id,))
+            # One clarification retry exempts exactly one image, not an entire
+            # multi-photo album. Additional images still consume the daily quota.
             cursor = await db.execute("SELECT COUNT(*) FROM photo_usage WHERE user_id = ? AND created_at > ?", (user_id, cutoff))
             used = (await cursor.fetchone())[0]
+            billable_count = max(0, photo_count - 1)
+            if used + billable_count > MAX_PHOTOS_PER_24H:
+                await db.rollback()
+                return False, used, False
+            await db.execute("DELETE FROM free_photo_retries WHERE user_id = ?", (user_id,))
+            for index in range(billable_count):
+                await db.execute(
+                    "INSERT INTO photo_usage (id, request_id, user_id, created_at) VALUES (?, ?, ?, ?)",
+                    (f"{request_id}:{index + 1}", request_id, user_id, created_at),
+                )
             await db.commit()
-            return True, used, True
+            return True, used + billable_count, True
         if retry:
             await db.execute("DELETE FROM free_photo_retries WHERE user_id = ?", (user_id,))
         cursor = await db.execute("SELECT COUNT(*) FROM photo_usage WHERE user_id = ? AND created_at > ?", (user_id, cutoff))
