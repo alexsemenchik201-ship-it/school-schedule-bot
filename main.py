@@ -3345,8 +3345,6 @@ async def process_recognized_photo_batch(message: types.Message, photos: list, c
             if work_row and datetime.fromisoformat(work_row[0]) <= datetime.now(timezone.utc):
                 await db.execute("DELETE FROM work_mode_sessions WHERE user_id = ?", (message.from_user.id,))
                 work_row = None
-            if work_row:
-                await db.execute("DELETE FROM work_mode_sessions WHERE user_id = ?", (message.from_user.id,))
             await db.commit()
         if work_row:
             data = await recognize_schedule_images(image_bytes, caption, mode="work")
@@ -3361,6 +3359,7 @@ async def process_recognized_photo_batch(message: types.Message, photos: list, c
             async with database_connection() as db:
                 await db.execute("INSERT INTO pending_work_imports(token,user_id,employees_json,expires_at) VALUES(?,?,?,?)",
                     (token, message.from_user.id, json.dumps(employees, ensure_ascii=False), expires))
+                await db.execute("DELETE FROM work_mode_sessions WHERE user_id = ?", (message.from_user.id,))
                 await db.commit()
             rows = [[InlineKeyboardButton(text=e["name"][:60], callback_data=f"work:employee:{token}:{i}")]
                     for i, e in enumerate(employees)]
@@ -5123,6 +5122,10 @@ async def cmd_cancel(message: types.Message):
     async with database_connection() as db:
         cursor = await db.execute("DELETE FROM support_sessions WHERE user_id = ?", (message.from_user.id,))
         support_was_active = cursor.rowcount > 0
+        work_cursor = await db.execute("DELETE FROM work_mode_sessions WHERE user_id = ?", (message.from_user.id,))
+        work_was_active = work_cursor.rowcount > 0
+        pending_work_cursor = await db.execute("DELETE FROM pending_work_imports WHERE user_id = ?", (message.from_user.id,))
+        work_was_active = work_was_active or pending_work_cursor.rowcount > 0
         reply_cursor = await db.execute("DELETE FROM support_reply_sessions WHERE admin_id = ?", (message.from_user.id,))
         reply_was_active = reply_cursor.rowcount > 0
         city_cursor = await db.execute(
@@ -5134,6 +5137,8 @@ async def cmd_cancel(message: types.Message):
         await db.commit()
     if support_was_active:
         await message.answer("Режим обращения в поддержку закрыт.")
+    elif work_was_active:
+        await message.answer("Добавление рабочего графика отменено.")
     elif reply_was_active:
         await message.answer("Ответ пользователю отменён.")
     elif city_was_active:
