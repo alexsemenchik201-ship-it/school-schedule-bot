@@ -3512,8 +3512,7 @@ async def process_recognized_photo_batch(message: types.Message, photos: list, c
                 return
         raw_days = data.get("days") if isinstance(data.get("days"), list) else []
         weekday_map = {"пн": 0, "понедельник": 0, "вт": 1, "вторник": 1,
-                       "ср": 2, "среда": 2, "чт": 3, "четверг": 3, "пт": 4, "пятница": 4,
-                       "сб": 5, "суббота": 5}
+                       "ср": 2, "среда": 2, "чт": 3, "четверг": 3, "пт": 4, "пятница": 4}
         has_dates = any(str(x.get("date", "")).strip() for x in raw_days if isinstance(x, dict))
         if raw_days and not has_dates and (data.get("uncertain_fields") or []):
             await release_photo_quota(request_id) if request_id else None
@@ -3534,7 +3533,7 @@ async def process_recognized_photo_batch(message: types.Message, photos: list, c
                     continue
                 fake = date(2026, 1, 5) + timedelta(days=wd)
                 checked, problems = validate_recognized_days({
-                    "days": [{**item, "date": fake.isoformat(), "weekday": ("ПН","ВТ","СР","ЧТ","ПТ","СБ")[wd]}],
+                    "days": [{**item, "date": fake.isoformat(), "weekday": ("ПН","ВТ","СР","ЧТ","ПТ")[wd]}],
                     "missing_info": [],
                 })
                 if problems or not checked:
@@ -4166,7 +4165,7 @@ async def receive_period_date_answer(message: types.Message) -> bool:
         if start.weekday() != 0:
             await message.answer("Для одной недели нужна дата понедельника.")
             return True
-        end = start + timedelta(days=5)
+        end = start + timedelta(days=4)
     else:
         start, end = dates
         if end < start or (end-start).days > 180:
@@ -4175,7 +4174,7 @@ async def receive_period_date_answer(message: types.Message) -> bool:
     template = json.loads(raw)
     generated, current = {}, start
     while current <= end:
-        if current.weekday() <= 5 and str(current.weekday()) in template:
+        if current.weekday() < 5 and str(current.weekday()) in template:
             generated[current.isoformat()] = template[str(current.weekday())]
         current += timedelta(days=1)
     if not generated:
@@ -4193,7 +4192,7 @@ async def receive_period_date_answer(message: types.Message) -> bool:
              f"Учебных дней: {len(generated)} · уроков: {total}", ""]
     for key, lessons in list(sorted(generated.items()))[:15]:
         day = date.fromisoformat(key)
-        lines.append(f"<b>{day:%d.%m.%Y} ({('ПН','ВТ','СР','ЧТ','ПТ','СБ')[day.weekday()]})</b>")
+        lines.append(f"<b>{day:%d.%m.%Y} ({('ПН','ВТ','СР','ЧТ','ПТ')[day.weekday()]})</b>")
         lines.extend(f"• {x['start']}–{x['end']} {html.escape(x['subject'])}" for x in lessons)
     if len(generated) > 15:
         lines.append(f"… и ещё {len(generated)-15} дней.")
