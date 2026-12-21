@@ -1357,6 +1357,17 @@ async def get_user_device(user_id: int):
     return row[0] if row and row[0] in {"iphone", "android"} else None
 
 
+def beta_notice_text():
+    return (
+        "🧪 <b>Бот работает в бета-версии</b>\n\n"
+        "Сервис активно разрабатывается и тестируется. Некоторые функции могут работать "
+        "нестабильно, а распознавание расписания или обновление календаря иногда могут "
+        "ошибаться. Пожалуйста, проверяй уроки перед подтверждением и сверяй важные "
+        "изменения с расписанием школы.\n\n"
+        "Если заметишь ошибку или что-то не сработает, напиши через /support — "
+        "это поможет нам улучшить бота. Спасибо, что участвуешь в тестировании! 💙"
+    )
+
 def device_calendar_instructions(device: str):
     if device == "android":
         return (
@@ -1517,6 +1528,7 @@ async def continue_start_flow(message, user_id: int):
     if already_seen:
         await message.answer(
             "С возвращением! 😊\n\n"
+            "🧪 Напоминание: бот пока работает в бета-версии. Подробности — /beta.\n\n"
             "Пришли новое расписание, чтобы добавить его в календарь.\n"
             "/subscribe — получить свою постоянную ссылку на календарь.\n"
             "/help — посмотреть инструкцию.",
@@ -1525,6 +1537,7 @@ async def continue_start_flow(message, user_id: int):
         return
 
     await message.answer(
+        beta_notice_text() + "\n\n"
         "👋 <b>Добро пожаловать в школьный календарь!</b>\n\n"
         "Я помогу добавить расписание в календарь на iPhone или Android. "
         "У каждого пользователя свой отдельный календарь и постоянная ссылка.\n\n"
@@ -1766,6 +1779,26 @@ async def save_device_choice(callback: CallbackQuery):
             + device_calendar_instructions(device)
             + "\n\nКоманда /subscribe покажет персональную ссылку, а /help — полную инструкцию. "
             "Если поменяешь телефон, используй /device.",
+            parse_mode=ParseMode.HTML,
+            reply_markup=main_menu_reply_keyboard(),
+        )
+
+
+@dp.message(Command("beta"))
+async def cmd_beta(message: types.Message):
+    await message.answer(
+        beta_notice_text(),
+        parse_mode=ParseMode.HTML,
+        reply_markup=main_menu_reply_keyboard(),
+    )
+
+
+@dp.callback_query(F.data == "beta:info")
+async def beta_info_callback(callback: CallbackQuery):
+    await callback.answer()
+    if callback.message:
+        await callback.message.answer(
+            beta_notice_text(),
             parse_mode=ParseMode.HTML,
             reply_markup=main_menu_reply_keyboard(),
         )
@@ -4397,6 +4430,7 @@ def dashboard_keyboard():
         [InlineKeyboardButton(text="🕘 История и восстановление", callback_data="cabinet:history")],
         [InlineKeyboardButton(text="⚙️ Настройки", callback_data="cabinet:settings")],
         [InlineKeyboardButton(text="👤 Личный кабинет", callback_data="cabinet:open")],
+        [InlineKeyboardButton(text="🧪 О бета-версии", callback_data="beta:info")],
     ])
 
 
@@ -4421,7 +4455,7 @@ async def show_main_menu(message: types.Message):
     await message.answer(
         "🏠 <b>Главное меню</b>\n\n"
         "Отправь фото или текст расписания, чтобы добавить уроки в календарь.\n\n"
-        "Выбери нужный раздел:",
+        "Выбери нужный раздел:\n\n🧪 Бета-версия: возможны ошибки. Подробности — /beta.",
         parse_mode=ParseMode.HTML,
         reply_markup=main_menu_reply_keyboard(),
     )
