@@ -35,6 +35,7 @@ from aiogram.filters import Command, CommandStart
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup, ForceReply
 from aiogram.types import BotCommand, BotCommandScopeDefault, BotCommandScopeChat
 from aiogram.types import KeyboardButton, ReplyKeyboardMarkup, ReplyKeyboardRemove
+from aiogram.types import FSInputFile
 
 class BelowWarningFilter(logging.Filter):
     """Keep INFO logs on stdout while routing warnings and errors to stderr."""
@@ -1917,6 +1918,31 @@ async def cmd_help(message: types.Message):
         "/cancel — отменить обращение в поддержку",
         parse_mode=ParseMode.HTML,
     )
+
+    # The current photo guide is specifically for iPhone. Android instructions
+    # will be added separately when their screenshots are ready.
+    if device == "iphone":
+        photo_paths = [
+            Path(__file__).resolve().parent / "assets" / f"help_{index}.jpeg"
+            for index in range(1, 5)
+        ]
+        missing = [str(path) for path in photo_paths if not path.is_file()]
+        if missing:
+            logger.error("iPhone help images are missing: %s", missing)
+            await message.answer("Не удалось загрузить фотографии инструкции. Пока пользуйся текстовой инструкцией выше.")
+            return
+        try:
+            media = [
+                types.InputMediaPhoto(
+                    media=FSInputFile(str(path)),
+                    caption="📱 Инструкция для iPhone" if index == 1 else None,
+                )
+                for index, path in enumerate(photo_paths, start=1)
+            ]
+            await message.answer_media_group(media)
+        except Exception:
+            logger.exception("Failed to send iPhone help photo album")
+            await message.answer("Фотографии инструкции временно не отправились. Текстовая инструкция выше остаётся доступной.")
 
 
 @dp.message(Command("myid"))
