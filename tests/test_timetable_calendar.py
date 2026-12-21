@@ -25,7 +25,7 @@ SOURCE = ROOT / "main.py"
 def load_pure_functions():
     source = SOURCE.read_text(encoding="utf-8")
     tree = ast.parse(source, filename=str(SOURCE))
-    wanted = {"parse_week_schedule", "ics_escape", "fold_ics_line", "create_ics", "_sqlite_snapshot_metrics", "device_calendar_instructions"}
+    wanted = {"parse_week_schedule", "expand_weekday_template", "ics_escape", "fold_ics_line", "create_ics", "_sqlite_snapshot_metrics", "device_calendar_instructions"}
     nodes = [
         node for node in tree.body
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
@@ -54,6 +54,7 @@ def load_pure_functions():
 
 FUNCTIONS = load_pure_functions()
 parse_week_schedule = FUNCTIONS["parse_week_schedule"]
+expand_weekday_template = FUNCTIONS["expand_weekday_template"]
 ics_escape = FUNCTIONS["ics_escape"]
 fold_ics_line = FUNCTIONS["fold_ics_line"]
 create_ics = FUNCTIONS["create_ics"]
@@ -70,6 +71,19 @@ class AndroidCalendarInstructionTests(unittest.TestCase):
         self.assertIn("iPhone", iphone)
         self.assertNotIn("calendar.google.com", iphone)
 
+
+
+class WeekdayTemplateTests(unittest.TestCase):
+    def test_weekly_template_never_generates_saturday_or_sunday(self):
+        monday = date(2026, 12, 21)
+        lessons = [{"start": "08:00", "end": "08:40", "subject": "Математика"}]
+        template = {str(index): lessons for index in range(6)}
+        generated = expand_weekday_template(monday, monday + timedelta(days=6), template)
+        self.assertEqual(
+            list(generated),
+            ["2026-12-21", "2026-12-22", "2026-12-23", "2026-12-24", "2026-12-25"],
+        )
+        self.assertEqual(len(generated), 5)
 
 
 class TimetableParserTests(unittest.TestCase):
