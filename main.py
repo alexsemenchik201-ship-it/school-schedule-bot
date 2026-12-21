@@ -697,6 +697,8 @@ async def init_db():
             await db.execute("ALTER TABLE user_settings ADD COLUMN timezone_name TEXT")
         if "timezone_updated_at" not in column_names:
             await db.execute("ALTER TABLE user_settings ADD COLUMN timezone_updated_at TEXT")
+        if "pending_timezone_name" not in column_names:
+            await db.execute("ALTER TABLE user_settings ADD COLUMN pending_timezone_name TEXT")
         await db.execute("""
             CREATE TABLE IF NOT EXISTS support_sessions (
                 user_id INTEGER PRIMARY KEY,
@@ -1302,6 +1304,13 @@ async def health(request: web.Request):
     return web.json_response(status, status=200 if status["status"] == "ok" else 503)
 
 
+def timezone_confirmation_keyboard(user_id: int):
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="✅ Всё верно", callback_data=f"timezone:confirm:{user_id}")],
+        [InlineKeyboardButton(text="↩️ Отменить", callback_data=f"timezone:cancel:{user_id}")],
+    ])
+
+
 def timezone_location_keyboard():
     return ReplyKeyboardMarkup(
         keyboard=[[KeyboardButton(text="📍 Отправить геопозицию", request_location=True)]],
@@ -1349,6 +1358,17 @@ async def save_user_timezone(user_id: int, timezone_name: str):
             "ON CONFLICT(user_id) DO UPDATE SET "
             "timezone_name=excluded.timezone_name, timezone_updated_at=excluded.timezone_updated_at",
             (user_id, timezone_name, datetime.now(timezone.utc).isoformat()),
+        )
+        await db.commit()
+
+
+async def save_pending_timezone(user_id: int, timezone_name: str):
+    ZoneInfo(timezone_name)
+    async with database_connection() as db:
+        await db.execute(
+            "INSERT INTO user_settings (user_id, pending_timezone_name) VALUES (?, ?) "
+            "ON CONFLICT(user_id) DO UPDATE SET pending_timezone_name=excluded.pending_timezone_name",
+            (user_id, timezone_name),
         )
         await db.commit()
 
@@ -1473,29 +1493,73 @@ async def handle_timezone_location(message: types.Message):
             reply_markup=ReplyKeyboardRemove(),
         )
         return
-    await save_user_timezone(message.from_user.id, timezone_name)
-    device = await get_user_device(message.from_user.id)
-    text = (
-        f"✅ Часовой пояс определён: <b>{html.escape(timezone_name)}</b>.\n"
-        "Сохранил только название часового пояса, геопозиция не сохраняется."
-    )
-    if not device:
-        await message.answer(
-            text + "\n\nТеперь выбери устройство для календаря:",
-            parse_mode=ParseMode.HTML,
-            reply_markup=ReplyKeyboardRemove(),
-        )
-        await message.answer(
-            "📱 <b>На каком устройстве ты будешь пользоваться календарём?</b>",
-            parse_mode=ParseMode.HTML,
-            reply_markup=device_choice_keyboard(message.from_user.id),
-        )
-        return
+    await save_pending_timezone(message.from_user.id, timezone_name)
     await message.answer(
-        text + "\n\nНастроить часовой пояс можно командой /timezone.",
+        f"📍 Определён часовой пояс: <b>{html.escape(timezone_name)}</b>.\n"
+        "Проверь, всё ли верно. Координаты не сохраняются — только выбранный часовой пояс.",
         parse_mode=ParseMode.HTML,
-        reply_markup=ReplyKeyboardRemove(),
+        reply_markup=timezone_confirmation_keyboard(message.from_user.id),
     )
+
+
+@dp.callback_query(F.data.startswith("timezone:"))
+async def confirm_timezone_choice(callback: CallbackQuery):
+    try:
+        _, action, raw_user_id = callback.data.split(":")
+        owner_id = int(raw_user_id)
+        if action not in {"confirm", "cancel"}:
+            raise ValueError("Unsupported timezone action")
+    except (ValueError, AttributeError):
+        await callback.answer("Не удалось распознать выбор часового пояса.", show_alert=True)
+        return
+    if owner_id != callback.from_user.id:
+        await callback.answer("Этот выбор принадлежит другому пользователю.", show_alert=True)
+        return
+
+    async with database_connection() as db:
+        cursor = await db.execute(
+            "SELECT pending_timezone_name FROM user_settings WHERE user_id = ?", (owner_id,)
+        )
+        row = await cursor.fetchone()
+        pending_name = row[0] if row else None
+        if not pending_name:
+            await callback.answer("Предложение уже использовано или устарело.", show_alert=True)
+            return
+        if action == "confirm":
+            await db.execute(
+                "UPDATE user_settings SET timezone_name = ?, timezone_updated_at = ?, "
+                "pending_timezone_name = NULL WHERE user_id = ?",
+                (pending_name, datetime.now(timezone.utc).isoformat(), owner_id),
+            )
+        else:
+            await db.execute(
+                "UPDATE user_settings SET pending_timezone_name = NULL WHERE user_id = ?",
+                (owner_id,),
+            )
+        await db.commit()
+
+    await callback.answer("Часовой пояс сохранён." if action == "confirm" else "Выбор отменён.")
+    if callback.message:
+        await callback.message.edit_reply_markup(reply_markup=None)
+        if action == "cancel":
+            await callback.message.answer(
+                "Определение отменено. Можешь повторить /timezone или указать часовой пояс вручную.",
+                reply_markup=main_menu_reply_keyboard(),
+            )
+            return
+        device = await get_user_device(owner_id)
+        await callback.message.answer(
+            f"✅ Часовой пояс сохранён: <b>{html.escape(pending_name)}</b>.\n"
+            "Календарь будет учитывать переходы на летнее и зимнее время.",
+            parse_mode=ParseMode.HTML,
+            reply_markup=main_menu_reply_keyboard(),
+        )
+        if not device:
+            await callback.message.answer(
+                "📱 <b>Теперь выбери устройство для календаря:</b>",
+                parse_mode=ParseMode.HTML,
+                reply_markup=device_choice_keyboard(owner_id),
+            )
 
 
 @dp.message(Command("timezone"))
