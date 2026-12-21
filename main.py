@@ -4426,6 +4426,68 @@ async def cmd_delete_data(message: types.Message):
     await message.answer("⚠️ Это удалит расписание, историю, очередь и персональную ссылку календаря. Подтверди действие:", reply_markup=kb)
 
 
+
+def _deletion_tombstone_digest(user_id: int) -> str:
+    """Return a stable HMAC pseudonym; never store the raw Telegram user ID remotely."""
+    raw_key = os.environ.get("DELETION_TOMBSTONE_KEY", "").strip()
+    try:
+        key = bytes.fromhex(raw_key)
+    except ValueError as exc:
+        raise RuntimeError("Deletion tombstone key is missing or invalid") from exc
+    if len(key) < 32:
+        raise RuntimeError("Deletion tombstone key must contain at least 32 random bytes")
+    return hmac.new(key, f"telegram-user:{int(user_id)}".encode("ascii"), hashlib.sha256).hexdigest()
+
+
+async def record_account_deletion_tombstone(user_id: int):
+    """Persist a minimal remote deletion marker before erasing the live account."""
+    values = {
+        "bucket": os.environ.get("BACKUP_S3_BUCKET", "").strip(),
+        "endpoint": os.environ.get("BACKUP_S3_ENDPOINT", "").strip(),
+        "access_key": os.environ.get("BACKUP_S3_ACCESS_KEY", "").strip(),
+        "secret_key": os.environ.get("BACKUP_S3_SECRET_KEY", "").strip(),
+    }
+    if not all(values.values()):
+        raise RuntimeError("Independent deletion-marker storage is not configured")
+    prefix = os.environ.get("BACKUP_S3_PREFIX", "school-schedule-bot").strip("/")
+    if not prefix:
+        raise RuntimeError("Deletion-marker storage prefix is not configured")
+    digest = _deletion_tombstone_digest(user_id)
+    deleted_at = datetime.now(timezone.utc).isoformat()
+
+    def _write_and_verify():
+        import boto3
+
+        client = boto3.client(
+            "s3",
+            endpoint_url=values["endpoint"],
+            aws_access_key_id=values["access_key"],
+            aws_secret_access_key=values["secret_key"],
+            region_name=os.environ.get("BACKUP_S3_REGION", "us-east-1"),
+        )
+        key = f"{prefix}/deletion-tombstones/{digest}.json"
+        body = json.dumps(
+            {"version": 1, "deleted_at": deleted_at},
+            separators=(",", ":"),
+        ).encode("utf-8")
+        client.put_object(
+            Bucket=values["bucket"],
+            Key=key,
+            Body=body,
+            ServerSideEncryption="AES256",
+            ContentType="application/json",
+        )
+        verified = client.get_object(Bucket=values["bucket"], Key=key)
+        try:
+            marker = json.loads(verified["Body"].read().decode("utf-8"))
+        finally:
+            verified["Body"].close()
+        if marker != {"version": 1, "deleted_at": deleted_at}:
+            raise RuntimeError("Deletion marker verification failed")
+
+    await asyncio.to_thread(_write_and_verify)
+
+
 @dp.callback_query(F.data.startswith("deletedata:confirm:"))
 async def delete_data_confirm(callback: CallbackQuery):
     try:
@@ -4456,6 +4518,16 @@ async def delete_data_confirm(callback: CallbackQuery):
             initial_valid = False
     if not initial_valid:
         await callback.answer("Подтверждение уже использовано или устарело.", show_alert=True)
+        return
+    try:
+        await record_account_deletion_tombstone(owner_id)
+    except Exception:
+        logger.error("Account deletion stopped because its remote deletion marker could not be verified")
+        await callback.answer(
+            "Не удалось безопасно зафиксировать удаление в резервном хранилище. "
+            "Данные не удалены; попробуй позже или обратись к владельцу бота.",
+            show_alert=True,
+        )
         return
     _deleting_users.add(owner_id)
     try:
@@ -4506,6 +4578,10 @@ async def delete_data_confirm(callback: CallbackQuery):
             await db.execute(
                 "DELETE FROM admin_audit_log WHERE actor_id = ? OR target_user_id = ?",
                 (owner_id, owner_id),
+            )
+            await db.execute(
+                "UPDATE admin_users SET added_by = NULL WHERE added_by = ?",
+                (owner_id,),
             )
             admin_cursor = await db.execute(
                 "DELETE FROM admin_users WHERE user_id = ? AND user_id != ?",

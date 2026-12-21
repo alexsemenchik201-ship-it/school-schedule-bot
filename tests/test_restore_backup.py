@@ -5,6 +5,7 @@ import sqlite3
 import tempfile
 import shutil
 import unittest
+from datetime import datetime, timezone
 from pathlib import Path
 from unittest.mock import patch
 
@@ -115,6 +116,7 @@ class RestoreBackupSafetyTests(unittest.TestCase):
             manifest.write_text(restore_backup.sha256_file(staged) + "\n", encoding="ascii")
             with patch.object(restore_backup, "DATABASE_PATH", database), \
                  patch.object(restore_backup, "BACKUP_DIR", backup_dir), \
+                 patch.object(restore_backup, "fetch_deletion_tombstones", return_value={}), \
                  patch.dict(os.environ, {"RESTORE_MAINTENANCE_MODE": "I_HAVE_STOPPED_THE_BOT"}):
                 restore_backup.apply_restore(staged, f"RESTORE {staged.name}")
             self.assertEqual(restore_backup.snapshot_metrics(database), {"users": 2})
@@ -122,6 +124,96 @@ class RestoreBackupSafetyTests(unittest.TestCase):
             self.assertEqual(len(rollback_files), 1)
             self.assertEqual(restore_backup.snapshot_metrics(rollback_files[0]), {"users": 1})
 
+
+
+
+    def test_fetch_deletion_tombstones_reads_only_hmac_marker_objects(self):
+        from io import BytesIO
+
+        digest = "a" * 64
+        marker = b'{"version":1,"deleted_at":"2026-12-19T12:00:00+00:00"}'
+
+        class FakePaginator:
+            def paginate(self, **kwargs):
+                self.kwargs = kwargs
+                return [{"Contents": [
+                    {"Key": f"school-schedule-bot/deletion-tombstones/{digest}.json"},
+                    {"Key": "school-schedule-bot/deletion-tombstones/ignore.txt"},
+                ]}]
+
+        class FakeS3:
+            def get_paginator(self, name):
+                self.paginator_name = name
+                return FakePaginator()
+
+            def get_object(self, **kwargs):
+                return {"Body": BytesIO(marker)}
+
+        client = FakeS3()
+        with patch.dict(os.environ, {"DELETION_TOMBSTONE_KEY": "ab" * 32}), \
+             patch.object(restore_backup, "APP_PREFIX", "school-schedule-bot"), \
+             patch.object(restore_backup, "require_s3", return_value=(client, "bucket")):
+            result = restore_backup.fetch_deletion_tombstones()
+
+        self.assertEqual(list(result), [digest])
+        self.assertEqual(result[digest], datetime(2026, 12, 19, 12, 0, tzinfo=timezone.utc))
+
+    def test_scrub_removes_only_accounts_deleted_after_snapshot_and_preserves_owner(self):
+        with tempfile.TemporaryDirectory() as directory:
+            database = Path(directory) / "snapshot.sqlite3"
+            connection = sqlite3.connect(database)
+            connection.executescript("""
+                CREATE TABLE users (user_id INTEGER PRIMARY KEY);
+                CREATE TABLE schedules (user_id INTEGER, schedule_date TEXT);
+                CREATE TABLE admin_users (user_id INTEGER PRIMARY KEY, role TEXT, added_by INTEGER);
+                CREATE TABLE admin_audit_log (actor_id INTEGER, target_user_id INTEGER, action TEXT);
+                INSERT INTO users VALUES (11), (22), (33), (99);
+                INSERT INTO schedules VALUES (11, '2026-12-20'), (22, '2026-12-20'), (33, '2026-12-20');
+                INSERT INTO admin_users VALUES (11, 'admin', 99), (99, 'owner', 11);
+                INSERT INTO admin_audit_log VALUES (11, 22, 'test'), (22, 11, 'test');
+            """)
+            connection.commit()
+            connection.close()
+
+            backup_time = datetime(2026, 12, 18, 12, 0, tzinfo=timezone.utc)
+            with patch.dict(os.environ, {"DELETION_TOMBSTONE_KEY": "ab" * 32}):
+                tombstones = {
+                    restore_backup.deletion_tombstone_digest(11): datetime(2026, 12, 19, tzinfo=timezone.utc),
+                    # This account was deleted, then re-registered before this snapshot.
+                    restore_backup.deletion_tombstone_digest(22): datetime(2026, 12, 10, tzinfo=timezone.utc),
+                }
+                with patch.object(restore_backup, "ADMIN_USER_ID", "99"):
+                    purged = restore_backup.scrub_deleted_accounts(database, backup_time, tombstones)
+
+            self.assertEqual(purged, 1)
+            connection = sqlite3.connect(database)
+            try:
+                self.assertEqual(connection.execute("SELECT user_id FROM users ORDER BY user_id").fetchall(), [(22,), (33,), (99,)])
+                self.assertEqual(connection.execute("SELECT user_id FROM schedules ORDER BY user_id").fetchall(), [(22,), (33,)])
+                self.assertEqual(connection.execute("SELECT user_id, role, added_by FROM admin_users").fetchall(), [(99, "owner", None)])
+                self.assertEqual(connection.execute("SELECT COUNT(*) FROM admin_audit_log").fetchone()[0], 0)
+            finally:
+                connection.close()
+
+    def test_apply_fails_closed_when_deletion_ledger_is_unavailable(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            database = root / "live.sqlite3"
+            backup_dir = root / "backups"
+            backup_dir.mkdir()
+            staged = backup_dir / "restore-stage-schedules-20261218T120000Z.sqlite3"
+            make_database(database, [1])
+            make_database(staged, [2])
+            manifest = staged.with_suffix(staged.suffix + ".sha256")
+            manifest.write_text(restore_backup.sha256_file(staged) + "\n", encoding="ascii")
+            with patch.object(restore_backup, "DATABASE_PATH", database), \
+                 patch.object(restore_backup, "BACKUP_DIR", backup_dir), \
+                 patch.object(restore_backup, "fetch_deletion_tombstones", side_effect=RuntimeError("ledger unavailable")), \
+                 patch.dict(os.environ, {"RESTORE_MAINTENANCE_MODE": "I_HAVE_STOPPED_THE_BOT"}):
+                with self.assertRaisesRegex(RuntimeError, "ledger unavailable"):
+                    restore_backup.apply_restore(staged, f"RESTORE {staged.name}")
+            self.assertEqual(restore_backup.snapshot_metrics(database), {"users": 1})
+            self.assertEqual(list(backup_dir.glob("pre-restore-*.sqlite3")), [])
 
     def test_apply_refuses_staged_file_changed_after_hash_manifest_was_created(self):
         with tempfile.TemporaryDirectory() as directory:

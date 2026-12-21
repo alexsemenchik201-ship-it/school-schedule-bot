@@ -936,7 +936,10 @@ class RuntimeIntegrationTests(unittest.IsolatedAsyncioTestCase):
                 self.answers.append(text)
 
         callback = FakeCallback()
-        await app.delete_data_confirm(callback)
+        from unittest.mock import AsyncMock
+        with patch.object(app, "record_account_deletion_tombstone", AsyncMock()) as tombstone:
+            await app.delete_data_confirm(callback)
+        tombstone.assert_awaited_once_with(user_id)
 
         self.assertTrue(task.cancelled())
         self.assertTrue(cancelled.is_set())
@@ -950,6 +953,92 @@ class RuntimeIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await self._scalar("SELECT COUNT(*) FROM schedules WHERE user_id = ?", (other_user_id,)), 1)
         self.assertNotIn(user_id, app._deleting_users)
         self.assertIn("Данные удалены.", callback.answers)
+
+
+
+    async def test_deletion_marker_is_hmac_pseudonymous_and_read_after_write_verified(self):
+        import sys
+        import types
+
+        class FakeS3:
+            def __init__(self):
+                self.objects = {}
+                self.put_args = None
+
+            def put_object(self, **kwargs):
+                self.put_args = kwargs
+                self.objects[(kwargs["Bucket"], kwargs["Key"])] = kwargs["Body"]
+
+            def get_object(self, **kwargs):
+                return {"Body": app.io.BytesIO(self.objects[(kwargs["Bucket"], kwargs["Key"])])}
+
+        client = FakeS3()
+        fake_boto3 = types.ModuleType("boto3")
+        fake_boto3.client = lambda *args, **kwargs: client
+        user_id = 71121
+        with patch.dict(os.environ, {
+            "DELETION_TOMBSTONE_KEY": "cd" * 32,
+            "BACKUP_S3_BUCKET": "test-bucket",
+            "BACKUP_S3_ENDPOINT": "https://storage.invalid",
+            "BACKUP_S3_ACCESS_KEY": "fake-access",
+            "BACKUP_S3_SECRET_KEY": "fake-secret",
+            "BACKUP_S3_PREFIX": "test-prefix",
+        }, clear=False), patch.dict(sys.modules, {"boto3": fake_boto3}):
+            await app.record_account_deletion_tombstone(user_id)
+
+        key = client.put_args["Key"]
+        body = client.put_args["Body"].decode("utf-8")
+        self.assertTrue(key.startswith("test-prefix/deletion-tombstones/"))
+        marker_name = key.rsplit("/", 1)[-1]
+        marker_digest = marker_name[:-5] if marker_name.endswith(".json") else ""
+        self.assertEqual(len(marker_digest), 64)
+        self.assertTrue(all(ch in "0123456789abcdef" for ch in marker_digest))
+        self.assertNotIn(str(user_id), key)
+        self.assertNotIn(str(user_id), body)
+        self.assertEqual(app.json.loads(body)["version"], 1)
+        self.assertEqual(client.put_args["ServerSideEncryption"], "AES256")
+
+    async def test_account_deletion_aborts_if_remote_tombstone_cannot_be_verified(self):
+        from datetime import datetime, timezone
+        from unittest.mock import AsyncMock
+
+        user_id = 71111
+        token = "tombstone-failure-confirmation"
+        await app.get_feed_token(user_id)
+        async with app.database_connection() as db:
+            await db.execute(
+                "INSERT INTO delete_confirmations(user_id, token, created_at) VALUES (?, ?, ?)",
+                (user_id, token, datetime.now(timezone.utc).isoformat()),
+            )
+            await db.commit()
+
+        class FakeCallbackMessage:
+            async def edit_reply_markup(self, **kwargs):
+                return None
+
+        class FakeCallback:
+            data = f"deletedata:confirm:{user_id}:{token}"
+            from_user = SimpleNamespace(id=user_id)
+            message = FakeCallbackMessage()
+
+            def __init__(self):
+                self.answers = []
+
+            async def answer(self, text, **kwargs):
+                self.answers.append(text)
+
+        callback = FakeCallback()
+        with patch.object(
+            app,
+            "record_account_deletion_tombstone",
+            AsyncMock(side_effect=OSError("simulated marker-store outage")),
+        ) as tombstone:
+            await app.delete_data_confirm(callback)
+
+        tombstone.assert_awaited_once_with(user_id)
+        self.assertEqual(await self._scalar("SELECT COUNT(*) FROM users WHERE user_id = ?", (user_id,)), 1)
+        self.assertTrue(any("Данные не удалены" in answer for answer in callback.answers))
+        self.assertNotIn(user_id, app._deleting_users)
 
     async def test_cloud_storage_upload_failure_keeps_verified_local_backup(self):
         import sys
