@@ -47,6 +47,16 @@ class FakeMessage:
 
 
 class HealthCheckTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.temp = tempfile.TemporaryDirectory(prefix="health-check-tests-")
+        self.original_database_path = app.DATABASE_PATH
+        app.DATABASE_PATH = str(Path(self.temp.name) / "health.sqlite3")
+        await app.init_db()
+
+    async def asyncTearDown(self):
+        app.DATABASE_PATH = self.original_database_path
+        self.temp.cleanup()
+
     async def test_telegram_timeout_marks_health_unavailable_without_traceback(self):
         with patch.object(app.bot, "get_me", side_effect=asyncio.TimeoutError):
             with self.assertLogs(app.logger, level="WARNING") as captured:
