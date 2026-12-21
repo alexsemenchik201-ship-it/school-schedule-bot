@@ -4666,6 +4666,27 @@ async def confirm_week(callback: CallbackQuery):
                 "DELETE FROM pending_schedules WHERE user_id = ? AND schedule_date = ?",
                 (callback.from_user.id, date_key),
             )
+
+        # Remove a legacy Saturday schedule from this week only after the user
+        # confirms the new weekday-only timetable, and preserve it in history.
+        saturday_key = (start + timedelta(days=5)).isoformat()
+        cursor = await db.execute(
+            "SELECT lessons_json FROM schedules WHERE user_id = ? AND schedule_date = ?",
+            (callback.from_user.id, saturday_key),
+        )
+        saturday_row = await cursor.fetchone()
+        removed_saturday = bool(saturday_row)
+        if saturday_row:
+            await save_history_snapshot(db, callback.from_user.id, saturday_key, saturday_row[0])
+            await db.execute(
+                "DELETE FROM schedules WHERE user_id = ? AND schedule_date = ?",
+                (callback.from_user.id, saturday_key),
+            )
+            changed.append((saturday_key, saturday_row[0], []))
+        await db.execute(
+            "DELETE FROM pending_schedules WHERE user_id = ? AND schedule_date = ?",
+            (callback.from_user.id, saturday_key),
+        )
         await db.commit()
     for changed_date, old_json, new_lessons in changed:
         await notify_schedule_change(callback.from_user.id, changed_date, old_json, new_lessons)
@@ -4676,7 +4697,8 @@ async def confirm_week(callback: CallbackQuery):
         await callback.message.edit_reply_markup(reply_markup=None)
         await callback.message.answer(
             f"✅ Добавлено учебных дней: {len(rows)}. В календарь добавляются только будни. Уроки — по 40 минут, дистант — 08:00–12:00.\n"
-            "Подписной календарь обновится автоматически при следующей синхронизации.",
+            + ("🧹 Старые события субботы этой недели удалены.\n" if removed_saturday else "")
+            + "Подписной календарь обновится автоматически при следующей синхронизации.",
             reply_markup=subscription_keyboard(url),
         )
 
