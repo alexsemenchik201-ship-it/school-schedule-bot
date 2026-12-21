@@ -182,17 +182,18 @@ class TimetableParserTests(unittest.TestCase):
     def test_invalid_header_returns_empty_result(self):
         self.assertEqual(parse_week_schedule("расписание без даты"), (None, {}))
 
-    def test_ignores_day_headers_whose_dates_conflict_with_weekday_labels(self):
+    def test_ignores_weekday_date_mismatches_and_all_weekend_days(self):
         source = """Неделя: 14.12 — 20.12.2026
 ПН 20.12 — ошибочная дата для понедельника
 1. 08:30 Не добавлять
-СБ 19.12 — верная суббота
+СБ 19.12 — суббота
 1. 09:20 Субботний урок
+ВС 20.12 — воскресенье
+1. 10:10 Воскресный урок
 """
         week_start, parsed = parse_week_schedule(source)
         self.assertEqual(week_start, date(2026, 12, 14))
-        self.assertNotIn(date(2026, 12, 20), parsed)
-        self.assertEqual(parsed[date(2026, 12, 19)][0]["subject"], "Субботний урок")
+        self.assertEqual(parsed, {})
 
     def test_week_crossing_new_year_uses_correct_calendar_year(self):
         source = """Неделя: 28.12 — 03.01.2027
