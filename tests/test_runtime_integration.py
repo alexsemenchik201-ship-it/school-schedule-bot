@@ -255,7 +255,7 @@ class RuntimeIntegrationTests(unittest.IsolatedAsyncioTestCase):
         async with app.database_connection() as db:
             await db.execute(
                 "INSERT INTO user_cities(user_id, city, prompt_pending, suggestions_json, updated_at) "
-                "VALUES (?, NULL, 1, '[\\"Екатеринбург\\"]', ?)",
+                "VALUES (?, NULL, 1, '[]', ?)",
                 (user_id, app.datetime.now(app.timezone.utc).isoformat()),
             )
             await db.execute(
