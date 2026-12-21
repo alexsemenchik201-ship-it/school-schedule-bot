@@ -2281,14 +2281,11 @@ async def recognize_schedule_images(images: list, caption: str = ""):
                     except (TypeError, ValueError):
                         delay = retry_delays[attempt]
                     logger.warning(
-                        "Groq API returned HTTP %s; retrying in %s seconds (attempt %s): %s",
-                        response.status, delay, attempt + 1, str(error_message)[:400],
+                        "Groq API returned HTTP %s; retrying in %s seconds (attempt %s)",
+                        response.status, delay, attempt + 1,
                     )
                 else:
-                    logger.warning(
-                        "Groq API returned HTTP %s: %s",
-                        response.status, str(error_message)[:600],
-                    )
+                    logger.warning("Groq API returned HTTP %s", response.status)
                     if response.status in (401, 403):
                         raise RuntimeError("Groq не принял API-ключ. Проверь GROQ_API_KEY в Railway Variables.")
                     if response.status == 429:
