@@ -3354,7 +3354,7 @@ async def process_recognized_photo_batch(message: types.Message, photos: list, c
             if work_errors:
                 await release_photo_quota(request_id) if request_id else None
                 await grant_free_photo_retry(message.from_user.id)
-                await status.edit_text("⚠️ Не удалось точно прочитать рабочий график:\\n" + "\\n".join("• " + html.escape(x) for x in work_errors[:6]), parse_mode=ParseMode.HTML)
+                await status.edit_text("⚠️ Не удалось точно прочитать рабочий график:\n" + "\n".join("• " + html.escape(x) for x in work_errors[:6]), parse_mode=ParseMode.HTML)
                 return
             token = secrets.token_hex(8)
             expires = (datetime.now(timezone.utc) + timedelta(hours=2)).isoformat()
