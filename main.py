@@ -373,7 +373,11 @@ def fold_ics_line(line: str) -> str:
     return "\r\n".join(chunks)
 
 
-def create_ics(schedules, timezone_name: str | None = None) -> bytes:
+def create_ics(
+    schedules,
+    timezone_name: str | None = None,
+    timezone_updated_at: str | None = None,
+) -> bytes:
     """Build an RFC 5545 feed; timezone-aware feeds encode each user's local wall time as UTC."""
     try:
         event_timezone = ZoneInfo(timezone_name) if timezone_name else None
@@ -406,8 +410,18 @@ def create_ics(schedules, timezone_name: str | None = None) -> bytes:
                 revision = revision.astimezone(timezone.utc)
         except (TypeError, ValueError):
             revision = fallback_stamp
+        if timezone_updated_at:
+            try:
+                timezone_revision = datetime.fromisoformat(timezone_updated_at)
+                if timezone_revision.tzinfo is None:
+                    timezone_revision = timezone_revision.replace(tzinfo=timezone.utc)
+                else:
+                    timezone_revision = timezone_revision.astimezone(timezone.utc)
+                revision = max(revision, timezone_revision)
+            except (TypeError, ValueError):
+                pass
         stamp = revision.strftime("%Y%m%dT%H%M%SZ")
-        # SEQUENCE is an integer revision derived from the persisted update timestamp.
+        # SEQUENCE is an integer revision derived from the latest schedule or timezone update.
         sequence = max(0, int(revision.timestamp() * 1_000_000))
 
         # Identify an event by its date and start time, not its list position.
@@ -681,6 +695,8 @@ async def init_db():
             await db.execute("ALTER TABLE user_settings ADD COLUMN device_type TEXT")
         if "timezone_name" not in column_names:
             await db.execute("ALTER TABLE user_settings ADD COLUMN timezone_name TEXT")
+        if "timezone_updated_at" not in column_names:
+            await db.execute("ALTER TABLE user_settings ADD COLUMN timezone_updated_at TEXT")
         await db.execute("""
             CREATE TABLE IF NOT EXISTS support_sessions (
                 user_id INTEGER PRIMARY KEY,
@@ -848,7 +864,7 @@ async def calendar_feed(request: web.Request):
         )
     async with database_connection() as db:
         cursor = await db.execute(
-            "SELECT users.user_id, user_settings.timezone_name "
+            "SELECT users.user_id, user_settings.timezone_name, user_settings.timezone_updated_at "
             "FROM users LEFT JOIN user_settings ON user_settings.user_id = users.user_id "
             "WHERE users.feed_token = ?", (token,)
         )
@@ -858,7 +874,7 @@ async def calendar_feed(request: web.Request):
         raise web.HTTPNotFound(text="Calendar feed not found")
 
     schedules = await get_user_schedules(row[0])
-    body = create_ics(schedules, timezone_name=row[1])
+    body = create_ics(schedules, timezone_name=row[1], timezone_updated_at=row[2])
     return web.Response(
         body=body,
         content_type="text/calendar",
@@ -1329,9 +1345,10 @@ async def save_user_timezone(user_id: int, timezone_name: str):
     ZoneInfo(timezone_name)
     async with database_connection() as db:
         await db.execute(
-            "INSERT INTO user_settings (user_id, timezone_name) VALUES (?, ?) "
-            "ON CONFLICT(user_id) DO UPDATE SET timezone_name=excluded.timezone_name",
-            (user_id, timezone_name),
+            "INSERT INTO user_settings (user_id, timezone_name, timezone_updated_at) VALUES (?, ?, ?) "
+            "ON CONFLICT(user_id) DO UPDATE SET "
+            "timezone_name=excluded.timezone_name, timezone_updated_at=excluded.timezone_updated_at",
+            (user_id, timezone_name, datetime.now(timezone.utc).isoformat()),
         )
         await db.commit()
 
