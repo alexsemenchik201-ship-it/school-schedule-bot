@@ -46,6 +46,18 @@ class FakeMessage:
         return FakeStatus()
 
 
+class HealthCheckTests(unittest.IsolatedAsyncioTestCase):
+    async def test_telegram_timeout_marks_health_unavailable_without_traceback(self):
+        with patch.object(app.bot, "get_me", side_effect=asyncio.TimeoutError):
+            with self.assertLogs(app.logger, level="WARNING") as captured:
+                status = await app.get_health_status(check_telegram=True)
+
+        self.assertEqual(status["telegram"], "unavailable")
+        self.assertEqual(status["status"], "unhealthy")
+        self.assertTrue(any("request timed out" in line for line in captured.output))
+        self.assertFalse(any("Traceback" in line for line in captured.output))
+
+
 class OCRScopeGuardTests(unittest.TestCase):
     def test_schedule_ocr_system_prompt_is_frozen(self):
         # This exact text is the approved system role. Any edit must fail CI
