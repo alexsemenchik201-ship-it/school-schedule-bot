@@ -259,7 +259,7 @@ class RuntimeIntegrationTests(unittest.IsolatedAsyncioTestCase):
             app.reserve_photo_quota(71021, f"parallel-{index}", 1)
             for index in range(12)
         ))
-        self.assertEqual(sum(1 for reserved, _ in results if reserved), app.MAX_PHOTOS_PER_24H)
+        self.assertEqual(sum(1 for reserved, _, _ in results if reserved), app.MAX_PHOTOS_PER_24H)
         self.assertEqual(
             await self._scalar("SELECT COUNT(*) FROM photo_usage WHERE user_id = ?", (71021,)),
             app.MAX_PHOTOS_PER_24H,
@@ -376,6 +376,7 @@ class RuntimeIntegrationTests(unittest.IsolatedAsyncioTestCase):
             user_id, "free-clarification-retry", 1
         )
         self.assertTrue(free_retry_reserved)
+        self.assertTrue(was_free)
         self.assertEqual(used_after_retry, 0)
         self.assertEqual(
             await self._scalar("SELECT COUNT(*) FROM free_photo_retries WHERE user_id = ?", (user_id,)),
@@ -386,6 +387,7 @@ class RuntimeIntegrationTests(unittest.IsolatedAsyncioTestCase):
             user_id, "next-new-photo", 1
         )
         self.assertTrue(next_upload_reserved)
+        self.assertFalse(next_was_free)
         self.assertEqual(used_after_next_upload, 1)
         self.assertEqual(
             await self._scalar("SELECT COUNT(*) FROM photo_usage WHERE user_id = ?", (user_id,)),
