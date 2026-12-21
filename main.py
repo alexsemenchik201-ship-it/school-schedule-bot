@@ -265,7 +265,7 @@ def parse_schedule(text: str):
 
 
 def parse_week_schedule(text: str):
-    """Parse weekly school timetable; import Monday-Saturday and exclude Sunday."""
+    """Parse weekly school timetable; import weekdays only and ignore weekends."""
     header = re.search(r"Неделя:\s*(\d{1,2})\.(\d{1,2})\s*[—–-]\s*(\d{1,2})\.(\d{1,2})\.(\d{4})", text, re.IGNORECASE)
     if not header:
         return None, {}
@@ -282,9 +282,9 @@ def parse_week_schedule(text: str):
     if not start_candidates:
         return None, {}
     week_start = min(start_candidates, key=lambda value: (week_end - value).days)
-    day_pattern = re.compile(r"^\s*(?:▶\s*)?(ПН|ВТ|СР|ЧТ|ПТ|СБ)\s+(\d{1,2})\.(\d{1,2})\s*[—–-](.*)$", re.IGNORECASE)
+    day_pattern = re.compile(r"^\s*(?:▶\s*)?(ПН|ПОНЕДЕЛЬНИК|ВТ|ВТОРНИК|СР|СРЕДА|ЧТ|ЧЕТВЕРГ|ПТ|ПЯТНИЦА|СБ|СУББОТА|ВС|ВОСКРЕСЕНЬЕ)\s+(\d{1,2})[./](\d{1,2})(?:[./](\d{4}))?(?:\s*[—–-]\s*(.*))?\s*$", re.IGNORECASE)
     lesson_pattern = re.compile(r"^\s*(?:\d+\.\s*)?(\d{1,2}):(\d{2})\s+(.+?)\s*$")
-    day_codes = {"ПН": 0, "ВТ": 1, "СР": 2, "ЧТ": 3, "ПТ": 4, "СБ": 5}
+    day_codes = {"ПН": 0, "ПОНЕДЕЛЬНИК": 0, "ВТ": 1, "ВТОРНИК": 1, "СР": 2, "СРЕДА": 2, "ЧТ": 3, "ЧЕТВЕРГ": 3, "ПТ": 4, "ПЯТНИЦА": 4, "СБ": 5, "СУББОТА": 5, "ВС": 6, "ВОСКРЕСЕНЬЕ": 6}
     parsed = {}
     current_date = None
     current_meta = ""
@@ -295,7 +295,11 @@ def parse_week_schedule(text: str):
             day_num, month_num = int(dm.group(2)), int(dm.group(3))
             # Weekly feeds may cross New Year; select the date nearest week_start.
             candidates = []
-            for candidate_year in (week_start.year - 1, week_start.year, week_start.year + 1):
+            explicit_year = int(dm.group(4)) if dm.group(4) else None
+            candidate_years = (explicit_year,) if explicit_year else (
+                week_start.year - 1, week_start.year, week_start.year + 1
+            )
+            for candidate_year in candidate_years:
                 try:
                     candidate = date(candidate_year, month_num, day_num)
                 except ValueError:
@@ -303,8 +307,13 @@ def parse_week_schedule(text: str):
                 if -1 <= (candidate - week_start).days <= 6:
                     candidates.append(candidate)
             current_date = min(candidates, key=lambda value: abs((value - week_start).days)) if candidates else None
-            current_meta = dm.group(4).lower()
+            current_meta = (dm.group(5) or "").lower()
             expected_weekday = day_codes.get(code)
+            # Weekends are deliberately ignored. Recognizing their headings is
+            # important: it prevents their lesson lines from leaking into Friday.
+            if expected_weekday is None or expected_weekday >= 5:
+                current_date = None
+                continue
             if current_date and current_date.weekday() != expected_weekday:
                 # Never attach lessons to a calendar date that contradicts the
                 # explicit weekday label; this can otherwise stage orphan Sundays.
@@ -4508,7 +4517,7 @@ async def handle_schedule(message: types.Message):
             await message.answer("Не удалось распознать расписание недели. Проверь заголовок и строки дней.")
             return
         await stage_week(message.from_user.id, week_schedules)
-        preview = ["<b>Проверь расписание на неделю (понедельник–суббота):</b>"]
+        preview = ["<b>Проверь расписание на неделю (понедельник–пятница):</b>"]
         total = 0
         for day_date, lessons in sorted(week_schedules.items()):
             preview.append(f"\n<b>{day_date.strftime('%d.%m.%Y')} — {len(lessons)} событий</b>")
@@ -4598,9 +4607,10 @@ async def stage_week(user_id: int, schedules: dict):
     if not schedules:
         return
     week_start = min(schedules) - timedelta(days=min(schedules).weekday())
-    week_end = week_start + timedelta(days=5)
+    week_end = week_start + timedelta(days=4)
+    cleanup_end = week_start + timedelta(days=5)
     if any(day < week_start or day > week_end for day in schedules):
-        raise ValueError("A staged timetable must contain dates from one Monday-Saturday week")
+        raise ValueError("A staged timetable must contain weekdays from one Monday-Friday week")
 
     async with database_connection() as db:
         # A newer upload supersedes all earlier unconfirmed drafts for this week.
@@ -4608,7 +4618,7 @@ async def stage_week(user_id: int, schedules: dict):
         await db.execute("BEGIN IMMEDIATE")
         await db.execute(
             "DELETE FROM pending_schedules WHERE user_id = ? AND schedule_date BETWEEN ? AND ?",
-            (user_id, week_start.isoformat(), week_end.isoformat()),
+            (user_id, week_start.isoformat(), cleanup_end.isoformat()),
         )
         now = datetime.now(timezone.utc).isoformat()
         for schedule_date, lessons in schedules.items():
@@ -4627,7 +4637,7 @@ async def confirm_week(callback: CallbackQuery):
     except ValueError:
         await callback.answer("Некорректная неделя.", show_alert=True)
         return
-    end = start + timedelta(days=5)
+    end = start + timedelta(days=4)
     async with database_connection() as db:
         # Serialize duplicate taps so a pending week can only be applied once.
         await db.execute("BEGIN IMMEDIATE")
@@ -4666,7 +4676,7 @@ async def confirm_week(callback: CallbackQuery):
     if callback.message:
         await callback.message.edit_reply_markup(reply_markup=None)
         await callback.message.answer(
-            f"✅ Добавлено дней: {len(rows)}. Воскресенье пропущено. Уроки — по 40 минут, дистант — 08:00–12:00.\n"
+            f"✅ Добавлено учебных дней: {len(rows)}. В календарь добавляются только будни. Уроки — по 40 минут, дистант — 08:00–12:00.\n"
             "Подписной календарь обновится автоматически при следующей синхронизации.",
             reply_markup=subscription_keyboard(url),
         )
