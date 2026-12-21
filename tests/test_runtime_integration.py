@@ -1400,7 +1400,7 @@ class RuntimeIntegrationTests(unittest.IsolatedAsyncioTestCase):
         await app.confirm_timezone_choice(valid)
         self.assertEqual(await app.get_user_timezone(71411), "Europe/Warsaw")
         self.assertTrue(valid.message.edited)
-        self.assertTrue(any("На каком устройстве" in answer for answer in valid.message.answers))
+        self.assertTrue(any("выбери устройство" in answer.lower() for answer in valid.message.answers))
 
 
 if __name__ == "__main__":
