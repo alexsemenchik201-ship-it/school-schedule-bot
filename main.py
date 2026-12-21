@@ -3366,6 +3366,15 @@ async def process_recognized_photo_batch(message: types.Message, photos: list, c
             token = secrets.token_hex(8)
             expires = (datetime.now(timezone.utc) + timedelta(hours=2)).isoformat()
             async with database_connection() as db:
+                await db.execute("BEGIN IMMEDIATE")
+                session_cursor = await db.execute(
+                    "SELECT expires_at FROM work_mode_sessions WHERE user_id = ?", (message.from_user.id,)
+                )
+                active_session = await session_cursor.fetchone()
+                if not active_session or datetime.fromisoformat(active_session[0]) <= datetime.now(timezone.utc):
+                    await db.rollback()
+                    await status.edit_text("Добавление рабочего графика отменено или истекло. Нажми кнопку добавления и отправь фото снова.")
+                    return
                 await db.execute("INSERT INTO pending_work_imports(token,user_id,employees_json,expires_at) VALUES(?,?,?,?)",
                     (token, message.from_user.id, json.dumps(employees, ensure_ascii=False), expires))
                 await db.execute("DELETE FROM work_mode_sessions WHERE user_id = ?", (message.from_user.id,))
