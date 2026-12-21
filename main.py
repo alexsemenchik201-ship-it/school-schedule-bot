@@ -2688,11 +2688,11 @@ def parse_caption_weekday_dates(caption: str) -> dict:
     weekday_map = {
         "пн": 0, "понедельник": 0, "вт": 1, "вторник": 1,
         "ср": 2, "среда": 2, "чт": 3, "четверг": 3,
-        "пт": 4, "пятница": 4, "сб": 5, "суббота": 5,
+        "пт": 4, "пятница": 4,
     }
     result = {}
     pattern = re.compile(
-        r"(?im)^\s*(понедельник|вторник|среда|четверг|пятница|суббота|пн|вт|ср|чт|пт|сб)"
+        r"(?im)^\s*(понедельник|вторник|среда|четверг|пятница|пн|вт|ср|чт|пт)"
         r"\b[^\d\n]{0,40}(\d{1,2})[.](\d{1,2})[.](\d{4})\b"
     )
     for match in pattern.finditer(str(caption or "")[:MAX_PHOTO_CAPTION_CHARS]):
@@ -2718,7 +2718,7 @@ def apply_caption_weekday_dates(data: dict, caption: str) -> dict:
     weekday_map = {
         "пн": 0, "понедельник": 0, "вт": 1, "вторник": 1,
         "ср": 2, "среда": 2, "чт": 3, "четверг": 3,
-        "пт": 4, "пятница": 4, "сб": 5, "суббота": 5,
+        "пт": 4, "пятница": 4,
     }
     for day in result["days"]:
         if not isinstance(day, dict):
@@ -2733,7 +2733,7 @@ def apply_caption_weekday_dates(data: dict, caption: str) -> dict:
         elif model_date != caption_date:
             message = (
                 f"Дата из подписи не совпадает с распознанной датой для "
-                f"{('ПН', 'ВТ', 'СР', 'ЧТ', 'ПТ', 'СБ')[weekday]}. Проверь подпись и фото."
+                f"{('ПН', 'ВТ', 'СР', 'ЧТ', 'ПТ')[weekday]}. Проверь подпись и фото."
             )
             if message not in missing:
                 missing.append(message)
@@ -3133,7 +3133,7 @@ async def show_recognized_schedule(user_id: int, days: dict, status, quality_war
     if warnings:
         lines.append("\n⚠️ <b>Проверь возможные ошибки:</b>")
         lines.extend("• " + html.escape(w) for w in list(dict.fromkeys(warnings))[:6])
-    lines.append(f"\nВсего уроков: {total}. Воскресенье не добавляется.")
+    lines.append(f"\nВсего уроков: {total}. Суббота и воскресенье не добавляются.")
     lines.append("Проверь расписание: оно сохранится только после подтверждения.")
     await status.edit_text("\n".join(lines), parse_mode=ParseMode.HTML,
                            reply_markup=week_confirmation_keyboard(monday))
@@ -4524,7 +4524,7 @@ async def handle_schedule(message: types.Message):
                 preview.append(f"• {lesson['start']}–{lesson['end']}  {html.escape(lesson['subject'])}" +
                                (f" (каб. {html.escape(lesson['room'])})" if lesson.get('room') else ""))
                 total += 1
-        preview.append(f"\nВсего событий: {total}. Воскресенье не добавляется.\nУроки по 40 минут, дистант — 08:00–12:00.")
+        preview.append(f"\nВсего событий: {total}. Добавляются только будни. Уроки по 40 минут, дистант — 08:00–12:00.")
         quality = list(dict.fromkeys(w for day_lessons in week_schedules.values() for w in schedule_quality_warnings(day_lessons)))
         if quality:
             preview.append("\n⚠️ <b>Проверь возможные ошибки:</b>")
