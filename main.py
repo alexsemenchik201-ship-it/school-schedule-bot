@@ -354,7 +354,7 @@ def parse_week_schedule(text: str):
 def ics_escape(value: str) -> str:
     value = str(value or "")
     value = value.replace("\\", "\\\\").replace("\r\n", "\n")
-    value = value.replace("\n", "\n").replace("\r", "\n")
+    value = value.replace("\n", "\\n").replace("\r", "\\n")
     value = value.replace(";", "\\;").replace(",", "\\,")
     return value
 
