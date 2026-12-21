@@ -25,7 +25,7 @@ SOURCE = ROOT / "main.py"
 def load_pure_functions():
     source = SOURCE.read_text(encoding="utf-8")
     tree = ast.parse(source, filename=str(SOURCE))
-    wanted = {"parse_week_schedule", "ics_escape", "fold_ics_line", "create_ics", "_sqlite_snapshot_metrics"}
+    wanted = {"parse_week_schedule", "ics_escape", "fold_ics_line", "create_ics", "_sqlite_snapshot_metrics", "device_calendar_instructions"}
     nodes = [
         node for node in tree.body
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
@@ -58,6 +58,23 @@ ics_escape = FUNCTIONS["ics_escape"]
 fold_ics_line = FUNCTIONS["fold_ics_line"]
 create_ics = FUNCTIONS["create_ics"]
 sqlite_snapshot_metrics = FUNCTIONS["_sqlite_snapshot_metrics"]
+device_calendar_instructions = FUNCTIONS["device_calendar_instructions"]
+
+
+class AndroidCalendarInstructionTests(unittest.TestCase):
+    def test_android_guide_explains_desktop_web_subscription_and_sync(self):
+        guide = device_calendar_instructions("android")
+        self.assertIn("Версия для ПК", guide)
+        self.assertIn("Добавить по URL", guide)
+        self.assertIn("синхронизацию", guide)
+        self.assertIn("импорт файла", guide)
+        self.assertIn("support.google.com/calendar", guide)
+
+    def test_iphone_guide_remains_device_specific(self):
+        guide = device_calendar_instructions("iphone")
+        self.assertIn("iPhone", guide)
+        self.assertNotIn("Версия для ПК", guide)
+
 
 
 class TimetableParserTests(unittest.TestCase):
