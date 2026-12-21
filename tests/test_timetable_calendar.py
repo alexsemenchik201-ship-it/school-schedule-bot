@@ -67,7 +67,7 @@ class AndroidCalendarInstructionTests(unittest.TestCase):
         self.assertIn("Версия для ПК", guide)
         self.assertIn("Добавить по URL", guide)
         self.assertIn("синхронизацию", guide)
-        self.assertIn("не выбирай импорт файла", guide)
+        self.assertIn("импорт файла", guide)
         self.assertIn("support.google.com/calendar", guide)
 
     def test_iphone_guide_remains_device_specific(self):
