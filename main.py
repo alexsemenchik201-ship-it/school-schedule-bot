@@ -4040,6 +4040,14 @@ async def handle_schedule_photo(message: types.Message):
     if not GROQ_API_KEY:
         await message.answer("Распознавание фото пока не настроено. Администратору нужно проверить GROQ_API_KEY в Railway.")
         return
+    # Keep work mode alive while a received photo waits in the persistent OCR queue.
+    now = datetime.now(timezone.utc)
+    async with database_connection() as db:
+        await db.execute(
+            "UPDATE work_mode_sessions SET expires_at = ? WHERE user_id = ? AND expires_at > ?",
+            ((now + timedelta(hours=4)).isoformat(), message.from_user.id, now.isoformat()),
+        )
+        await db.commit()
     if message.media_group_id:
         group_id = f"{message.chat.id}:{message.media_group_id}"
         album = _photo_albums.get(group_id)
