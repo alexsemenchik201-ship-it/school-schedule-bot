@@ -71,6 +71,14 @@ class OCRScopeGuardTests(unittest.TestCase):
         )
         self.assertEqual(app.SCHEDULE_OCR_SYSTEM_PROMPT, expected)
 
+    def test_ocr_prompt_requests_weekdays_only(self):
+        import inspect
+
+        source = inspect.getsource(app.recognize_schedule_images)
+        self.assertIn("Не добавляй субботу или воскресенье", source)
+        self.assertIn("только как ПН, ВТ, СР, ЧТ или ПТ", source)
+        self.assertNotIn("Субботу включай наравне", source)
+
     def test_ocr_provider_error_logging_never_includes_response_payload(self):
         import ast
         import inspect
