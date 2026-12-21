@@ -231,8 +231,8 @@ class ICalendarTests(unittest.TestCase):
         lesson = [{"start": "08:30", "end": "09:10", "subject": "Математика", "teacher": "", "room": ""}]
         old = create_ics([("2026-12-14", lesson, "2026-12-13T10:00:00+00:00")]).decode()
         new = create_ics([("2026-12-14", lesson, "2026-12-13T11:00:00+00:00")]).decode()
-        self.assertIn("UID:school-2026-12-14-0@helpingrasp", old)
-        self.assertIn("UID:school-2026-12-14-0@helpingrasp", new)
+        self.assertIn("UID:school-2026-12-14-083000-0@helpingrasp", old)
+        self.assertIn("UID:school-2026-12-14-083000-0@helpingrasp", new)
         self.assertNotEqual(
             next(line for line in old.splitlines() if line.startswith("SEQUENCE:")),
             next(line for line in new.splitlines() if line.startswith("SEQUENCE:")),
@@ -272,7 +272,7 @@ class ICalendarTests(unittest.TestCase):
             "2026-12-14",
             [{"start": "08:30", "end": "09:10", "subject": "Физика", "teacher": "", "room": ""}],
         )]).decode("utf-8")
-        self.assertIn("UID:school-2026-12-14-0@helpingrasp", feed)
+        self.assertIn("UID:school-2026-12-14-083000-0@helpingrasp", feed)
         self.assertIn("SEQUENCE:", feed)
 
 
