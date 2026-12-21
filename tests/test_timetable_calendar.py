@@ -13,6 +13,8 @@ import unittest
 from datetime import date, datetime, time, timedelta, timezone
 from pathlib import Path
 
+from work_schedule import build_work_ics_events
+
 
 ROOT = Path(__file__).resolve().parents[1]
 SOURCE = ROOT / "main.py"
@@ -39,6 +41,7 @@ def load_pure_functions():
         "timezone": timezone,
         "sqlite3": sqlite3,
         "Path": Path,
+        "build_work_ics_events": build_work_ics_events,
     }
     module = ast.Module(body=nodes, type_ignores=[])
     exec(compile(module, str(SOURCE), "exec"), namespace)
@@ -281,6 +284,15 @@ class ICalendarTests(unittest.TestCase):
         feed = create_ics([("2026-12-14", lessons, "2026-12-13T10:00:00+00:00")]).decode()
         self.assertIn("UID:school-2026-12-14-083000-0@helpingrasp", feed)
         self.assertIn("UID:school-2026-12-14-083000-1@helpingrasp", feed)
+
+    def test_work_shifts_and_school_lessons_share_one_feed(self):
+        feed = create_ics(
+            [("2026-12-11", [{"start": "08:30", "end": "09:10", "subject": "Математика", "teacher": "", "room": ""}])],
+            timezone_name="UTC",
+            work_shifts=[{"shift_date": "2026-12-11", "employee_name": "Саша", "start_time": "11:00", "end_time": "23:00"}],
+        ).decode("utf-8")
+        self.assertIn("SUMMARY:Математика", feed)
+        self.assertIn("SUMMARY:Работа · Саша", feed)
 
     def test_legacy_two_field_schedule_input_remains_supported(self):
         feed = create_ics([(
