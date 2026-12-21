@@ -4127,7 +4127,7 @@ async def handle_schedule(message: types.Message):
         try:
             await bot.send_message(
                 target_user_id,
-                "💬 <b>Ответ поддержки:</b>\\n" + html.escape(message.text[:3500]),
+                "💬 <b>Ответ поддержки:</b>\n" + html.escape(message.text[:3500]),
                 parse_mode=ParseMode.HTML,
             )
             await write_admin_audit(message.from_user.id, "support_reply_sent", target_user_id, "quick_reply")
