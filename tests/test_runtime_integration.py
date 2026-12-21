@@ -394,6 +394,26 @@ class RuntimeIntegrationTests(unittest.IsolatedAsyncioTestCase):
             1,
         )
 
+    async def test_free_photo_retry_exempts_only_one_image_in_an_album(self):
+        user_id = 71060
+        await app.grant_free_photo_retry(user_id)
+
+        reserved, used, was_free = await app.reserve_photo_quota(
+            user_id, "free-retry-album", 3
+        )
+
+        self.assertTrue(reserved)
+        self.assertTrue(was_free)
+        self.assertEqual(used, 2)
+        self.assertEqual(
+            await self._scalar("SELECT COUNT(*) FROM photo_usage WHERE request_id = ?", ("free-retry-album",)),
+            2,
+        )
+        self.assertEqual(
+            await self._scalar("SELECT COUNT(*) FROM free_photo_retries WHERE user_id = ?", (user_id,)),
+            0,
+        )
+
     async def test_quota_release_is_idempotent(self):
         reserved, _, _ = await app.reserve_photo_quota(71061, "release-twice", 2)
         self.assertTrue(reserved)
