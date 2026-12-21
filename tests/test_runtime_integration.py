@@ -270,7 +270,7 @@ class RuntimeIntegrationTests(unittest.IsolatedAsyncioTestCase):
 
         user_id = 71029
         request_id = "provider-failure-quota-test"
-        reserved, _ = await app.reserve_photo_quota(user_id, request_id, 1)
+        reserved, _, _ = await app.reserve_photo_quota(user_id, request_id, 1)
         self.assertTrue(reserved)
 
         image_buffer = app.io.BytesIO()
@@ -328,6 +328,30 @@ class RuntimeIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(restored["photos"][0].file_id, "restart-test-file")
         self.assertEqual(await self._scalar("SELECT COUNT(*) FROM photo_queue WHERE user_id = ?", (71041,)), 1)
 
+    async def test_failed_enqueue_restores_consumed_free_photo_retry(self):
+        user_id = 71049
+        await app.grant_free_photo_retry(user_id)
+        app._deleting_users.add(user_id)
+        message = FakeMessage(user_id)
+        try:
+            accepted = await app.handle_recognized_photo_batch(
+                message,
+                [SimpleNamespace(file_id="free-retry-enqueue-failure", file_size=1024)],
+                wait_for_start=False,
+            )
+        finally:
+            app._deleting_users.discard(user_id)
+
+        self.assertFalse(accepted)
+        self.assertEqual(
+            await self._scalar("SELECT COUNT(*) FROM free_photo_retries WHERE user_id = ?", (user_id,)),
+            1,
+        )
+        self.assertEqual(
+            await self._scalar("SELECT COUNT(*) FROM photo_usage WHERE user_id = ?", (user_id,)),
+            0,
+        )
+
     async def test_deletion_guard_blocks_photo_enqueue_and_quota_reservation(self):
         app._deleting_users.add(71051)
         message = FakeMessage(71051)
@@ -348,7 +372,7 @@ class RuntimeIntegrationTests(unittest.IsolatedAsyncioTestCase):
         user_id = 71059
         await app.grant_free_photo_retry(user_id)
 
-        free_retry_reserved, used_after_retry = await app.reserve_photo_quota(
+        free_retry_reserved, used_after_retry, was_free = await app.reserve_photo_quota(
             user_id, "free-clarification-retry", 1
         )
         self.assertTrue(free_retry_reserved)
@@ -358,7 +382,7 @@ class RuntimeIntegrationTests(unittest.IsolatedAsyncioTestCase):
             0,
         )
 
-        next_upload_reserved, used_after_next_upload = await app.reserve_photo_quota(
+        next_upload_reserved, used_after_next_upload, next_was_free = await app.reserve_photo_quota(
             user_id, "next-new-photo", 1
         )
         self.assertTrue(next_upload_reserved)
@@ -369,7 +393,7 @@ class RuntimeIntegrationTests(unittest.IsolatedAsyncioTestCase):
         )
 
     async def test_quota_release_is_idempotent(self):
-        reserved, _ = await app.reserve_photo_quota(71061, "release-twice", 2)
+        reserved, _, _ = await app.reserve_photo_quota(71061, "release-twice", 2)
         self.assertTrue(reserved)
         await asyncio.gather(
             app.release_photo_quota("release-twice"),
