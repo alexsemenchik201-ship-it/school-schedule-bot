@@ -402,10 +402,15 @@ def create_ics(schedules) -> bytes:
         # SEQUENCE is an integer revision derived from the persisted update timestamp.
         sequence = max(0, int(revision.timestamp() * 1_000_000))
 
-        for index, lesson in enumerate(lessons):
-            start_dt = datetime.combine(
-                date.fromisoformat(schedule_date), time.fromisoformat(lesson["start"])
-            )
+        # Identify an event by its date and start time, not its list position.
+        # Adding/removing an earlier lesson must not silently change every later UID.
+        same_start_occurrences = {}
+        for lesson in lessons:
+            start_value = time.fromisoformat(lesson["start"])
+            start_key = start_value.strftime("%H%M%S")
+            occurrence = same_start_occurrences.get(start_key, 0)
+            same_start_occurrences[start_key] = occurrence + 1
+            start_dt = datetime.combine(date.fromisoformat(schedule_date), start_value)
             end_dt = datetime.combine(
                 date.fromisoformat(schedule_date), time.fromisoformat(lesson["end"])
             )
@@ -415,7 +420,7 @@ def create_ics(schedules) -> bytes:
             description = lesson.get("teacher", "")
             lines.extend([
                 "BEGIN:VEVENT",
-                f"UID:school-{schedule_date}-{index}@helpingrasp",
+                f"UID:school-{schedule_date}-{start_key}-{occurrence}@helpingrasp",
                 f"DTSTAMP:{stamp}",
                 f"LAST-MODIFIED:{stamp}",
                 f"SEQUENCE:{sequence}",
