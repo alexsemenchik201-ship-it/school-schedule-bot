@@ -298,7 +298,10 @@ def parse_week_schedule(text: str):
                     candidates.append(candidate)
             current_date = min(candidates, key=lambda value: abs((value - week_start).days)) if candidates else None
             current_meta = dm.group(4).lower()
-            if day_codes.get(code, 99) > 5:
+            expected_weekday = day_codes.get(code)
+            if current_date and current_date.weekday() != expected_weekday:
+                # Never attach lessons to a calendar date that contradicts the
+                # explicit weekday label; this can otherwise stage orphan Sundays.
                 current_date = None
                 continue
             if current_date:
