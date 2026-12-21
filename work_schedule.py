@@ -19,6 +19,9 @@ def validate_work_schedule(data: object) -> tuple[list[dict], list[str]]:
     errors: list[str] = []
     if not isinstance(data, dict) or not isinstance(data.get("employees"), list):
         return [], ["Не удалось распознать таблицу сотрудников и смен."]
+    for issue in data.get("missing_info", []) if isinstance(data.get("missing_info", []), list) else ["В ответе распознавания некорректный список уточнений."]:
+        if str(issue).strip():
+            errors.append(str(issue).strip()[:180])
     employees: list[dict] = []
     seen_names: set[str] = set()
     for raw_employee in data["employees"][:_MAX_EMPLOYEES]:
