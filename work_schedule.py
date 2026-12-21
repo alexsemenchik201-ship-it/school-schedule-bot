@@ -44,6 +44,7 @@ def validate_work_schedule(data: object) -> tuple[list[dict], list[str]]:
             errors.append(f"Не удалось прочитать смены сотрудника «{name}».")
             continue
         shifts: list[dict] = []
+        starts_seen: dict[tuple[str, str], str] = {}
         if len(raw_shifts) > _MAX_SHIFTS_PER_EMPLOYEE:
             errors.append(f"У сотрудника «{name}» слишком много смен в одной таблице. Отправь фото частями.")
         for raw_shift in raw_shifts[:_MAX_SHIFTS_PER_EMPLOYEE]:
@@ -63,6 +64,11 @@ def validate_work_schedule(data: object) -> tuple[list[dict], list[str]]:
             if start == end:
                 errors.append(f"Начало и конец смены совпадают: {shift_date:%d.%m.%Y} ({name}).")
                 continue
+            shift_key = (shift_date.isoformat(), start)
+            if shift_key in starts_seen and starts_seen[shift_key] != end:
+                errors.append(f"Конфликт времени смены: {shift_date:%d.%m.%Y} {start} ({name}).")
+                continue
+            starts_seen[shift_key] = end
             shifts.append({"date": shift_date.isoformat(), "start": start, "end": end})
         if shifts:
             # Stable ordering and duplicate removal.
