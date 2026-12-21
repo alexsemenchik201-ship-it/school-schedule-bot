@@ -377,7 +377,7 @@ def create_ics(schedules, timezone_name: str | None = None) -> bytes:
     """Build an RFC 5545 feed; timezone-aware feeds encode each user's local wall time as UTC."""
     try:
         event_timezone = ZoneInfo(timezone_name) if timezone_name else None
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, KeyError):
         event_timezone = None
     lines = [
         "BEGIN:VCALENDAR",
@@ -404,7 +404,7 @@ def create_ics(schedules, timezone_name: str | None = None) -> bytes:
                 revision = revision.replace(tzinfo=timezone.utc)
             else:
                 revision = revision.astimezone(timezone.utc)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, KeyError):
             revision = fallback_stamp
         stamp = revision.strftime("%Y%m%dT%H%M%SZ")
         # SEQUENCE is an integer revision derived from the persisted update timestamp.
@@ -989,7 +989,7 @@ async def create_database_backup():
             retention_days = max(
                 1, min(30, int(os.environ.get("BACKUP_RETENTION_DAYS", "30")))
             )
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, KeyError):
             retention_days = 30
             logger.warning("Invalid BACKUP_RETENTION_DAYS; using 30 days")
         cutoff_timestamp = (datetime.now(timezone.utc) - timedelta(days=retention_days)).timestamp()
@@ -1125,7 +1125,7 @@ async def create_database_backup():
                             retention_days = max(
                                 1, min(30, int(os.environ.get("BACKUP_S3_RETENTION_DAYS", "30")))
                             )
-                        except (TypeError, ValueError):
+                        except (TypeError, ValueError, KeyError):
                             retention_days = 30
                             logger.warning("Invalid BACKUP_S3_RETENTION_DAYS; using 30 days")
                         cutoff = datetime.now(timezone.utc) - timedelta(days=retention_days)
@@ -1320,7 +1320,7 @@ async def get_user_timezone(user_id: int):
         return None
     try:
         ZoneInfo(row[0])
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, KeyError):
         return None
     return row[0]
 
@@ -1488,7 +1488,7 @@ async def cmd_timezone(message: types.Message):
         timezone_name = parts[1].strip()
         try:
             ZoneInfo(timezone_name)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, KeyError):
             await message.answer(
                 "Неизвестный часовой пояс. Используй формат IANA, например <code>Europe/Warsaw</code> или <code>Asia/Yekaterinburg</code>.",
                 parse_mode=ParseMode.HTML,
@@ -1920,7 +1920,7 @@ async def confirm_calendar_link_rotation(callback: CallbackQuery):
                 if created.tzinfo is None:
                     created = created.replace(tzinfo=timezone.utc)
                 valid = timedelta(0) <= datetime.now(timezone.utc) - created <= timedelta(minutes=10)
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, KeyError):
                 valid = False
         if not valid:
             await db.rollback()
@@ -2431,7 +2431,7 @@ async def recognize_schedule_images(images: list, caption: str = ""):
                     retry_after = response.headers.get("Retry-After", "")
                     try:
                         delay = max(1, min(300, int(retry_after)))
-                    except (TypeError, ValueError):
+                    except (TypeError, ValueError, KeyError):
                         delay = retry_delays[attempt]
                     logger.warning(
                         "Groq API returned HTTP %s; retrying in %s seconds (attempt %s)",
@@ -3015,7 +3015,7 @@ async def process_recognized_photo_batch(message: types.Message, photos: list, c
                     field_name = str(item.get("field", "")).strip()
                     try:
                         lesson_index = int(item.get("lesson_index", 0)) - 1
-                    except (TypeError, ValueError):
+                    except (TypeError, ValueError, KeyError):
                         continue
                     if day_key not in {d.isoformat() for d in days} or field_name not in valid_field_names:
                         continue
@@ -3314,7 +3314,7 @@ async def restore_photo_queue():
             parsed_expiry = datetime.fromisoformat(expires_at)
             if parsed_expiry.tzinfo is None:
                 parsed_expiry = parsed_expiry.replace(tzinfo=timezone.utc)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, KeyError):
             logger.exception("Discarding photo queue item %s with invalid expiry timestamp", request_id)
             await release_photo_quota(request_id)
             async with database_connection() as db:
@@ -4682,7 +4682,7 @@ async def delete_data_confirm(callback: CallbackQuery):
                 issued_at = issued_at.replace(tzinfo=timezone.utc)
             age = (datetime.now(timezone.utc) - issued_at.astimezone(timezone.utc)).total_seconds()
             initial_valid = 0 <= age <= 15 * 60 and secrets.compare_digest(initial_confirmation[0], token)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, KeyError):
             initial_valid = False
     if not initial_valid:
         await callback.answer("Подтверждение уже использовано или устарело.", show_alert=True)
@@ -4737,7 +4737,7 @@ async def delete_data_confirm(callback: CallbackQuery):
                         created_at = created_at.replace(tzinfo=timezone.utc)
                     age_seconds = (datetime.now(timezone.utc) - created_at.astimezone(timezone.utc)).total_seconds()
                     confirmation_valid = 0 <= age_seconds <= 15 * 60 and secrets.compare_digest(row[0], token)
-                except (TypeError, ValueError):
+                except (TypeError, ValueError, KeyError):
                     confirmation_valid = False
             if not confirmation_valid:
                 await callback.answer("Подтверждение уже использовано или устарело.", show_alert=True)
