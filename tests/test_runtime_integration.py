@@ -331,16 +331,16 @@ class RuntimeIntegrationTests(unittest.IsolatedAsyncioTestCase):
     async def test_failed_enqueue_restores_consumed_free_photo_retry(self):
         user_id = 71049
         await app.grant_free_photo_retry(user_id)
-        app._deleting_users.add(user_id)
+        async def reject_enqueue(item):
+            raise app.PhotoQueueDeletionInProgress()
+
         message = FakeMessage(user_id)
-        try:
+        with patch.object(app, "persist_photo_queue_item", reject_enqueue):
             accepted = await app.handle_recognized_photo_batch(
                 message,
                 [SimpleNamespace(file_id="free-retry-enqueue-failure", file_size=1024)],
                 wait_for_start=False,
             )
-        finally:
-            app._deleting_users.discard(user_id)
 
         self.assertFalse(accepted)
         self.assertEqual(
