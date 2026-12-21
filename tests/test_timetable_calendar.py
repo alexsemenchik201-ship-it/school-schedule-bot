@@ -12,6 +12,7 @@ import tempfile
 import unittest
 from datetime import date, datetime, time, timedelta, timezone
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 from work_schedule import build_work_ics_events
 
@@ -41,6 +42,7 @@ def load_pure_functions():
         "timezone": timezone,
         "sqlite3": sqlite3,
         "Path": Path,
+        "ZoneInfo": ZoneInfo,
         "build_work_ics_events": build_work_ics_events,
     }
     module = ast.Module(body=nodes, type_ignores=[])
