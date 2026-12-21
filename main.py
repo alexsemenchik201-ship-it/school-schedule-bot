@@ -3022,21 +3022,21 @@ async def reserve_photo_quota(user_id: int, request_id: str, photo_count: int):
             cursor = await db.execute("SELECT COUNT(*) FROM photo_usage WHERE user_id = ? AND created_at > ?", (user_id, cutoff))
             used = (await cursor.fetchone())[0]
             await db.commit()
-            return True, used
+            return True, used, True
         if retry:
             await db.execute("DELETE FROM free_photo_retries WHERE user_id = ?", (user_id,))
         cursor = await db.execute("SELECT COUNT(*) FROM photo_usage WHERE user_id = ? AND created_at > ?", (user_id, cutoff))
         used = (await cursor.fetchone())[0]
         if used + photo_count > MAX_PHOTOS_PER_24H:
             await db.rollback()
-            return False, used
+            return False, used, False
         for index in range(photo_count):
             await db.execute(
                 "INSERT INTO photo_usage (id, request_id, user_id, created_at) VALUES (?, ?, ?, ?)",
                 (f"{request_id}:{index}", request_id, user_id, created_at),
             )
         await db.commit()
-        return True, used + photo_count
+        return True, used + photo_count, False
 
 
 async def grant_free_photo_retry(user_id: int):
@@ -3355,7 +3355,7 @@ async def handle_recognized_photo_batch(
         return False
 
     request_id = secrets.token_hex(16)
-    reserved, used = await reserve_photo_quota(message.from_user.id, request_id, len(photos))
+    reserved, used, free_retry_used = await reserve_photo_quota(message.from_user.id, request_id, len(photos))
     if not reserved:
         remaining_seconds = 24 * 60 * 60
         async with database_connection() as db:
@@ -3378,10 +3378,17 @@ async def handle_recognized_photo_batch(
         return False
 
     position = _photo_queue.qsize() + 1
-    status = await message.answer(
-        f"⏳ Фото поставлены в очередь. Примерная позиция: {position}. "
-        "Ожидание — не более 2 часов. Я сообщу, когда начну распознавание."
-    )
+    try:
+        status = await message.answer(
+            f"⏳ Фото поставлены в очередь. Примерная позиция: {position}. "
+            "Ожидание — не более 2 часов. Я сообщу, когда начну распознавание."
+        )
+    except Exception:
+        await release_photo_quota(request_id)
+        if free_retry_used:
+            await grant_free_photo_retry(message.from_user.id)
+        logger.exception("Could not send photo queue status message")
+        return False
     started = asyncio.get_running_loop().create_future()
     item = {
         "request_id": request_id,
@@ -3397,16 +3404,22 @@ async def handle_recognized_photo_batch(
     except PhotoQueueDeletionInProgress:
         item["cancelled"] = True
         await release_photo_quota(request_id)
+        if free_retry_used:
+            await grant_free_photo_retry(message.from_user.id)
         await status.edit_text("Удаление данных уже выполняется. Фото не добавлено в очередь.")
         return False
     except PhotoQueueCapacityError as exc:
         item["cancelled"] = True
         await release_photo_quota(request_id)
+        if free_retry_used:
+            await grant_free_photo_retry(message.from_user.id)
         await status.edit_text(str(exc))
         return False
     except Exception:
         item["cancelled"] = True
         await release_photo_quota(request_id)
+        if free_retry_used:
+            await grant_free_photo_retry(message.from_user.id)
         logger.exception("Could not persist photo queue item")
         await status.edit_text("Не удалось добавить фото в очередь. Попробуй отправить их ещё раз.")
         return False
@@ -3420,6 +3433,8 @@ async def handle_recognized_photo_batch(
     except asyncio.TimeoutError:
         item["cancelled"] = True
         await release_photo_quota(request_id)
+        if free_retry_used:
+            await grant_free_photo_retry(message.from_user.id)
         async with database_connection() as db:
             await db.execute("DELETE FROM photo_queue WHERE request_id = ?", (request_id,))
             await db.commit()
