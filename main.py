@@ -3359,6 +3359,42 @@ async def cancel_schedule_clarification(callback: CallbackQuery):
         await callback.message.edit_text("❌ Добавление расписания отменено.")
 
 
+def validate_weekday_template_days(raw_days: list):
+    """Validate date-less OCR day templates, ignoring Saturday and Sunday."""
+    template, errors = {}, []
+    weekday_map = {
+        "пн": 0, "понедельник": 0, "вт": 1, "вторник": 1,
+        "ср": 2, "среда": 2, "чт": 3, "четверг": 3,
+        "пт": 4, "пятница": 4, "сб": 5, "суббота": 5,
+        "вс": 6, "воскресенье": 6,
+    }
+    weekday_labels = ("ПН", "ВТ", "СР", "ЧТ", "ПТ")
+    for item in raw_days:
+        if not isinstance(item, dict):
+            continue
+        weekday_raw = str(item.get("weekday", "")).strip().casefold()
+        weekday = weekday_map.get(weekday_raw)
+        if weekday is None:
+            errors.append("Не удалось определить день недели.")
+            continue
+        if weekday >= 5:
+            continue
+        fake_date = date(2026, 1, 5) + timedelta(days=weekday)
+        checked, problems = validate_recognized_days({
+            "days": [{
+                **item,
+                "date": fake_date.isoformat(),
+                "weekday": weekday_labels[weekday],
+            }],
+            "missing_info": [],
+        })
+        if problems or not checked:
+            errors.extend(problems or ["Не удалось прочитать уроки дня."])
+        else:
+            template[str(weekday)] = next(iter(checked.values()))
+    return template, errors
+
+
 async def process_recognized_photo_batch(message: types.Message, photos: list, caption: str = "", status=None, request_id: str = ""):
     if message.from_user.id in _deleting_users:
         await message.answer("Удаление данных уже выполняется. Фото не добавлено в очередь.")
@@ -3536,23 +3572,7 @@ async def process_recognized_photo_batch(message: types.Message, photos: list, c
             )
             return
         if raw_days and not has_dates and only_calendar_date_missing(data.get("missing_info") or []):
-            template, errors = {}, []
-            for item in raw_days:
-                if not isinstance(item, dict):
-                    continue
-                wd = weekday_map.get(str(item.get("weekday", "")).strip().casefold())
-                if wd is None:
-                    errors.append("Не удалось определить день недели.")
-                    continue
-                fake = date(2026, 1, 5) + timedelta(days=wd)
-                checked, problems = validate_recognized_days({
-                    "days": [{**item, "date": fake.isoformat(), "weekday": ("ПН","ВТ","СР","ЧТ","ПТ")[wd]}],
-                    "missing_info": [],
-                })
-                if problems or not checked:
-                    errors.extend(problems or ["Не удалось прочитать уроки дня."])
-                else:
-                    template[str(wd)] = next(iter(checked.values()))
+            template, errors = validate_weekday_template_days(raw_days)
             if template and not errors:
                 now = datetime.now(timezone.utc)
                 async with database_connection() as db:
@@ -3573,6 +3593,14 @@ async def process_recognized_photo_batch(message: types.Message, photos: list, c
                 await status.edit_text(
                     "✅ Я распознал расписание по дням недели. Оно действует только на одну неделю "
                     "или повторяется каждую неделю?", reply_markup=kb)
+                return
+            if not template and not errors:
+                await release_photo_quota(request_id) if request_id else None
+                await grant_free_photo_retry(message.from_user.id)
+                await status.edit_text(
+                    "На фото нет учебных дней с понедельника по пятницу. "
+                    "Суббота и воскресенье не добавляются."
+                )
                 return
             if errors:
                 await release_photo_quota(request_id) if request_id else None
