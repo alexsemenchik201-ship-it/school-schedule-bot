@@ -344,6 +344,30 @@ class RuntimeIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await self._scalar("SELECT COUNT(*) FROM photo_usage WHERE user_id = ?", (71051,)), 0)
         self.assertTrue(any("Удаление данных" in item for item in message.answers))
 
+    async def test_free_photo_retry_is_consumed_once(self):
+        user_id = 71059
+        await app.grant_free_photo_retry(user_id)
+
+        free_retry_reserved, used_after_retry = await app.reserve_photo_quota(
+            user_id, "free-clarification-retry", 1
+        )
+        self.assertTrue(free_retry_reserved)
+        self.assertEqual(used_after_retry, 0)
+        self.assertEqual(
+            await self._scalar("SELECT COUNT(*) FROM free_photo_retries WHERE user_id = ?", (user_id,)),
+            0,
+        )
+
+        next_upload_reserved, used_after_next_upload = await app.reserve_photo_quota(
+            user_id, "next-new-photo", 1
+        )
+        self.assertTrue(next_upload_reserved)
+        self.assertEqual(used_after_next_upload, 1)
+        self.assertEqual(
+            await self._scalar("SELECT COUNT(*) FROM photo_usage WHERE user_id = ?", (user_id,)),
+            1,
+        )
+
     async def test_quota_release_is_idempotent(self):
         reserved, _ = await app.reserve_photo_quota(71061, "release-twice", 2)
         self.assertTrue(reserved)
@@ -699,12 +723,13 @@ class RuntimeIntegrationTests(unittest.IsolatedAsyncioTestCase):
         from unittest.mock import AsyncMock
 
         request = SimpleNamespace()
-        with patch.object(app.bot, "get_me", AsyncMock(return_value=SimpleNamespace(id=9002275236))):
+        with patch.object(app.bot, "get_me", AsyncMock(return_value=SimpleNamespace(id=9002275236))) as get_me:
             response = await app.health(request)
         self.assertEqual(response.status, 200)
+        get_me.assert_not_awaited()
         self.assertEqual(
             response.text,
-            '{"database": "ok", "storage": "ok", "telegram": "ok", "polling": "ok", "status": "ok"}',
+            '{"database": "ok", "storage": "ok", "telegram": "not_checked", "polling": "ok", "status": "ok"}',
         )
 
     async def test_local_backup_round_trip_is_readable_and_does_not_touch_live_database(self):

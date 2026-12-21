@@ -298,7 +298,10 @@ def parse_week_schedule(text: str):
                     candidates.append(candidate)
             current_date = min(candidates, key=lambda value: abs((value - week_start).days)) if candidates else None
             current_meta = dm.group(4).lower()
-            if day_codes.get(code, 99) > 5:
+            expected_weekday = day_codes.get(code)
+            if current_date and current_date.weekday() != expected_weekday:
+                # Never attach lessons to a calendar date that contradicts the
+                # explicit weekday label; this can otherwise stage orphan Sundays.
                 current_date = None
                 continue
             if current_date:
@@ -1166,7 +1169,12 @@ async def database_backup_worker():
 
 async def get_health_status(check_telegram: bool = True):
     """Check local dependencies and, when requested, Telegram API connectivity."""
-    status = {"database": "ok", "storage": "ok", "telegram": "ok", "polling": "ok"}
+    status = {
+        "database": "ok",
+        "storage": "ok",
+        "telegram": "ok" if check_telegram else "not_checked",
+        "polling": "ok",
+    }
     try:
         async with database_connection(timeout=5) as db:
             await db.execute("SELECT 1")
@@ -1193,9 +1201,10 @@ async def get_health_status(check_telegram: bool = True):
             logger.exception("Health check failed: Telegram API is unavailable")
             status["telegram"] = "unavailable"
 
-    status["status"] = "ok" if all(
-        status[key] == "ok" for key in ("database", "storage", "telegram", "polling")
-    ) else "unhealthy"
+    required_checks = ("database", "storage", "polling")
+    if check_telegram:
+        required_checks += ("telegram",)
+    status["status"] = "ok" if all(status[key] == "ok" for key in required_checks) else "unhealthy"
     return status
 
 
@@ -3007,6 +3016,9 @@ async def reserve_photo_quota(user_id: int, request_id: str, photo_count: int):
         cursor = await db.execute("SELECT expires_at FROM free_photo_retries WHERE user_id = ?", (user_id,))
         retry = await cursor.fetchone()
         if retry and datetime.fromisoformat(retry[0]) > now:
+            # Consume the free clarification allowance atomically so it cannot
+            # exempt every unrelated upload during the two-hour window.
+            await db.execute("DELETE FROM free_photo_retries WHERE user_id = ?", (user_id,))
             cursor = await db.execute("SELECT COUNT(*) FROM photo_usage WHERE user_id = ? AND created_at > ?", (user_id, cutoff))
             used = (await cursor.fetchone())[0]
             await db.commit()
