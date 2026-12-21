@@ -1286,5 +1286,74 @@ class RuntimeIntegrationTests(unittest.IsolatedAsyncioTestCase):
 
 
 
+    async def test_timezone_is_saved_per_user_and_coordinates_are_not_persisted(self):
+        await app.save_user_timezone(71401, "Europe/Warsaw")
+        await app.save_user_timezone(71402, "Asia/Yekaterinburg")
+        self.assertEqual(await app.get_user_timezone(71401), "Europe/Warsaw")
+        self.assertEqual(await app.get_user_timezone(71402), "Asia/Yekaterinburg")
+        async with app.database_connection() as db:
+            columns = {
+                row[1] for row in await (await db.execute("PRAGMA table_info(user_settings)")).fetchall()
+            }
+            cursor = await db.execute(
+                "SELECT timezone_name FROM user_settings WHERE user_id = ?", (71401,)
+            )
+            self.assertEqual((await cursor.fetchone())[0], "Europe/Warsaw")
+        self.assertNotIn("latitude", columns)
+        self.assertNotIn("longitude", columns)
+
+    async def test_timezone_coordinate_lookup_returns_valid_iana_zone(self):
+        with patch.object(app, "_timezone_finder", SimpleNamespace(
+            timezone_at=lambda **kwargs: "Europe/Warsaw"
+        )):
+            self.assertEqual(app.timezone_for_coordinates(52.2297, 21.0122), "Europe/Warsaw")
+        with patch.object(app, "_timezone_finder", SimpleNamespace(
+            timezone_at=lambda **kwargs: None
+        )):
+            self.assertIsNone(app.timezone_for_coordinates(0, 0))
+
+    def test_timezone_aware_ics_uses_correct_winter_and_summer_offsets(self):
+        lessons = [{"start": "08:30", "end": "09:10", "subject": "Математика", "teacher": "", "room": ""}]
+        winter = app.create_ics(
+            [("2026-01-15", lessons, "2026-01-01T00:00:00+00:00")],
+            timezone_name="Europe/Warsaw",
+        ).decode("utf-8")
+        summer = app.create_ics(
+            [("2026-07-15", lessons, "2026-07-01T00:00:00+00:00")],
+            timezone_name="Europe/Warsaw",
+        ).decode("utf-8")
+        self.assertIn("X-WR-TIMEZONE:Europe/Warsaw", winter)
+        self.assertIn("DTSTART:20260115T073000Z", winter)
+        self.assertIn("DTEND:20260115T081000Z", winter)
+        self.assertIn("DTSTART:20260715T063000Z", summer)
+        self.assertIn("DTEND:20260715T071000Z", summer)
+
+    def test_ics_without_saved_timezone_keeps_legacy_floating_times(self):
+        lessons = [{"start": "08:30", "end": "09:10", "subject": "Математика", "teacher": "", "room": ""}]
+        calendar = app.create_ics([("2026-01-15", lessons)]).decode("utf-8")
+        self.assertIn("DTSTART:20260115T083000", calendar)
+        self.assertNotIn("DTSTART:20260115T073000Z", calendar)
+        self.assertNotIn("X-WR-TIMEZONE:", calendar)
+
+    async def test_timezone_location_handler_saves_only_timezone_then_offers_device_choice(self):
+        class FakeLocationMessage:
+            from_user = SimpleNamespace(id=71411)
+            location = SimpleNamespace(latitude=52.2297, longitude=21.0122)
+
+            def __init__(self):
+                self.answers = []
+
+            async def answer(self, text, **kwargs):
+                self.answers.append((text, kwargs))
+
+        message = FakeLocationMessage()
+        with patch.object(app, "timezone_for_coordinates", return_value="Europe/Warsaw"):
+            await app.handle_timezone_location(message)
+        self.assertEqual(await app.get_user_timezone(71411), "Europe/Warsaw")
+        self.assertEqual(len(message.answers), 2)
+        self.assertIn("Europe/Warsaw", message.answers[0][0])
+        self.assertIn("На каком устройстве", message.answers[1][0])
+
+
 if __name__ == "__main__":
     unittest.main()
