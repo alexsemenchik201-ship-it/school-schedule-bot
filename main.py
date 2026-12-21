@@ -1447,21 +1447,20 @@ def beta_notice_text():
 def device_calendar_instructions(device: str):
     if device == "android":
         return (
-            "<b>Android — подключение Google Calendar:</b>\n"
-            "1️⃣ Открой Chrome на телефоне и перейди на "
-            "<a href=\"https://calendar.google.com/calendar/u/0/r/settings/addbyurl\">страницу добавления календаря Google</a>.\n"
-            "2️⃣ Войди в тот же Google-аккаунт, который добавлен в приложение Google Calendar.\n"
-            "3️⃣ Нажми ⋮ в Chrome и включи «Версия для ПК» (Desktop site). "
-            "В мобильном приложении Google Calendar подписка по URL недоступна.\n"
-            "4️⃣ В веб-версии найди слева «Другие календари», нажми «+» и выбери «Добавить по URL» (From URL).\n"
-            "5️⃣ Вставь персональную ссылку бота и нажми «Добавить календарь». "
-            "Не выбирай импорт файла — нужна именно подписка по URL, чтобы получать обновления.\n"
-            "6️⃣ Открой приложение Google Calendar на Android → ☰ → «Настройки». "
-            "Выбери нужный Google-аккаунт и новый календарь, затем включи синхронизацию.\n"
-            "Если на телефоне не получается открыть форму в режиме «Версия для ПК», "
-            "добавь календарь с компьютера в том же Google-аккаунте. "
-            "После добавления календарь появится в приложении Android после синхронизации.\n"
-            "Подробнее: <a href=\"https://support.google.com/calendar/answer/37100?hl=ru\">справка Google Calendar</a>."
+            "<b>Android — Google Календарь:</b>\n"
+            "Подключение нужно выполнить один раз через браузер на компьютере "
+            "(в приложении Google Календарь подписка по ссылке недоступна).\n\n"
+            "1️⃣ Скопируй персональную ссылку календаря из этого сообщения.\n"
+            "2️⃣ На компьютере открой <a href=\"https://calendar.google.com/calendar/u/0/r/settings/addbyurl\">страницу добавления календаря Google</a> "
+            "и войди в тот же Google-аккаунт, который используешь на телефоне.\n"
+            "3️⃣ Вставь ссылку в поле URL и нажми «Добавить календарь». "
+            "Выбирай именно добавление по URL, не импорт файла.\n"
+            "4️⃣ Готово! Календарь появится в приложении Google Календарь на Android "
+            "под тем же аккаунтом. Если не появился, открой ☰ → «Настройки» и проверь, "
+            "что новый календарь включён и отображается.\n\n"
+            "Это подписка: подтверждённые изменения расписания будут приходить автоматически. "
+            "Повторно добавлять ссылку после каждого изменения не нужно.\n"
+            "Подробности: <a href=\"https://support.google.com/calendar/answer/37100?hl=ru\">официальная справка Google</a>."
         )
     return (
         "<b>iPhone:</b> открой персональную ссылку на iPhone и подтверди добавление подписного календаря. "
@@ -1469,11 +1468,21 @@ def device_calendar_instructions(device: str):
     )
 
 
-def subscription_keyboard(url: str):
+def subscription_keyboard(url: str, device: str | None = None):
+    if device == "android":
+        return InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(
+                text="🌐 Открыть добавление в Google Calendar",
+                url="https://calendar.google.com/calendar/u/0/r/settings/addbyurl",
+            )],
+            [InlineKeyboardButton(
+                text="❔ Справка Google",
+                url="https://support.google.com/calendar/answer/37100?hl=ru",
+            )],
+        ])
     return InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text="📅 Открыть подписку календаря", url=url)]
     ])
-
 
 @dp.message(F.text == "🏠 Главное меню")
 async def handle_main_menu_button(message: types.Message):
@@ -2407,7 +2416,7 @@ async def cmd_subscribe(message: types.Message):
         "Если календарь уже подключён по старой ссылке, добавь эту ссылку заново. Убедись, что новая подписка работает, и только после этого удали старую.\n\n"
         "Не пересылай ссылку другим: она даёт доступ к твоему расписанию.",
         parse_mode=ParseMode.HTML,
-        reply_markup=subscription_keyboard(url),
+        reply_markup=subscription_keyboard(url, device),
     )
 
 
