@@ -332,7 +332,6 @@ class RuntimeIntegrationTests(unittest.IsolatedAsyncioTestCase):
         from unittest.mock import AsyncMock
 
         user_id = 71045
-        request_id = "expired-queue-restart"
         message = FakeMessage(user_id)
         accepted = await app.handle_recognized_photo_batch(
             message,
@@ -342,6 +341,10 @@ class RuntimeIntegrationTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertTrue(accepted)
         async with app.database_connection() as db:
+            cursor = await db.execute(
+                "SELECT request_id FROM photo_queue WHERE user_id = ?", (user_id,)
+            )
+            request_id = (await cursor.fetchone())[0]
             await db.execute(
                 "UPDATE photo_queue SET expires_at = ? WHERE request_id = ?",
                 ("2020-01-01T00:00:00+00:00", request_id),
