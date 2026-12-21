@@ -264,8 +264,21 @@ def parse_schedule(text: str):
     return schedule_date, lessons
 
 
+def expand_weekday_template(start: date, end: date, template: dict):
+    """Expand a weekday lesson template over a date range, never creating weekend events."""
+    generated = {}
+    current = start
+    while current <= end:
+        weekday = current.weekday()
+        key = str(weekday)
+        if weekday < 5 and key in template:
+            generated[current.isoformat()] = template[key]
+        current += timedelta(days=1)
+    return generated
+
+
 def parse_week_schedule(text: str):
-    """Parse weekly school timetable; import Monday-Saturday and exclude Sunday."""
+    """Parse weekly school timetable; import weekdays only and ignore weekends."""
     header = re.search(r"Неделя:\s*(\d{1,2})\.(\d{1,2})\s*[—–-]\s*(\d{1,2})\.(\d{1,2})\.(\d{4})", text, re.IGNORECASE)
     if not header:
         return None, {}
@@ -282,9 +295,9 @@ def parse_week_schedule(text: str):
     if not start_candidates:
         return None, {}
     week_start = min(start_candidates, key=lambda value: (week_end - value).days)
-    day_pattern = re.compile(r"^\s*(?:▶\s*)?(ПН|ВТ|СР|ЧТ|ПТ|СБ)\s+(\d{1,2})\.(\d{1,2})\s*[—–-](.*)$", re.IGNORECASE)
+    day_pattern = re.compile(r"^\s*(?:▶\s*)?(ПН|ПОНЕДЕЛЬНИК|ВТ|ВТОРНИК|СР|СРЕДА|ЧТ|ЧЕТВЕРГ|ПТ|ПЯТНИЦА|СБ|СУББОТА|ВС|ВОСКРЕСЕНЬЕ)\s+(\d{1,2})[./](\d{1,2})(?:[./](\d{4}))?(?:\s*[—–-]\s*(.*))?\s*$", re.IGNORECASE)
     lesson_pattern = re.compile(r"^\s*(?:\d+\.\s*)?(\d{1,2}):(\d{2})\s+(.+?)\s*$")
-    day_codes = {"ПН": 0, "ВТ": 1, "СР": 2, "ЧТ": 3, "ПТ": 4, "СБ": 5}
+    day_codes = {"ПН": 0, "ПОНЕДЕЛЬНИК": 0, "ВТ": 1, "ВТОРНИК": 1, "СР": 2, "СРЕДА": 2, "ЧТ": 3, "ЧЕТВЕРГ": 3, "ПТ": 4, "ПЯТНИЦА": 4, "СБ": 5, "СУББОТА": 5, "ВС": 6, "ВОСКРЕСЕНЬЕ": 6}
     parsed = {}
     current_date = None
     current_meta = ""
@@ -295,7 +308,11 @@ def parse_week_schedule(text: str):
             day_num, month_num = int(dm.group(2)), int(dm.group(3))
             # Weekly feeds may cross New Year; select the date nearest week_start.
             candidates = []
-            for candidate_year in (week_start.year - 1, week_start.year, week_start.year + 1):
+            explicit_year = int(dm.group(4)) if dm.group(4) else None
+            candidate_years = (explicit_year,) if explicit_year else (
+                week_start.year - 1, week_start.year, week_start.year + 1
+            )
+            for candidate_year in candidate_years:
                 try:
                     candidate = date(candidate_year, month_num, day_num)
                 except ValueError:
@@ -303,8 +320,13 @@ def parse_week_schedule(text: str):
                 if -1 <= (candidate - week_start).days <= 6:
                     candidates.append(candidate)
             current_date = min(candidates, key=lambda value: abs((value - week_start).days)) if candidates else None
-            current_meta = dm.group(4).lower()
+            current_meta = (dm.group(5) or "").lower()
             expected_weekday = day_codes.get(code)
+            # Weekends are deliberately ignored. Recognizing their headings is
+            # important: it prevents their lesson lines from leaking into Friday.
+            if expected_weekday is None or expected_weekday >= 5:
+                current_date = None
+                continue
             if current_date and current_date.weekday() != expected_weekday:
                 # Never attach lessons to a calendar date that contradicts the
                 # explicit weekday label; this can otherwise stage orphan Sundays.
@@ -2687,11 +2709,11 @@ def parse_caption_weekday_dates(caption: str) -> dict:
     weekday_map = {
         "пн": 0, "понедельник": 0, "вт": 1, "вторник": 1,
         "ср": 2, "среда": 2, "чт": 3, "четверг": 3,
-        "пт": 4, "пятница": 4, "сб": 5, "суббота": 5,
+        "пт": 4, "пятница": 4,
     }
     result = {}
     pattern = re.compile(
-        r"(?im)^\s*(понедельник|вторник|среда|четверг|пятница|суббота|пн|вт|ср|чт|пт|сб)"
+        r"(?im)^\s*(понедельник|вторник|среда|четверг|пятница|пн|вт|ср|чт|пт)"
         r"\b[^\d\n]{0,40}(\d{1,2})[.](\d{1,2})[.](\d{4})\b"
     )
     for match in pattern.finditer(str(caption or "")[:MAX_PHOTO_CAPTION_CHARS]):
@@ -2717,7 +2739,7 @@ def apply_caption_weekday_dates(data: dict, caption: str) -> dict:
     weekday_map = {
         "пн": 0, "понедельник": 0, "вт": 1, "вторник": 1,
         "ср": 2, "среда": 2, "чт": 3, "четверг": 3,
-        "пт": 4, "пятница": 4, "сб": 5, "суббота": 5,
+        "пт": 4, "пятница": 4,
     }
     for day in result["days"]:
         if not isinstance(day, dict):
@@ -2732,7 +2754,7 @@ def apply_caption_weekday_dates(data: dict, caption: str) -> dict:
         elif model_date != caption_date:
             message = (
                 f"Дата из подписи не совпадает с распознанной датой для "
-                f"{('ПН', 'ВТ', 'СР', 'ЧТ', 'ПТ', 'СБ')[weekday]}. Проверь подпись и фото."
+                f"{('ПН', 'ВТ', 'СР', 'ЧТ', 'ПТ')[weekday]}. Проверь подпись и фото."
             )
             if message not in missing:
                 missing.append(message)
@@ -2775,14 +2797,14 @@ async def recognize_schedule_images(images: list, caption: str = "", mode: str =
         "Если uncertain_fields не пуст, пользователь должен уточнить эти поля до сохранения. "
         "Для таблицы сопоставь каждый столбец правильному дню и дате. "
         "Если подпись содержит диапазон недели, используй его для дат дней недели. "
-         "Не добавляй воскресенье. Субботу включай наравне с будними днями. Учитывай только уроки, явно видимые на фото. "
+         "Не добавляй субботу или воскресенье. Учитывай только учебные дни с понедельника по пятницу и только уроки, явно видимые на фото. "
         "Если отправлено несколько фотографий, рассматривай их совместно как части одного запроса. "
         "Объединяй сведения только если они явно относятся к одному классу и периоду; не теряй строки и столбцы, "
         "но не смешивай разные классы, группы или недели. Если фрагмент таблицы обрезан и связь ячейки с днём "
         "или временем неясна, не угадывай — добавь это в missing_info. Проверяй соответствие каждой ячейки "
         "своему дню, времени и предмету. Если хотя бы одно обязательное поле урока неразборчиво, "
         "не заполняй его догадкой и укажи, что именно нужно уточнить. "
-        "Все даты возвращай в ISO YYYY-MM-DD. Для каждого дня укажи weekday как ПН, ВТ, СР, ЧТ, ПТ или СБ "
+        "Все даты возвращай в ISO YYYY-MM-DD. Для каждого дня укажи weekday только как ПН, ВТ, СР, ЧТ или ПТ "
         "по заголовку таблицы; если заголовок не виден, оставь weekday пустым. Не выводи день недели из догадки. "
         "Время в 24-часовом формате HH:MM. Пустые teacher и room допустимы. "
         "Если распознать расписание невозможно, верни "
@@ -2918,7 +2940,7 @@ def validate_recognized_days(data: dict):
         except (ValueError, TypeError):
             missing.append("Не удалось определить точную дату расписания.")
             continue
-        if day_date.weekday() > 5:
+        if day_date.weekday() >= 5:
             continue
         weekday_raw = str(item.get("weekday", "") or "").strip().casefold()
         weekday_map = {
@@ -2927,7 +2949,6 @@ def validate_recognized_days(data: dict):
             "ср": 2, "среда": 2,
             "чт": 3, "четверг": 3,
             "пт": 4, "пятница": 4,
-            "сб": 5, "суббота": 5,
         }
         if weekday_raw:
             if weekday_raw not in weekday_map:
@@ -3133,7 +3154,7 @@ async def show_recognized_schedule(user_id: int, days: dict, status, quality_war
     if warnings:
         lines.append("\n⚠️ <b>Проверь возможные ошибки:</b>")
         lines.extend("• " + html.escape(w) for w in list(dict.fromkeys(warnings))[:6])
-    lines.append(f"\nВсего уроков: {total}. Воскресенье не добавляется.")
+    lines.append(f"\nВсего уроков: {total}. Суббота и воскресенье не добавляются.")
     lines.append("Проверь расписание: оно сохранится только после подтверждения.")
     await status.edit_text("\n".join(lines), parse_mode=ParseMode.HTML,
                            reply_markup=week_confirmation_keyboard(monday))
@@ -3346,6 +3367,42 @@ async def cancel_schedule_clarification(callback: CallbackQuery):
         await callback.message.edit_text("❌ Добавление расписания отменено.")
 
 
+def validate_weekday_template_days(raw_days: list):
+    """Validate date-less OCR day templates, ignoring Saturday and Sunday."""
+    template, errors = {}, []
+    weekday_map = {
+        "пн": 0, "понедельник": 0, "вт": 1, "вторник": 1,
+        "ср": 2, "среда": 2, "чт": 3, "четверг": 3,
+        "пт": 4, "пятница": 4, "сб": 5, "суббота": 5,
+        "вс": 6, "воскресенье": 6,
+    }
+    weekday_labels = ("ПН", "ВТ", "СР", "ЧТ", "ПТ")
+    for item in raw_days:
+        if not isinstance(item, dict):
+            continue
+        weekday_raw = str(item.get("weekday", "")).strip().casefold()
+        weekday = weekday_map.get(weekday_raw)
+        if weekday is None:
+            errors.append("Не удалось определить день недели.")
+            continue
+        if weekday >= 5:
+            continue
+        fake_date = date(2026, 1, 5) + timedelta(days=weekday)
+        checked, problems = validate_recognized_days({
+            "days": [{
+                **item,
+                "date": fake_date.isoformat(),
+                "weekday": weekday_labels[weekday],
+            }],
+            "missing_info": [],
+        })
+        if problems or not checked:
+            errors.extend(problems or ["Не удалось прочитать уроки дня."])
+        else:
+            template[str(weekday)] = next(iter(checked.values()))
+    return template, errors
+
+
 async def process_recognized_photo_batch(message: types.Message, photos: list, caption: str = "", status=None, request_id: str = ""):
     if message.from_user.id in _deleting_users:
         await message.answer("Удаление данных уже выполняется. Фото не добавлено в очередь.")
@@ -3511,9 +3568,6 @@ async def process_recognized_photo_batch(message: types.Message, photos: list, c
                 await ask_next_field_clarification(message.from_user.id, clarification_id, status)
                 return
         raw_days = data.get("days") if isinstance(data.get("days"), list) else []
-        weekday_map = {"пн": 0, "понедельник": 0, "вт": 1, "вторник": 1,
-                       "ср": 2, "среда": 2, "чт": 3, "четверг": 3, "пт": 4, "пятница": 4,
-                       "сб": 5, "суббота": 5}
         has_dates = any(str(x.get("date", "")).strip() for x in raw_days if isinstance(x, dict))
         if raw_days and not has_dates and (data.get("uncertain_fields") or []):
             await release_photo_quota(request_id) if request_id else None
@@ -3524,23 +3578,7 @@ async def process_recognized_photo_batch(message: types.Message, photos: list, c
             )
             return
         if raw_days and not has_dates and only_calendar_date_missing(data.get("missing_info") or []):
-            template, errors = {}, []
-            for item in raw_days:
-                if not isinstance(item, dict):
-                    continue
-                wd = weekday_map.get(str(item.get("weekday", "")).strip().casefold())
-                if wd is None:
-                    errors.append("Не удалось определить день недели.")
-                    continue
-                fake = date(2026, 1, 5) + timedelta(days=wd)
-                checked, problems = validate_recognized_days({
-                    "days": [{**item, "date": fake.isoformat(), "weekday": ("ПН","ВТ","СР","ЧТ","ПТ","СБ")[wd]}],
-                    "missing_info": [],
-                })
-                if problems or not checked:
-                    errors.extend(problems or ["Не удалось прочитать уроки дня."])
-                else:
-                    template[str(wd)] = next(iter(checked.values()))
+            template, errors = validate_weekday_template_days(raw_days)
             if template and not errors:
                 now = datetime.now(timezone.utc)
                 async with database_connection() as db:
@@ -3561,6 +3599,14 @@ async def process_recognized_photo_batch(message: types.Message, photos: list, c
                 await status.edit_text(
                     "✅ Я распознал расписание по дням недели. Оно действует только на одну неделю "
                     "или повторяется каждую неделю?", reply_markup=kb)
+                return
+            if not template and not errors:
+                await release_photo_quota(request_id) if request_id else None
+                await grant_free_photo_retry(message.from_user.id)
+                await status.edit_text(
+                    "На фото нет учебных дней с понедельника по пятницу. "
+                    "Суббота и воскресенье не добавляются."
+                )
                 return
             if errors:
                 await release_photo_quota(request_id) if request_id else None
@@ -4166,18 +4212,14 @@ async def receive_period_date_answer(message: types.Message) -> bool:
         if start.weekday() != 0:
             await message.answer("Для одной недели нужна дата понедельника.")
             return True
-        end = start + timedelta(days=5)
+        end = start + timedelta(days=4)
     else:
         start, end = dates
         if end < start or (end-start).days > 180:
             await message.answer("Проверь диапазон: конечная дата должна быть позже начальной, максимум 180 дней (подходит для учебного семестра).")
             return True
     template = json.loads(raw)
-    generated, current = {}, start
-    while current <= end:
-        if current.weekday() <= 5 and str(current.weekday()) in template:
-            generated[current.isoformat()] = template[str(current.weekday())]
-        current += timedelta(days=1)
+    generated = expand_weekday_template(start, end, template)
     if not generated:
         await message.answer("В этом периоде нет дней из распознанного расписания.")
         return True
@@ -4193,7 +4235,7 @@ async def receive_period_date_answer(message: types.Message) -> bool:
              f"Учебных дней: {len(generated)} · уроков: {total}", ""]
     for key, lessons in list(sorted(generated.items()))[:15]:
         day = date.fromisoformat(key)
-        lines.append(f"<b>{day:%d.%m.%Y} ({('ПН','ВТ','СР','ЧТ','ПТ','СБ')[day.weekday()]})</b>")
+        lines.append(f"<b>{day:%d.%m.%Y} ({('ПН','ВТ','СР','ЧТ','ПТ')[day.weekday()]})</b>")
         lines.extend(f"• {x['start']}–{x['end']} {html.escape(x['subject'])}" for x in lessons)
     if len(generated) > 15:
         lines.append(f"… и ещё {len(generated)-15} дней.")
@@ -4516,7 +4558,7 @@ async def handle_schedule(message: types.Message):
             await message.answer("Не удалось распознать расписание недели. Проверь заголовок и строки дней.")
             return
         await stage_week(message.from_user.id, week_schedules)
-        preview = ["<b>Проверь расписание на неделю (понедельник–суббота):</b>"]
+        preview = ["<b>Проверь расписание на неделю (понедельник–пятница):</b>"]
         total = 0
         for day_date, lessons in sorted(week_schedules.items()):
             preview.append(f"\n<b>{day_date.strftime('%d.%m.%Y')} — {len(lessons)} событий</b>")
@@ -4524,7 +4566,7 @@ async def handle_schedule(message: types.Message):
                 preview.append(f"• {lesson['start']}–{lesson['end']}  {html.escape(lesson['subject'])}" +
                                (f" (каб. {html.escape(lesson['room'])})" if lesson.get('room') else ""))
                 total += 1
-        preview.append(f"\nВсего событий: {total}. Воскресенье не добавляется.\nУроки по 40 минут, дистант — 08:00–12:00.")
+        preview.append(f"\nВсего событий: {total}. Добавляются только будни. Уроки по 40 минут, дистант — 08:00–12:00.")
         quality = list(dict.fromkeys(w for day_lessons in week_schedules.values() for w in schedule_quality_warnings(day_lessons)))
         if quality:
             preview.append("\n⚠️ <b>Проверь возможные ошибки:</b>")
@@ -4606,9 +4648,10 @@ async def stage_week(user_id: int, schedules: dict):
     if not schedules:
         return
     week_start = min(schedules) - timedelta(days=min(schedules).weekday())
-    week_end = week_start + timedelta(days=5)
+    week_end = week_start + timedelta(days=4)
+    cleanup_end = week_start + timedelta(days=5)
     if any(day < week_start or day > week_end for day in schedules):
-        raise ValueError("A staged timetable must contain dates from one Monday-Saturday week")
+        raise ValueError("A staged timetable must contain weekdays from one Monday-Friday week")
 
     async with database_connection() as db:
         # A newer upload supersedes all earlier unconfirmed drafts for this week.
@@ -4616,7 +4659,7 @@ async def stage_week(user_id: int, schedules: dict):
         await db.execute("BEGIN IMMEDIATE")
         await db.execute(
             "DELETE FROM pending_schedules WHERE user_id = ? AND schedule_date BETWEEN ? AND ?",
-            (user_id, week_start.isoformat(), week_end.isoformat()),
+            (user_id, week_start.isoformat(), cleanup_end.isoformat()),
         )
         now = datetime.now(timezone.utc).isoformat()
         for schedule_date, lessons in schedules.items():
@@ -4635,7 +4678,7 @@ async def confirm_week(callback: CallbackQuery):
     except ValueError:
         await callback.answer("Некорректная неделя.", show_alert=True)
         return
-    end = start + timedelta(days=5)
+    end = start + timedelta(days=4)
     async with database_connection() as db:
         # Serialize duplicate taps so a pending week can only be applied once.
         await db.execute("BEGIN IMMEDIATE")
@@ -4665,6 +4708,27 @@ async def confirm_week(callback: CallbackQuery):
                 "DELETE FROM pending_schedules WHERE user_id = ? AND schedule_date = ?",
                 (callback.from_user.id, date_key),
             )
+
+        # Remove a legacy Saturday schedule from this week only after the user
+        # confirms the new weekday-only timetable, and preserve it in history.
+        saturday_key = (start + timedelta(days=5)).isoformat()
+        cursor = await db.execute(
+            "SELECT lessons_json FROM schedules WHERE user_id = ? AND schedule_date = ?",
+            (callback.from_user.id, saturday_key),
+        )
+        saturday_row = await cursor.fetchone()
+        removed_saturday = bool(saturday_row)
+        if saturday_row:
+            await save_history_snapshot(db, callback.from_user.id, saturday_key, saturday_row[0])
+            await db.execute(
+                "DELETE FROM schedules WHERE user_id = ? AND schedule_date = ?",
+                (callback.from_user.id, saturday_key),
+            )
+            changed.append((saturday_key, saturday_row[0], []))
+        await db.execute(
+            "DELETE FROM pending_schedules WHERE user_id = ? AND schedule_date = ?",
+            (callback.from_user.id, saturday_key),
+        )
         await db.commit()
     for changed_date, old_json, new_lessons in changed:
         await notify_schedule_change(callback.from_user.id, changed_date, old_json, new_lessons)
@@ -4674,8 +4738,9 @@ async def confirm_week(callback: CallbackQuery):
     if callback.message:
         await callback.message.edit_reply_markup(reply_markup=None)
         await callback.message.answer(
-            f"✅ Добавлено дней: {len(rows)}. Воскресенье пропущено. Уроки — по 40 минут, дистант — 08:00–12:00.\n"
-            "Подписной календарь обновится автоматически при следующей синхронизации.",
+            f"✅ Добавлено учебных дней: {len(rows)}. В календарь добавляются только будни. Уроки — по 40 минут, дистант — 08:00–12:00.\n"
+            + ("🧹 Старые события субботы этой недели удалены.\n" if removed_saturday else "")
+            + "Подписной календарь обновится автоматически при следующей синхронизации.",
             reply_markup=subscription_keyboard(url),
         )
 

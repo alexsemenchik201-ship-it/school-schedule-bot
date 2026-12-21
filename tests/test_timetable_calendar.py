@@ -25,7 +25,7 @@ SOURCE = ROOT / "main.py"
 def load_pure_functions():
     source = SOURCE.read_text(encoding="utf-8")
     tree = ast.parse(source, filename=str(SOURCE))
-    wanted = {"parse_week_schedule", "ics_escape", "fold_ics_line", "create_ics", "_sqlite_snapshot_metrics", "device_calendar_instructions"}
+    wanted = {"parse_week_schedule", "expand_weekday_template", "ics_escape", "fold_ics_line", "create_ics", "_sqlite_snapshot_metrics", "device_calendar_instructions"}
     nodes = [
         node for node in tree.body
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
@@ -54,6 +54,7 @@ def load_pure_functions():
 
 FUNCTIONS = load_pure_functions()
 parse_week_schedule = FUNCTIONS["parse_week_schedule"]
+expand_weekday_template = FUNCTIONS["expand_weekday_template"]
 ics_escape = FUNCTIONS["ics_escape"]
 fold_ics_line = FUNCTIONS["fold_ics_line"]
 create_ics = FUNCTIONS["create_ics"]
@@ -72,13 +73,28 @@ class AndroidCalendarInstructionTests(unittest.TestCase):
 
 
 
+class WeekdayTemplateTests(unittest.TestCase):
+    def test_weekly_template_never_generates_saturday_or_sunday(self):
+        monday = date(2026, 12, 21)
+        lessons = [{"start": "08:00", "end": "08:40", "subject": "Математика"}]
+        template = {str(index): lessons for index in range(6)}
+        generated = expand_weekday_template(monday, monday + timedelta(days=6), template)
+        self.assertEqual(
+            list(generated),
+            ["2026-12-21", "2026-12-22", "2026-12-23", "2026-12-24", "2026-12-25"],
+        )
+        self.assertEqual(len(generated), 5)
+
+
 class TimetableParserTests(unittest.TestCase):
-    def test_parses_monday_through_saturday_and_skips_sunday(self):
+    def test_parses_weekdays_only_and_skips_weekend_without_leaking_lessons(self):
         source = """Неделя: 14.12 — 20.12.2026
 ПН 14.12 — обычный
 1. 08:30 Математика
 ВТ 15.12 — обычный
 1. 09:20 История
+ПТ 18.12 — обычный
+1. 10:10 Физика
 СБ 19.12 — обычный
 1. 08:30 Субботний урок
 ВС 20.12 — обычный
@@ -86,12 +102,25 @@ class TimetableParserTests(unittest.TestCase):
 """
         monday, parsed = parse_week_schedule(source)
         self.assertEqual(monday, date(2026, 12, 14))
-        self.assertEqual(list(parsed), [date(2026, 12, 14), date(2026, 12, 15), date(2026, 12, 19)])
+        self.assertEqual(list(parsed), [date(2026, 12, 14), date(2026, 12, 15), date(2026, 12, 18)])
         self.assertEqual(parsed[date(2026, 12, 14)][0]["subject"], "Математика")
         self.assertEqual(parsed[date(2026, 12, 14)][0]["end"], "09:10")
-        self.assertEqual(parsed[date(2026, 12, 19)][0]["subject"], "Субботний урок")
+        self.assertEqual([x["subject"] for x in parsed[date(2026, 12, 18)]], ["Физика"])
 
-    def test_parses_max_plain_text_after_format_reset_and_keeps_saturday(self):
+    def test_accepts_day_headers_without_dash_and_full_weekday_names(self):
+        source = """📅 Неделя: 21.12 — 26.12.2026
+Понедельник 21.12
+12:40 Математика
+ВТОРНИК 22.12.2026 — базовое
+13:40 История
+"""
+        week_start, parsed = parse_week_schedule(source)
+        self.assertEqual(week_start, date(2026, 12, 21))
+        self.assertEqual(list(parsed), [date(2026, 12, 21), date(2026, 12, 22)])
+        self.assertEqual(parsed[date(2026, 12, 21)][0]["subject"], "Математика")
+        self.assertEqual(parsed[date(2026, 12, 22)][0]["subject"], "[Базовое] История")
+
+    def test_parses_max_plain_text_after_format_reset_and_ignores_saturday(self):
         source = """📅 Неделя: 21.12 — 26.12.2026
 📚 Класс: 7Б
 ⚠️ Дни с пометкой «базовое» — предварительное расписание без учёта замен; дневное расписание ещё не загружено.
@@ -104,7 +133,7 @@ class TimetableParserTests(unittest.TestCase):
 16:30 Алгебра (30)
 17:20 Физическая куль (сп/зал)
 18:10 Русский язык (6)
-ВТ 22.12 — 7 ур.
+ВТ 22.12 — 7 ур. · базовое
 ─────────────────
 12:40 География (23)
 13:40 Вероятность и с (32)
@@ -146,13 +175,13 @@ class TimetableParserTests(unittest.TestCase):
         self.assertEqual(
             list(parsed),
             [date(2026, 12, 21), date(2026, 12, 22), date(2026, 12, 23),
-             date(2026, 12, 24), date(2026, 12, 25), date(2026, 12, 26)],
+             date(2026, 12, 24), date(2026, 12, 25)],
         )
-        self.assertEqual(sum(len(lessons) for lessons in parsed.values()), 32)
+        self.assertEqual(sum(len(lessons) for lessons in parsed.values()), 27)
         self.assertEqual(parsed[date(2026, 12, 21)][0]["start"], "12:40")
         self.assertEqual(parsed[date(2026, 12, 21)][0]["end"], "13:20")
-        self.assertEqual(parsed[date(2026, 12, 26)][0]["subject"], "[Базовое] Занимательная м")
-        self.assertEqual(len(parsed[date(2026, 12, 26)]), 5)
+        self.assertEqual(parsed[date(2026, 12, 22)][0]["subject"], "[Базовое] География (23)")
+        self.assertNotIn(date(2026, 12, 26), parsed)
 
     def test_marks_remote_day(self):
         source = """Неделя: 14.12 — 20.12.2026
@@ -167,17 +196,18 @@ class TimetableParserTests(unittest.TestCase):
     def test_invalid_header_returns_empty_result(self):
         self.assertEqual(parse_week_schedule("расписание без даты"), (None, {}))
 
-    def test_ignores_day_headers_whose_dates_conflict_with_weekday_labels(self):
+    def test_ignores_weekday_date_mismatches_and_all_weekend_days(self):
         source = """Неделя: 14.12 — 20.12.2026
 ПН 20.12 — ошибочная дата для понедельника
 1. 08:30 Не добавлять
-СБ 19.12 — верная суббота
+СБ 19.12 — суббота
 1. 09:20 Субботний урок
+ВС 20.12 — воскресенье
+1. 10:10 Воскресный урок
 """
         week_start, parsed = parse_week_schedule(source)
         self.assertEqual(week_start, date(2026, 12, 14))
-        self.assertNotIn(date(2026, 12, 20), parsed)
-        self.assertEqual(parsed[date(2026, 12, 19)][0]["subject"], "Субботний урок")
+        self.assertEqual(parsed, {})
 
     def test_week_crossing_new_year_uses_correct_calendar_year(self):
         source = """Неделя: 28.12 — 03.01.2027
