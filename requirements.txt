@@ -23,5 +23,6 @@ s3transfer==0.19.4
 typing-extensions==4.16.0
 typing-inspection==0.4.5
 tzdata==2026.6
+timezonefinder==6.5.9
 urllib3==2.8.1
 yarl==1.25.1
