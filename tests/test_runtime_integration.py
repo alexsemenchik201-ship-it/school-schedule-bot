@@ -1403,5 +1403,28 @@ class RuntimeIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(any("выбери устройство" in answer.lower() for answer in valid.message.answers))
 
 
+class CityAutocompleteTests(unittest.TestCase):
+    def test_prefix_match_places_expected_city_first(self):
+        self.assertEqual(app.city_suggestions("Екате")[0], "Екатеринбург")
+
+    def test_case_and_yo_variants_are_normalized(self):
+        self.assertEqual(app.city_suggestions("ЕКАТЕ")[0], "Екатеринбург")
+        self.assertIn("Артемовск", app.city_suggestions("Артёмовск"))
+
+    def test_minor_typo_uses_fuzzy_match(self):
+        self.assertIn("Екатеринбург", app.city_suggestions("Екатеринбуг"))
+
+    def test_qualified_city_names_remain_distinct(self):
+        matches = app.city_suggestions("Артёмовск")
+        self.assertIn("Артемовск", matches)
+        self.assertIn("Артёмовск (Донецкая Народная Республика)", matches)
+
+    def test_catalog_is_deduplicated_and_suggestions_are_bounded(self):
+        normalized = [app.normalize_city_name(city) for city in app.CITY_CATALOG]
+        self.assertEqual(len(normalized), len(set(normalized)))
+        self.assertLessEqual(len(app.city_suggestions("А")), 5)
+        self.assertGreater(len(app.CITY_CATALOG), 500)
+
+
 if __name__ == "__main__":
     unittest.main()
