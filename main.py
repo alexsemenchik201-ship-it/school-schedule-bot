@@ -1350,8 +1350,16 @@ async def get_health_status(check_telegram: bool = True):
             await asyncio.wait_for(bot.get_me(), timeout=5)
         except asyncio.CancelledError:
             raise
-        except Exception:
-            logger.exception("Health check failed: Telegram API is unavailable")
+        except (asyncio.TimeoutError, TimeoutError):
+            # A transient getMe timeout should degrade health without producing
+            # a full traceback on every monitoring interval.
+            logger.warning("Health check: Telegram API request timed out")
+            status["telegram"] = "unavailable"
+        except Exception as exc:
+            logger.warning(
+                "Health check: Telegram API is unavailable (%s)",
+                type(exc).__name__,
+            )
             status["telegram"] = "unavailable"
 
     required_checks = ("database", "storage", "polling")
