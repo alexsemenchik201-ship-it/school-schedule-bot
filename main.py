@@ -4915,11 +4915,6 @@ async def start_quick_support_reply(callback: CallbackQuery):
         await callback.answer("Некорректное обращение.", show_alert=True)
         return
     async with database_connection() as db:
-        cursor = await db.execute("SELECT 1 FROM users WHERE user_id = ?", (target_user_id,))
-        if not await cursor.fetchone():
-            # Legacy user records may exist without a matching users row; Telegram delivery
-            # remains the final authority, so retain the target from the support request.
-            pass
         await db.execute(
             "INSERT INTO support_reply_sessions (admin_id, user_id, started_at) VALUES (?, ?, ?) "
             "ON CONFLICT(admin_id) DO UPDATE SET user_id=excluded.user_id, started_at=excluded.started_at",
