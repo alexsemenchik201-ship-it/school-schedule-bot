@@ -1356,7 +1356,8 @@ async def save_user_timezone(user_id: int, timezone_name: str):
         await db.execute(
             "INSERT INTO user_settings (user_id, timezone_name, timezone_updated_at) VALUES (?, ?, ?) "
             "ON CONFLICT(user_id) DO UPDATE SET "
-            "timezone_name=excluded.timezone_name, timezone_updated_at=excluded.timezone_updated_at",
+            "timezone_name=excluded.timezone_name, timezone_updated_at=excluded.timezone_updated_at, "
+            "pending_timezone_name=NULL",
             (user_id, timezone_name, datetime.now(timezone.utc).isoformat()),
         )
         await db.commit()
