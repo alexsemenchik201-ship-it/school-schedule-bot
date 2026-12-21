@@ -1,5 +1,6 @@
 import asyncio
 import html
+from city_catalog import CITY_CATALOG
 import difflib
 import unicodedata
 from contextlib import asynccontextmanager
