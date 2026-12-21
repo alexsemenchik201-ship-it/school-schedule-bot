@@ -36,6 +36,16 @@ class WorkScheduleTests(unittest.TestCase):
         self.assertEqual(len(employees), 30)
         self.assertTrue(any("больше 30 сотрудников" in error for error in errors))
 
+    def test_rejects_conflicting_shifts_with_same_start(self):
+        employees, errors = validate_work_schedule({
+            "employees": [{"name": "Саша", "shifts": [
+                {"date": "2026-12-11", "start": "11:00", "end": "23:00"},
+                {"date": "2026-12-11", "start": "11:00", "end": "20:00"},
+            ]}],
+            "missing_info": [],
+        })
+        self.assertTrue(any("Конфликт времени смены" in error for error in errors))
+
     def test_overnight_shift_ends_on_following_calendar_day(self):
         lines = build_work_ics_events(
             [{
