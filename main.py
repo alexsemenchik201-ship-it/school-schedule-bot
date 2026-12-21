@@ -1164,8 +1164,8 @@ async def database_backup_worker():
         await asyncio.sleep(24 * 60 * 60)
 
 
-async def get_health_status():
-    """Check local storage, Telegram API connectivity, and the polling task."""
+async def get_health_status(check_telegram: bool = True):
+    """Check local dependencies and, when requested, Telegram API connectivity."""
     status = {"database": "ok", "storage": "ok", "telegram": "ok", "polling": "ok"}
     try:
         async with database_connection(timeout=5) as db:
@@ -1183,7 +1183,7 @@ async def get_health_status():
     polling_task = telegram_polling_task
     if polling_task is not None and polling_task.done():
         status["polling"] = "stopped"
-    else:
+    elif check_telegram:
         try:
             # getMe is a lightweight authenticated Telegram API check.
             await asyncio.wait_for(bot.get_me(), timeout=5)
