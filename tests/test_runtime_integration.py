@@ -328,6 +328,45 @@ class RuntimeIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(restored["photos"][0].file_id, "restart-test-file")
         self.assertEqual(await self._scalar("SELECT COUNT(*) FROM photo_queue WHERE user_id = ?", (71041,)), 1)
 
+    async def test_expired_queued_photo_is_cancelled_after_restart_and_quota_restored(self):
+        from unittest.mock import AsyncMock
+
+        user_id = 71045
+        message = FakeMessage(user_id)
+        accepted = await app.handle_recognized_photo_batch(
+            message,
+            [SimpleNamespace(file_id="expired-queue-photo", file_size=1024)],
+            "restart after expiry",
+            wait_for_start=False,
+        )
+        self.assertTrue(accepted)
+        async with app.database_connection() as db:
+            cursor = await db.execute(
+                "SELECT request_id FROM photo_queue WHERE user_id = ?", (user_id,)
+            )
+            request_id = (await cursor.fetchone())[0]
+            await db.execute(
+                "UPDATE photo_queue SET expires_at = ? WHERE request_id = ?",
+                ("2020-01-01T00:00:00+00:00", request_id),
+            )
+            await db.commit()
+
+        app._photo_queue = asyncio.Queue()
+        with patch.object(app.bot, "send_message", AsyncMock()) as send_message:
+            await app.restore_photo_queue()
+
+        self.assertTrue(app._photo_queue.empty())
+        self.assertEqual(
+            await self._scalar("SELECT COUNT(*) FROM photo_queue WHERE request_id = ?", (request_id,)),
+            0,
+        )
+        self.assertEqual(
+            await self._scalar("SELECT COUNT(*) FROM photo_usage WHERE request_id = ?", (request_id,)),
+            0,
+        )
+        send_message.assert_awaited_once()
+        self.assertIn("2 часа", send_message.await_args.args[1])
+
     async def test_failed_enqueue_restores_consumed_free_photo_retry(self):
         user_id = 71049
         await app.grant_free_photo_retry(user_id)
