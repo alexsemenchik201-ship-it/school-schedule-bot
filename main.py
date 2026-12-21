@@ -1815,7 +1815,7 @@ async def cmd_timezone(message: types.Message):
 @dp.message(Command("device"))
 async def cmd_device(message: types.Message):
     await message.answer(
-        "📱 <b>Сейчас поддерживается только iPhone.</b>\\n\\n"
+        "📱 <b>Сейчас поддерживается только iPhone.</b>\n\n"
         "Подключение календаря на Android временно недоступно. "
         "Если у тебя iPhone, выбери его ниже.",
         parse_mode=ParseMode.HTML,
