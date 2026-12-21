@@ -258,6 +258,21 @@ class ICalendarTests(unittest.TestCase):
             self.assertIn(uid, old_feed)
             self.assertIn(uid, new_feed)
 
+    def test_removed_lesson_is_absent_from_the_next_full_feed_snapshot(self):
+        lessons_before = [
+            {"start": "08:30", "end": "09:10", "subject": "Математика", "teacher": "", "room": ""},
+            {"start": "09:20", "end": "10:00", "subject": "Физика", "teacher": "", "room": ""},
+        ]
+        lessons_after = [lessons_before[1]]
+        before = create_ics([("2026-12-14", lessons_before, "2026-12-13T10:00:00+00:00")]).decode()
+        after = create_ics([("2026-12-14", lessons_after, "2026-12-13T11:00:00+00:00")]).decode()
+        removed_uid = "UID:school-2026-12-14-083000-0@helpingrasp"
+        retained_uid = "UID:school-2026-12-14-092000-0@helpingrasp"
+        self.assertIn(removed_uid, before)
+        self.assertNotIn(removed_uid, after)
+        self.assertIn(retained_uid, before)
+        self.assertIn(retained_uid, after)
+
     def test_duplicate_start_times_receive_distinct_uids(self):
         lessons = [
             {"start": "08:30", "end": "09:10", "subject": "Математика", "teacher": "", "room": ""},
