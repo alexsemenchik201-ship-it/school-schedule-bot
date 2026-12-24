@@ -203,12 +203,10 @@ def parse_schedule(text: str):
         try:
             start_time = time(h1, m1)
             end_time = time(h2, m2)
+            valid_interval = end_time > start_time
         except ValueError:
-            i += 1
-            continue
-        if end_time <= start_time:
-            i += 1
-            continue
+            start_time = end_time = None
+            valid_interval = False
 
         # Some timetable feeds put the subject and teacher on following lines.
         subject_line = line[match.end():].strip()
@@ -253,8 +251,8 @@ def parse_schedule(text: str):
 
         if len(subject_line) > 1:
             lessons.append({
-                "start": start_time.strftime("%H:%M"),
-                "end": end_time.strftime("%H:%M"),
+                "start": start_time.strftime("%H:%M") if start_time else f"{h1:02d}:{m1:02d}",
+                "end": end_time.strftime("%H:%M") if valid_interval else f"{h2:02d}:{m2:02d}",
                 "subject": subject_line,
                 "teacher": teacher,
                 "room": room,
@@ -355,18 +353,22 @@ def parse_week_schedule(text: str):
             continue
         hour, minute = int(lm.group(1)), int(lm.group(2))
         try:
-            start_dt = datetime.combine(current_date, time(hour, minute))
+            start_t = time(hour, minute)
+            start_dt = datetime.combine(current_date, start_t)
             end_dt = start_dt + timedelta(minutes=40)
+            start_value, end_value = start_dt.strftime("%H:%M"), end_dt.strftime("%H:%M")
         except ValueError:
-            continue
+            # Preserve malformed input so confirmation is blocked rather than
+            # silently dropping a lesson and accepting an incomplete timetable.
+            start_value, end_value = f"{hour:02d}:{minute:02d}", ""
         subject = lm.group(3).strip()
         # Keep the full subject text, including room numbers and parallel-group options.
         room = ""
         if "базовое" in current_meta:
             subject = f"[Базовое] {subject}"
         parsed[current_date].append({
-            "start": start_dt.strftime("%H:%M"),
-            "end": end_dt.strftime("%H:%M"),
+            "start": start_value,
+            "end": end_value,
             "subject": subject, "teacher": "",
             "room": room, "description": ""
         })
@@ -1006,6 +1008,10 @@ async def preview_web_schedule_import(user_id: int, raw_text: str):
         mode = "day"
     if not schedules or len(schedules) > 5 or sum(len(x) for x in schedules.values()) > 50:
         raise ValueError("В расписании слишком много дней или уроков. Раздели его на несколько частей.")
+    for day_key, lessons in schedules.items():
+        problems = schedule_validation_errors(lessons)
+        if problems:
+            raise ValueError(f"Не удалось принять расписание на {date.fromisoformat(day_key).strftime('%d.%m')}: " + " ".join(problems))
     token = secrets.token_urlsafe(32)
     expires = datetime.now(timezone.utc) + timedelta(minutes=15)
     async with database_connection() as db:
@@ -1065,6 +1071,9 @@ async def preview_web_schedule_edit(user_id: int, day_key: str, lessons):
         cleaned.append({"start": start, "end": end, "subject": subject,
                         "teacher": teacher, "room": room, "description": ""})
     cleaned.sort(key=lambda item: item["start"])
+    problems = schedule_validation_errors(cleaned)
+    if problems:
+        raise ValueError("Исправь расписание перед сохранением: " + " ".join(problems))
     token = secrets.token_urlsafe(32)
     expires = datetime.now(timezone.utc) + timedelta(minutes=15)
     schedules = {day_key: cleaned}
@@ -1102,6 +1111,9 @@ async def confirm_web_schedule_import(user_id: int, token: str):
             raise ValueError("Время проверки истекло. Создай предварительный просмотр заново.")
         schedules = json.loads(row[0])
         for day_key, lessons in schedules.items():
+            problems = schedule_validation_errors(lessons)
+            if problems:
+                raise ValueError(f"Черновик содержит ошибки на {day_key}: " + " ".join(problems))
             cursor = await db.execute(
                 "SELECT lessons_json FROM schedules WHERE user_id=? AND schedule_date=?",
                 (user_id, day_key),
@@ -3332,6 +3344,57 @@ def validate_recognized_days(data: dict):
     return days, list(dict.fromkeys(str(x)[:180] for x in missing if x))
 
 
+def schedule_validation_errors(lessons: list):
+    """Return blocking timetable errors before any draft can be confirmed or saved."""
+    if not isinstance(lessons, list):
+        return ["Не удалось проверить список уроков."]
+    if len(lessons) > 15:
+        return ["В одном учебном дне не может быть больше 15 уроков."]
+
+    normalized = []
+    errors = []
+    seen = set()
+    for index, lesson in enumerate(lessons, start=1):
+        if not isinstance(lesson, dict):
+            errors.append(f"Урок №{index}: проверь данные.")
+            continue
+        start, end = str(lesson.get("start", "")), str(lesson.get("end", ""))
+        subject = str(lesson.get("subject", "")).strip()
+        if (not re.fullmatch(r"\d{2}:\d{2}", start)
+                or not re.fullmatch(r"\d{2}:\d{2}", end)):
+            errors.append(f"Урок №{index}: время должно быть в формате ЧЧ:ММ.")
+            continue
+        try:
+            start_time, end_time = time.fromisoformat(start), time.fromisoformat(end)
+        except ValueError:
+            errors.append(f"Урок №{index}: указано несуществующее время.")
+            continue
+        if end_time <= start_time:
+            errors.append(f"Урок №{index}: окончание должно быть позже начала.")
+            continue
+        if not subject or len(subject) > 120:
+            errors.append(f"Урок №{index}: проверь название предмета.")
+            continue
+        duplicate_key = (start, end, subject.casefold())
+        if duplicate_key in seen:
+            errors.append(f"Урок «{subject}» повторяется в одно и то же время.")
+        seen.add(duplicate_key)
+        normalized.append((start_time, end_time, subject))
+
+    normalized.sort(key=lambda item: item[0])
+    for index, current in enumerate(normalized):
+        _, current_end, subject = current
+        for other_start, _, other_subject in normalized[index + 1:]:
+            if other_start >= current_end:
+                break
+            errors.append(
+                f"Пересекаются уроки «{subject}» и «{other_subject}» около {other_start.strftime('%H:%M')}."
+            )
+            if len(errors) >= 10:
+                return list(dict.fromkeys(errors[:10]))
+    return list(dict.fromkeys(errors[:10]))
+
+
 def schedule_quality_warnings(lessons: list):
     warnings = []
     seen = set()
@@ -4909,6 +4972,10 @@ async def handle_schedule(message: types.Message):
             "Проверь, что время указано в формате 08:00–08:45."
         )
         return
+    problems = schedule_validation_errors(lessons)
+    if problems:
+        await message.answer("⚠️ Не могу принять расписание. " + html.escape(" ".join(problems)))
+        return
 
     async with database_connection() as db:
         await db.execute(
@@ -4976,6 +5043,10 @@ async def stage_week(user_id: int, schedules: dict):
     cleanup_end = week_start + timedelta(days=5)
     if any(day < week_start or day > week_end for day in schedules):
         raise ValueError("A staged timetable must contain weekdays from one Monday-Friday week")
+    for day, lessons in schedules.items():
+        problems = schedule_validation_errors(lessons)
+        if problems:
+            raise ValueError(f"Расписание на {day.strftime('%d.%m')} содержит ошибки: " + " ".join(problems))
 
     async with database_connection() as db:
         # A newer upload supersedes all earlier unconfirmed drafts for this week.
@@ -5014,6 +5085,12 @@ async def confirm_week(callback: CallbackQuery):
         if not rows:
             await callback.answer("Черновик недели уже обработан или отсутствует.", show_alert=True)
             return
+        for date_key, lessons_json in rows:
+            problems = schedule_validation_errors(json.loads(lessons_json))
+            if problems:
+                await db.rollback()
+                await callback.answer(f"Ошибка в расписании на {date_key}: " + " ".join(problems[:2]), show_alert=True)
+                return
         now = datetime.now(timezone.utc).isoformat()
         changed = []
         for date_key, lessons_json in rows:
@@ -5111,6 +5188,11 @@ async def confirm_schedule(callback: CallbackQuery):
             await callback.answer("Это расписание уже подтверждено или отменено.", show_alert=True)
             return
         lessons = json.loads(row[0])
+        problems = schedule_validation_errors(lessons)
+        if problems:
+            await db.rollback()
+            await callback.answer("В черновике есть ошибки: " + " ".join(problems[:2]), show_alert=True)
+            return
         cursor = await db.execute(
             "SELECT lessons_json FROM schedules WHERE user_id = ? AND schedule_date = ?",
             (callback.from_user.id, date_key),
