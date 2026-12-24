@@ -32,6 +32,14 @@
 <section class="import-card">
 <h2>Добавить расписание</h2>
 <p>Вставь текст расписания. Сначала мы покажем, что распознали — в календарь попадёт только то, что ты подтвердишь.</p>
+<div id="day-editor" class="day-editor" hidden>
+<h3 id="editor-title">Редактирование дня</h3>
+<p class="meta">Измени время, предмет, учителя или кабинет. Удалённые уроки исчезнут после подтверждения.</p>
+<div id="editor-lessons"></div>
+<button id="add-editor-lesson" class="secondary" type="button">＋ Добавить урок</button>
+<button id="preview-edit" class="primary" type="button">Проверить изменения</button>
+<button id="close-editor" class="plain" type="button">Закрыть редактор</button>
+</div>
 <label for="schedule-text">Текст расписания</label>
 <textarea id="schedule-text" rows="7" maxlength="12000" placeholder="Например:&#10;Неделя: 14.12 — 19.12.2026&#10;ПОНЕДЕЛЬНИК 14.12&#10;08:00–08:40 Математика&#10;09:00 Русский язык"></textarea>
 <button id="preview-import" class="primary" type="button">Проверить расписание</button>
