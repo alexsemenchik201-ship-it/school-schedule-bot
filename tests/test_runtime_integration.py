@@ -1670,3 +1670,57 @@ class UntrustedImageFormatSecurityTests(unittest.TestCase):
 
     def test_supported_upload_formats_remain_narrow_allowlist(self):
         self.assertEqual(app.ALLOWED_IMAGE_FORMATS, {"JPEG", "PNG", "WEBP"})
+
+
+class WebScheduleEditPreviewTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.temp = tempfile.TemporaryDirectory(prefix="web-edit-preview-")
+        self.original_database_path = app.DATABASE_PATH
+        app.DATABASE_PATH = str(Path(self.temp.name) / "web-edit.sqlite3")
+        await app.init_db()
+        self.user_id = 808080
+        self.day = date(2026, 12, 21)
+        self.day_key = self.day.isoformat()
+        self.original_lessons = [
+            {"start": "08:00", "end": "08:40", "subject": "Математика",
+             "teacher": "", "room": "", "description": ""},
+            {"start": "08:50", "end": "09:30", "subject": "Русский язык",
+             "teacher": "", "room": "", "description": ""},
+        ]
+        await app.get_feed_token(self.user_id)
+        async with app.database_connection() as db:
+            await db.execute(
+                "INSERT INTO schedules (user_id, schedule_date, lessons_json, updated_at) "
+                "VALUES (?, ?, ?, ?)",
+                (self.user_id, self.day_key,
+                 app.json.dumps(self.original_lessons, ensure_ascii=False),
+                 app.datetime.now(app.timezone.utc).isoformat()),
+            )
+            await db.commit()
+
+    async def asyncTearDown(self):
+        app.DATABASE_PATH = self.original_database_path
+        self.temp.cleanup()
+
+    async def test_empty_edit_preview_can_be_confirmed_to_delete_entire_day(self):
+        from unittest.mock import AsyncMock, patch
+
+        preview = await app.preview_web_schedule_edit(self.user_id, self.day_key, [])
+        self.assertEqual(preview["total_lessons"], 0)
+        self.assertEqual(preview["days"][0]["lessons"], [])
+        self.assertTrue(preview["token"])
+
+        with patch.object(app, "notify_schedule_change", AsyncMock()):
+            result = await app.confirm_web_schedule_import(self.user_id, preview["token"])
+
+        self.assertEqual(result, {"days_saved": 1, "lessons_saved": 0})
+        self.assertEqual(await app.get_user_schedules(self.user_id), [])
+        self.assertEqual(await self._history_count(), 1)
+
+    async def _history_count(self):
+        async with app.database_connection() as db:
+            cursor = await db.execute(
+                "SELECT COUNT(*) FROM schedule_history WHERE user_id=? AND schedule_date=?",
+                (self.user_id, self.day_key),
+            )
+            return (await cursor.fetchone())[0]

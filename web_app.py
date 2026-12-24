@@ -426,7 +426,7 @@ def register_web_routes(app, *, bot_token, client_id, public_base_url,
         try:
             result = await preview_schedule_edit(user_id, day_key, lessons)
         except ValueError as exc:
-            raise web.HTTPBadRequest(text="Не удалось проверить изменения. Проверь данные и попробуй ещё раз.")
+            raise web.HTTPBadRequest(text="Не удалось проверить изменения. Проверь дату и данные уроков, затем попробуй ещё раз.")
         response = web.json_response(result)
         response.headers["Cache-Control"] = "no-store"
         return response
