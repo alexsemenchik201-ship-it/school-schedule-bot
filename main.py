@@ -3374,6 +3374,21 @@ async def recognize_schedule_text(text_value: str, reference_date: date):
     return data
 
 
+def schedule_text_has_explicit_date(text_value: str):
+    """Detect explicit date notation so a failed AI date read cannot fall back to this week."""
+    value = str(text_value or "")
+    month = (
+        r"(?:января|янв\.?|февраля|фев\.?|марта|мар\.?|апреля|апр\.?|мая|июня|июн\.?|"
+        r"июля|июл\.?|августа|авг\.?|сентября|сент\.?|октября|окт\.?|ноября|ноя\.?|декабря|дек\.?)"
+    )
+    return bool(
+        re.search(r"\b\d{1,2}[./]\d{1,2}(?:[./]\d{2,4})?\b", value, re.IGNORECASE)
+        or re.search(rf"\b\d{{1,2}}\s+{month}\b", value, re.IGNORECASE)
+        or re.search(rf"\b\d{{1,2}}\s*(?:по|[-–—])\s*\d{{1,2}}\s+{month}\b", value, re.IGNORECASE)
+        or re.search(r"\b\d{1,2}\s*[-–—]\s*\d{1,2}[./]\d{1,2}\b", value, re.IGNORECASE)
+    )
+
+
 def normalize_ai_schedule_text_result(data: dict, reference_date: date):
     """Resolve weekday-only templates to the user's current local week; never guess invalid dates."""
     if not isinstance(data, dict):
@@ -3431,7 +3446,23 @@ async def parse_schedule_text_with_ai(text_value: str, reference_date: date):
     clarification = data.get("clarification")
     if isinstance(clarification, dict):
         question = str(clarification.get("question", "Уточни, какой вариант расписания нужен.")).strip()
-        raise ValueError(question[:300])
+        options = clarification.get("options", [])
+        labels = [
+            str(option.get("label", "")).strip()
+            for option in options[:8]
+            if isinstance(option, dict) and str(option.get("label", "")).strip()
+        ] if isinstance(options, list) else []
+        if labels:
+            question += "\\nВарианты: " + "; ".join(labels)
+        question += "\\nУкажи нужный вариант в подписи и отправь расписание ещё раз."
+        raise ValueError(question[:500])
+    if schedule_text_has_explicit_date(text_value):
+        raw_days = data.get("days", [])
+        if any(isinstance(day, dict) and not str(day.get("date", "") or "").strip() for day in raw_days):
+            raise ValueError(
+                "В тексте есть конкретные даты, но ИИ не смог определить их однозначно. "
+                "Уточни даты или год и отправь расписание ещё раз."
+            )
     normalized = normalize_ai_schedule_text_result(data, reference_date)
     days, problems = validate_recognized_days(normalized)
     if problems:
