@@ -959,11 +959,9 @@ async def calendar_feed(request: web.Request):
     # Existing SHA-256-derived links and new random links are both 43 URL-safe chars.
     if not re.fullmatch(r"[A-Za-z0-9_-]{43}", token):
         raise web.HTTPNotFound(text="Calendar feed not found")
-    if _calendar_feed_rate_limited(token):
-        raise web.HTTPTooManyRequests(
-            text="Calendar feed request limit exceeded",
-            headers={"Retry-After": "60", "Cache-Control": "no-store"},
-        )
+    # Resolve the bearer token before charging the per-token/global feed limits.
+    # Otherwise arbitrary random 43-character strings can exhaust the shared
+    # limiter and deny service to every legitimate calendar subscriber.
     async with database_connection() as db:
         cursor = await db.execute(
             "SELECT users.user_id, user_settings.timezone_name, user_settings.timezone_updated_at "
@@ -974,6 +972,12 @@ async def calendar_feed(request: web.Request):
 
     if not row:
         raise web.HTTPNotFound(text="Calendar feed not found")
+
+    if _calendar_feed_rate_limited(token):
+        raise web.HTTPTooManyRequests(
+            text="Calendar feed request limit exceeded",
+            headers={"Retry-After": "60", "Cache-Control": "no-store"},
+        )
 
     schedules = await get_user_schedules(row[0])
     async with database_connection() as db:

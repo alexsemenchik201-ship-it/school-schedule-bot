@@ -702,6 +702,34 @@ class RuntimeIntegrationTests(unittest.IsolatedAsyncioTestCase):
             finally:
                 access_logger.disabled = previous_access_logger_disabled
 
+    async def test_unknown_calendar_token_does_not_consume_shared_rate_limit(self):
+        from unittest.mock import patch
+        from aiohttp import web
+
+        unknown_request = SimpleNamespace(
+            match_info={},
+            query={"token": "A" * 43},
+        )
+        with patch.object(app, "_calendar_feed_rate_limited", wraps=app._calendar_feed_rate_limited) as limiter:
+            with self.assertRaises(web.HTTPNotFound):
+                await app.calendar_feed(unknown_request)
+            limiter.assert_not_called()
+
+        await app.save_schedule(
+            71069,
+            date(2026, 12, 21),
+            [{"start": "08:30", "end": "09:10", "subject": "Rate-Limit-Test", "teacher": "", "room": ""}],
+        )
+        valid_token = await app.get_feed_token(71069)
+        valid_request = SimpleNamespace(
+            match_info={},
+            query={"token": valid_token},
+        )
+        with patch.object(app, "_calendar_feed_rate_limited", wraps=app._calendar_feed_rate_limited) as limiter:
+            response = await app.calendar_feed(valid_request)
+            self.assertEqual(response.status, 200)
+            limiter.assert_called_once_with(valid_token)
+
     async def test_ocr_client_sends_only_image_and_schedule_scoped_prompt_and_parses_json(self):
         import base64
         import json
