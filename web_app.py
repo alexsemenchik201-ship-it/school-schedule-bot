@@ -11,7 +11,7 @@ import time
 import aiohttp
 from datetime import date, timedelta
 from pathlib import Path
-from urllib.parse import urlparse
+from urllib.parse import parse_qsl, urlparse
 from aiohttp import web
 
 SESSION_COOKIE = "school_web_session"
@@ -144,6 +144,40 @@ def verify_telegram_id_token(token, client_id, nonce, jwks, now=None):
         return None
 
 
+
+def verify_telegram_webapp_init_data(init_data, bot_token, now=None):
+    """Verify Telegram Mini App initData using the bot-token HMAC scheme."""
+    if not isinstance(init_data, str) or not init_data or len(init_data) > 8192:
+        return None
+    try:
+        pairs = parse_qsl(init_data, keep_blank_values=True, strict_parsing=True, max_num_fields=50)
+        fields = {}
+        for key, value in pairs:
+            if not key or key in fields:
+                return None
+            fields[key] = value
+        supplied_hash = fields.pop("hash", None)
+        if not isinstance(supplied_hash, str) or not re.fullmatch(r"[0-9a-f]{64}", supplied_hash):
+            return None
+        data_check_string = "\n".join(f"{key}={fields[key]}" for key in sorted(fields))
+        secret_key = hmac.new(b"WebAppData", bot_token.encode("utf-8"), hashlib.sha256).digest()
+        expected_hash = hmac.new(secret_key, data_check_string.encode("utf-8"), hashlib.sha256).hexdigest()
+        if not hmac.compare_digest(expected_hash, supplied_hash):
+            return None
+        auth_date = int(fields.get("auth_date", ""))
+        current = int(time.time() if now is None else now)
+        if auth_date > current + 30 or current - auth_date > 300:
+            return None
+        user = json.loads(fields.get("user", ""))
+        if not isinstance(user, dict):
+            return None
+        user_id = user.get("id")
+        if isinstance(user_id, bool) or not isinstance(user_id, int) or user_id <= 0:
+            return None
+        return user_id
+    except (ValueError, TypeError, UnicodeError):
+        return None
+
 async def _get_jwks():
     global _jwks_cache, _jwks_expires_at
     now = time.monotonic()
@@ -190,7 +224,7 @@ def register_web_routes(app, *, bot_token, client_id, public_base_url,
             "X-Frame-Options": "DENY",
             "Referrer-Policy": "strict-origin-when-cross-origin",
             "Content-Security-Policy": (
-                "default-src 'self'; script-src 'self' https://oauth.telegram.org; "
+                "default-src 'self'; script-src 'self' https://oauth.telegram.org https://telegram.org; "
                 "style-src 'self'; img-src 'self' https: data:; "
                 "connect-src 'self' https://oauth.telegram.org; "
                 "frame-src https://oauth.telegram.org; base-uri 'self'; "
@@ -199,6 +233,31 @@ def register_web_routes(app, *, bot_token, client_id, public_base_url,
         })
         response.set_cookie(NONCE_COOKIE, nonce, max_age=600, httponly=True,
                             secure=secure_cookie, samesite="Lax", path="/")
+        return response
+
+
+    async def telegram_webapp_auth(request):
+        if not _valid_origin(request, public_base_url):
+            raise web.HTTPForbidden(text="Invalid request origin")
+        if request.content_type != "application/json":
+            raise web.HTTPBadRequest(text="JSON required")
+        raw = await request.read()
+        if len(raw) > 12 * 1024:
+            raise web.HTTPRequestEntityTooLarge(max_size=12 * 1024, actual_size=len(raw))
+        try:
+            data = json.loads(raw.decode("utf-8"))
+        except (ValueError, UnicodeError):
+            raise web.HTTPBadRequest(text="Invalid login data")
+        init_data = data.get("init_data") if isinstance(data, dict) else None
+        user_id = verify_telegram_webapp_init_data(init_data, bot_token)
+        if user_id is None:
+            raise web.HTTPUnauthorized(text="Telegram Mini App identity could not be verified")
+        await get_feed_token(user_id)
+        response = web.json_response({"ok": True})
+        response.set_cookie(SESSION_COOKIE, create_session_token(user_id, bot_token),
+                            max_age=SESSION_TTL_SECONDS, httponly=True,
+                            secure=secure_cookie, samesite="Lax", path="/")
+        response.headers["Cache-Control"] = "no-store"
         return response
 
     async def telegram_auth(request):
@@ -377,6 +436,7 @@ def register_web_routes(app, *, bot_token, client_id, public_base_url,
     app.router.add_get("/app", index)
     app.router.add_get("/sw.js", service_worker)
     app.router.add_static("/assets/", str(web_dir / "assets"), show_index=False)
+    app.router.add_post("/auth/webapp", telegram_webapp_auth)
     app.router.add_post("/auth/telegram", telegram_auth)
     app.router.add_post("/auth/logout", logout)
     app.router.add_get("/api/me", me)
