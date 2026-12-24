@@ -1010,10 +1010,7 @@ async def preview_web_schedule_import(user_id: int, raw_text: str):
         local_today = datetime.now(ZoneInfo(timezone_name)).date() if timezone_name else datetime.now(timezone.utc).date()
     except (TypeError, ValueError, KeyError):
         local_today = datetime.now(timezone.utc).date()
-    has_weekday_headings = re.search(
-        r"^\s*(?:▶\s*)?(?:ПН|ПОНЕДЕЛЬНИК|ВТ|ВТОРНИК|СР|СРЕДА|ЧТ|ЧЕТВЕРГ|ПТ|ПЯТНИЦА|СБ|СУББОТА|ВС|ВОСКРЕСЕНЬЕ)(?:\s|:|\.|$)",
-        text_value, re.IGNORECASE | re.MULTILINE,
-    )
+    has_weekday_headings = looks_like_ai_schedule_text(text_value)
     if has_weekday_headings:
         week_start, week_schedules = await parse_schedule_text_with_ai(text_value, local_today)
         schedules = {day.isoformat(): lessons for day, lessons in week_schedules.items()}
@@ -3389,6 +3386,17 @@ def schedule_text_has_explicit_date(text_value: str):
     )
 
 
+def looks_like_ai_schedule_text(text_value: str):
+    """Route non-standard day/date timetable text to AI without sending ordinary chat messages."""
+    value = str(text_value or "")
+    has_day = bool(re.search(
+        r"\b(?:пн|понедельник|вт|вторник|ср|среда|чт|четверг|пт|пятница|сб|суббота|вс|воскресенье)\b",
+        value, re.IGNORECASE,
+    ))
+    time_count = len(re.findall(r"(?<!\d)\d{1,2}[:.]\d{2}(?!\d)", value))
+    return bool((has_day and time_count >= 1) or (schedule_text_has_explicit_date(value) and time_count >= 2))
+
+
 def normalize_ai_schedule_text_result(data: dict, reference_date: date):
     """Resolve weekday-only templates to the user's current local week; never guess invalid dates."""
     if not isinstance(data, dict):
@@ -5205,10 +5213,7 @@ async def handle_schedule(message: types.Message):
         return
     if await handle_edit_text(message):
         return
-    has_weekday_headings = re.search(
-        r"^\s*(?:▶\s*)?(?:ПН|ПОНЕДЕЛЬНИК|ВТ|ВТОРНИК|СР|СРЕДА|ЧТ|ЧЕТВЕРГ|ПТ|ПЯТНИЦА|СБ|СУББОТА|ВС|ВОСКРЕСЕНЬЕ)(?:\s|:|\.|$)",
-        message.text, re.IGNORECASE | re.MULTILINE,
-    )
+    has_weekday_headings = looks_like_ai_schedule_text(message.text)
     if has_weekday_headings:
         timezone_name = await get_user_timezone(message.from_user.id)
         try:
