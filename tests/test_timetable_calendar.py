@@ -235,6 +235,40 @@ class TimetableParserTests(unittest.TestCase):
         self.assertEqual(lesson["start"], "08:00")
         self.assertEqual(lesson["end"], "12:00")
 
+    def test_parses_weekday_only_schedule_without_dates(self):
+        source = """Расписание
+Понедельник
+08:00 Математика
+08:40 Русский язык
+Вторник
+09:00 История
+Пятница
+10:00 Физика
+Суббота
+11:00 Не добавлять
+"""
+        week_start, parsed = parse_week_schedule(source, reference_date=date(2026, 12, 24))
+        self.assertEqual(week_start, date(2026, 12, 21))
+        self.assertEqual(
+            list(parsed),
+            [date(2026, 12, 21), date(2026, 12, 22), date(2026, 12, 25)],
+        )
+        self.assertEqual(parsed[date(2026, 12, 21)][0]["subject"], "Математика")
+        self.assertEqual(parsed[date(2026, 12, 21)][0]["end"], "08:40")
+        self.assertEqual(parsed[date(2026, 12, 21)][1]["start"], "08:40")
+        self.assertNotIn(date(2026, 12, 26), parsed)
+
+    def test_infers_week_from_day_dates_without_week_header(self):
+        source = """Понедельник 21.12
+08:00 Математика
+Вторник 22.12.2026
+08:40 Русский язык
+"""
+        week_start, parsed = parse_week_schedule(source, reference_date=date(2026, 12, 24))
+        self.assertEqual(week_start, date(2026, 12, 21))
+        self.assertEqual(list(parsed), [date(2026, 12, 21), date(2026, 12, 22)])
+        self.assertEqual(parsed[date(2026, 12, 22)][0]["subject"], "Русский язык")
+
     def test_invalid_header_returns_empty_result(self):
         self.assertEqual(parse_week_schedule("расписание без даты"), (None, {}))
 
