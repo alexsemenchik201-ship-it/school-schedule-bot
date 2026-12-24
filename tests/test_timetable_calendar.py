@@ -25,7 +25,7 @@ SOURCE = ROOT / "main.py"
 def load_pure_functions():
     source = SOURCE.read_text(encoding="utf-8")
     tree = ast.parse(source, filename=str(SOURCE))
-    wanted = {"parse_week_schedule", "expand_weekday_template", "normalize_ai_schedule_text_result", "ics_escape", "fold_ics_line", "create_ics", "_sqlite_snapshot_metrics", "device_calendar_instructions", "schedule_validation_errors"}
+    wanted = {"parse_week_schedule", "expand_weekday_template", "normalize_ai_schedule_text_result", "schedule_text_has_explicit_date", "ics_escape", "fold_ics_line", "create_ics", "_sqlite_snapshot_metrics", "device_calendar_instructions", "schedule_validation_errors"}
     nodes = [
         node for node in tree.body
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
@@ -56,6 +56,7 @@ FUNCTIONS = load_pure_functions()
 parse_week_schedule = FUNCTIONS["parse_week_schedule"]
 expand_weekday_template = FUNCTIONS["expand_weekday_template"]
 normalize_ai_schedule_text_result = FUNCTIONS["normalize_ai_schedule_text_result"]
+schedule_text_has_explicit_date = FUNCTIONS["schedule_text_has_explicit_date"]
 ics_escape = FUNCTIONS["ics_escape"]
 fold_ics_line = FUNCTIONS["fold_ics_line"]
 create_ics = FUNCTIONS["create_ics"]
@@ -67,6 +68,24 @@ schedule_validation_errors = FUNCTIONS["schedule_validation_errors"]
 
 
 class AiTextScheduleNormalizationTests(unittest.TestCase):
+
+    def test_explicit_date_detector_covers_numeric_and_russian_month_formats(self):
+        examples = [
+            "28.12-31.12",
+            "28/12/2026–31/12/2026",
+            "с 28 декабря по 31 декабря",
+            "28–31 дек. 2026",
+            "с 28 по 31 декабря",
+        ]
+        for value in examples:
+            with self.subTest(value=value):
+                self.assertTrue(schedule_text_has_explicit_date(value))
+
+    def test_weekday_only_template_has_no_explicit_date_hint(self):
+        self.assertFalse(schedule_text_has_explicit_date(
+            "Понедельник\\n08:00 Математика\\nВторник\\n09:00 История"
+        ))
+
     def test_weekday_template_uses_current_local_week(self):
         reference = date(2026, 12, 24)  # Thursday
         data = {
