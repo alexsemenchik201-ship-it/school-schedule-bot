@@ -9,6 +9,8 @@ def due_reminders(schedule_date: str, lessons: list[dict], now_local: datetime, 
         day = date.fromisoformat(schedule_date)
     except (TypeError, ValueError):
         return []
+    if day.weekday() >= 5:
+        return []
     if not isinstance(reminder_minutes, int) or reminder_minutes not in {5, 10, 15, 30}:
         return []
     local_now = now_local.replace(tzinfo=None)
