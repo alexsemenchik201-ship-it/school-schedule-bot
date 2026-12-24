@@ -927,7 +927,13 @@ async def preview_web_schedule_import(user_id: int, raw_text: str):
     if not text_value or len(text_value) > 12000:
         raise ValueError("Пришли текст расписания длиной не более 12 000 символов.")
     week_start, week_schedules = parse_week_schedule(text_value)
-    if week_start and week_schedules:
+    has_week_header = re.search(
+        r"Неделя:\\s*\\d{1,2}\\.\\d{1,2}\\s*[—–-]\\s*\\d{1,2}\\.\\d{1,2}\\.\\d{4}",
+        text_value, re.IGNORECASE,
+    )
+    if has_week_header:
+        if not week_start or not week_schedules:
+            raise ValueError("В расписании недели не найдено уроков с понедельника по пятницу.")
         schedules = {day.isoformat(): lessons for day, lessons in week_schedules.items()}
         mode = "week"
     else:
