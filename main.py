@@ -645,6 +645,14 @@ async def init_db():
             )
         """)
         await db.execute("""
+            CREATE TABLE IF NOT EXISTS pending_web_imports (
+                token TEXT PRIMARY KEY,
+                user_id INTEGER NOT NULL,
+                schedules_json TEXT NOT NULL,
+                expires_at TEXT NOT NULL
+            )
+        """)
+        await db.execute("""
             CREATE TABLE IF NOT EXISTS onboarding (
                 user_id INTEGER PRIMARY KEY,
                 completed_at TEXT NOT NULL
@@ -908,6 +916,160 @@ async def get_user_schedules(user_id: int):
         )
         rows = await cursor.fetchall()
     return [(row[0], json.loads(row[1]), row[2]) for row in rows]
+
+
+
+
+
+async def preview_web_schedule_import(user_id: int, raw_text: str):
+    """Parse and persist a short-lived, user-scoped web import draft."""
+    text_value = str(raw_text or "").strip()
+    if not text_value or len(text_value) > 12000:
+        raise ValueError("Пришли текст расписания длиной не более 12 000 символов.")
+    week_start, week_schedules = parse_week_schedule(text_value)
+    has_week_header = re.search(
+        r"Неделя:\s*\d{1,2}\.\d{1,2}\s*[—–-]\s*\d{1,2}\.\d{1,2}\.\d{4}",
+        text_value, re.IGNORECASE,
+    )
+    if has_week_header:
+        if not week_start or not week_schedules:
+            raise ValueError("В расписании недели не найдено уроков с понедельника по пятницу.")
+        schedules = {day.isoformat(): lessons for day, lessons in week_schedules.items()}
+        mode = "week"
+    else:
+        schedule_date, lessons = parse_schedule(text_value)
+        if not schedule_date or not lessons:
+            raise ValueError("Не удалось распознать расписание. Укажи дату или заголовок недели и время уроков.")
+        if schedule_date.weekday() >= 5:
+            raise ValueError("Можно добавлять расписание только на понедельник–пятницу.")
+        schedules = {schedule_date.isoformat(): lessons}
+        mode = "day"
+    if not schedules or len(schedules) > 5 or sum(len(x) for x in schedules.values()) > 50:
+        raise ValueError("В расписании слишком много дней или уроков. Раздели его на несколько частей.")
+    token = secrets.token_urlsafe(32)
+    expires = datetime.now(timezone.utc) + timedelta(minutes=15)
+    async with database_connection() as db:
+        await db.execute("DELETE FROM pending_web_imports WHERE user_id = ?", (user_id,))
+        await db.execute(
+            "INSERT INTO pending_web_imports(token,user_id,schedules_json,expires_at) VALUES(?,?,?,?)",
+            (token, user_id, json.dumps(schedules, ensure_ascii=False), expires.isoformat()),
+        )
+        await db.commit()
+    preview_days = []
+    for day_key, lessons in sorted(schedules.items()):
+        preview_days.append({
+            "date": day_key,
+            "lessons": lessons,
+            "warnings": schedule_quality_warnings(lessons)[:10],
+        })
+    return {"token": token, "mode": mode, "days": preview_days,
+            "total_lessons": sum(len(x) for x in schedules.values()),
+            "expires_at": expires.isoformat()}
+
+
+async def preview_web_schedule_edit(user_id: int, day_key: str, lessons):
+    """Validate edited lessons and create the same short-lived confirmation draft."""
+    try:
+        day = date.fromisoformat(day_key)
+    except (TypeError, ValueError):
+        raise ValueError("Некорректная дата.")
+    if day.isoformat() != day_key or day.weekday() >= 5:
+        raise ValueError("Редактировать можно только учебные дни с понедельника по пятницу.")
+    async with database_connection() as db:
+        cursor = await db.execute(
+            "SELECT 1 FROM schedules WHERE user_id = ? AND schedule_date = ?",
+            (user_id, day_key),
+        )
+        if not await cursor.fetchone():
+            raise ValueError("На эту дату ещё нет расписания. Сначала добавь его через импорт.")
+    if not isinstance(lessons, list) or len(lessons) > 15:
+        raise ValueError("В одном дне может быть не больше 15 уроков.")
+    cleaned = []
+    for item in lessons:
+        if not isinstance(item, dict):
+            raise ValueError("Проверь поля уроков.")
+        start, end = str(item.get("start", "")), str(item.get("end", ""))
+        subject = str(item.get("subject", "")).strip()
+        teacher = str(item.get("teacher", "")).strip()
+        room = str(item.get("room", "")).strip()
+        try:
+            start_time, end_time = time.fromisoformat(start), time.fromisoformat(end)
+        except ValueError:
+            raise ValueError("Время укажи в формате ЧЧ:ММ.")
+        if (not re.fullmatch(r"\d{2}:\d{2}", start)
+                or not re.fullmatch(r"\d{2}:\d{2}", end)
+                or end_time <= start_time):
+            raise ValueError("Время окончания должно быть позже начала.")
+        if not subject or len(subject) > 120 or len(teacher) > 120 or len(room) > 30:
+            raise ValueError("Проверь название предмета, учителя и номер кабинета.")
+        cleaned.append({"start": start, "end": end, "subject": subject,
+                        "teacher": teacher, "room": room, "description": ""})
+    cleaned.sort(key=lambda item: item["start"])
+    token = secrets.token_urlsafe(32)
+    expires = datetime.now(timezone.utc) + timedelta(minutes=15)
+    schedules = {day_key: cleaned}
+    async with database_connection() as db:
+        await db.execute("DELETE FROM pending_web_imports WHERE user_id = ?", (user_id,))
+        await db.execute(
+            "INSERT INTO pending_web_imports(token,user_id,schedules_json,expires_at) VALUES(?,?,?,?)",
+            (token, user_id, json.dumps(schedules, ensure_ascii=False), expires.isoformat()),
+        )
+        await db.commit()
+    return {"token": token, "mode": "edit", "days": [{
+        "date": day_key, "lessons": cleaned,
+        "warnings": schedule_quality_warnings(cleaned)[:10] if cleaned else [],
+    }], "total_lessons": len(cleaned), "expires_at": expires.isoformat()}
+
+
+async def confirm_web_schedule_import(user_id: int, token: str):
+    """Atomically consume a web draft, preserve history and notify about changed days."""
+    if not isinstance(token, str) or not re.fullmatch(r"[A-Za-z0-9_-]{32,64}", token):
+        raise ValueError("Черновик не найден или уже использован. Создай предварительный просмотр заново.")
+    changed = []
+    now = datetime.now(timezone.utc).isoformat()
+    async with database_connection() as db:
+        await db.execute("BEGIN IMMEDIATE")
+        cursor = await db.execute(
+            "SELECT schedules_json, expires_at FROM pending_web_imports WHERE token=? AND user_id=?",
+            (token, user_id),
+        )
+        row = await cursor.fetchone()
+        if not row:
+            raise ValueError("Черновик не найден или уже использован. Создай предварительный просмотр заново.")
+        if datetime.fromisoformat(row[1]) <= datetime.now(timezone.utc):
+            await db.execute("DELETE FROM pending_web_imports WHERE token=?", (token,))
+            await db.commit()
+            raise ValueError("Время проверки истекло. Создай предварительный просмотр заново.")
+        schedules = json.loads(row[0])
+        for day_key, lessons in schedules.items():
+            cursor = await db.execute(
+                "SELECT lessons_json FROM schedules WHERE user_id=? AND schedule_date=?",
+                (user_id, day_key),
+            )
+            old = await cursor.fetchone()
+            encoded = json.dumps(lessons, ensure_ascii=False)
+            if not lessons:
+                if old:
+                    await save_history_snapshot(db, user_id, day_key, old[0])
+                    changed.append((day_key, old[0], lessons))
+                await db.execute(
+                    "DELETE FROM schedules WHERE user_id=? AND schedule_date=?",
+                    (user_id, day_key),
+                )
+                continue
+            if old and old[0] != encoded:
+                await save_history_snapshot(db, user_id, day_key, old[0])
+                changed.append((day_key, old[0], lessons))
+            await db.execute(
+                "INSERT INTO schedules(user_id,schedule_date,lessons_json,updated_at) VALUES(?,?,?,?) "
+                "ON CONFLICT(user_id,schedule_date) DO UPDATE SET lessons_json=excluded.lessons_json,updated_at=excluded.updated_at",
+                (user_id, day_key, encoded, now),
+            )
+        await db.execute("DELETE FROM pending_web_imports WHERE token=? AND user_id=?", (token, user_id))
+        await db.commit()
+    for day_key, old_json, lessons in changed:
+        await notify_schedule_change(user_id, day_key, old_json, lessons)
+    return {"days_saved": len(schedules), "lessons_saved": sum(len(x) for x in schedules.values())}
 
 
 _CALENDAR_RATE_WINDOW_SECONDS = 60.0
@@ -3090,6 +3252,7 @@ async def cleanup_old_data():
         await db.execute("DELETE FROM photo_archive WHERE expires_at < ?", (now,))
         await db.execute("DELETE FROM work_mode_sessions WHERE expires_at < ?", (now,))
         await db.execute("DELETE FROM pending_work_imports WHERE expires_at < ?", (now,))
+        await db.execute("DELETE FROM pending_web_imports WHERE expires_at < ?", (now,))
         await db.commit()
 
 
@@ -5920,6 +6083,19 @@ async def main():
     app.router.add_get("/health", health)
     app.router.add_get("/calendar.ics", calendar_feed)
     app.router.add_get("/calendar/{token}.ics", calendar_feed)
+    from web_app import register_web_routes
+    register_web_routes(
+        app,
+        bot_token=BOT_TOKEN,
+        client_id=os.environ.get("TELEGRAM_LOGIN_CLIENT_ID", "").strip(),
+        public_base_url=PUBLIC_BASE_URL,
+        get_feed_token=get_feed_token,
+        build_calendar_url=build_calendar_url,
+        get_user_schedules=get_user_schedules,
+        preview_schedule_import=preview_web_schedule_import,
+        preview_schedule_edit=preview_web_schedule_edit,
+        confirm_schedule_import=confirm_web_schedule_import,
+    )
     # Calendar URLs contain bearer secrets; never write request paths to access logs.
     runner = web.AppRunner(app, access_log=None)
     await runner.setup()
