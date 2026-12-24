@@ -25,7 +25,7 @@ SOURCE = ROOT / "main.py"
 def load_pure_functions():
     source = SOURCE.read_text(encoding="utf-8")
     tree = ast.parse(source, filename=str(SOURCE))
-    wanted = {"parse_week_schedule", "expand_weekday_template", "normalize_ai_schedule_text_result", "schedule_text_has_explicit_date", "ics_escape", "fold_ics_line", "create_ics", "_sqlite_snapshot_metrics", "device_calendar_instructions", "schedule_validation_errors"}
+    wanted = {"parse_week_schedule", "expand_weekday_template", "normalize_ai_schedule_text_result", "schedule_text_has_explicit_date", "looks_like_ai_schedule_text", "ics_escape", "fold_ics_line", "create_ics", "_sqlite_snapshot_metrics", "device_calendar_instructions", "schedule_validation_errors"}
     nodes = [
         node for node in tree.body
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
@@ -57,6 +57,7 @@ parse_week_schedule = FUNCTIONS["parse_week_schedule"]
 expand_weekday_template = FUNCTIONS["expand_weekday_template"]
 normalize_ai_schedule_text_result = FUNCTIONS["normalize_ai_schedule_text_result"]
 schedule_text_has_explicit_date = FUNCTIONS["schedule_text_has_explicit_date"]
+looks_like_ai_schedule_text = FUNCTIONS["looks_like_ai_schedule_text"]
 ics_escape = FUNCTIONS["ics_escape"]
 fold_ics_line = FUNCTIONS["fold_ics_line"]
 create_ics = FUNCTIONS["create_ics"]
@@ -68,6 +69,22 @@ schedule_validation_errors = FUNCTIONS["schedule_validation_errors"]
 
 
 class AiTextScheduleNormalizationTests(unittest.TestCase):
+
+
+    def test_ai_route_detects_inline_weekday_abbreviations(self):
+        self.assertTrue(looks_like_ai_schedule_text(
+            "Пн: 08:00 математика; Вт: 09:00 история"
+        ))
+
+    def test_ai_route_detects_dated_multiday_text_without_day_headers(self):
+        self.assertTrue(looks_like_ai_schedule_text(
+            "28.12–31.12\\n08:00 математика\\n09:00 русский"
+        ))
+
+    def test_ai_route_ignores_ordinary_chat(self):
+        self.assertFalse(looks_like_ai_schedule_text(
+            "Привет! Как дела? Сегодня хорошая погода."
+        ))
 
     def test_explicit_date_detector_covers_numeric_and_russian_month_formats(self):
         examples = [
