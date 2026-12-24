@@ -2,6 +2,7 @@ import asyncio
 import html
 from city_catalog import CITY_CATALOG
 from work_schedule import validate_work_schedule, build_work_ics_events
+from reminders import due_reminders
 import difflib
 import unicodedata
 from contextlib import asynccontextmanager
@@ -798,6 +799,20 @@ async def init_db():
             await db.execute("ALTER TABLE user_settings ADD COLUMN timezone_updated_at TEXT")
         if "pending_timezone_name" not in column_names:
             await db.execute("ALTER TABLE user_settings ADD COLUMN pending_timezone_name TEXT")
+        if "reminders_enabled" not in column_names:
+            await db.execute("ALTER TABLE user_settings ADD COLUMN reminders_enabled INTEGER NOT NULL DEFAULT 0")
+        if "reminder_minutes" not in column_names:
+            await db.execute("ALTER TABLE user_settings ADD COLUMN reminder_minutes INTEGER NOT NULL DEFAULT 10")
+        await db.execute("""
+            CREATE TABLE IF NOT EXISTS reminder_deliveries (
+                user_id INTEGER NOT NULL,
+                schedule_date TEXT NOT NULL,
+                lesson_start TEXT NOT NULL,
+                sent_at TEXT NOT NULL,
+                PRIMARY KEY (user_id, schedule_date, lesson_start)
+            )
+        """)
+        await db.execute("CREATE INDEX IF NOT EXISTS idx_reminder_deliveries_sent_at ON reminder_deliveries(sent_at)")
         await db.execute("""
             CREATE TABLE IF NOT EXISTS support_sessions (
                 user_id INTEGER PRIMARY KEY,
@@ -1693,6 +1708,108 @@ async def get_user_timezone(user_id: int):
     except (TypeError, ValueError, KeyError):
         return None
     return row[0]
+
+
+def reminders_keyboard(enabled: bool, minutes: int):
+    options = [5, 10, 15, 30]
+    rows = [[InlineKeyboardButton(
+        text=("🔕 Выключить напоминания" if enabled else "🔔 Включить напоминания"),
+        callback_data="reminders:toggle",
+    )]]
+    rows.append([
+        InlineKeyboardButton(
+            text=(f"✓ {value} мин" if value == minutes else f"{value} мин"),
+            callback_data=f"reminders:minutes:{value}",
+        )
+        for value in options
+    ])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+async def reminder_settings_text(user_id: int):
+    async with database_connection() as db:
+        cursor = await db.execute(
+            "SELECT reminders_enabled, reminder_minutes, timezone_name "
+            "FROM user_settings WHERE user_id = ?", (user_id,)
+        )
+        row = await cursor.fetchone()
+    enabled = bool(row[0]) if row else False
+    minutes = int(row[1]) if row else 10
+    timezone_name = row[2] if row else None
+    state = "включены" if enabled else "выключены"
+    timezone_label = timezone_name or "не указан"
+    return (
+        "⏰ <b>Напоминания об уроках</b>\n\n"
+        f"Статус: <b>{state}</b>\n"
+        f"За сколько минут: <b>{minutes}</b>\n"
+        f"Часовой пояс: <b>{html.escape(timezone_label)}</b>\n\n"
+        "Напоминание приходит в личный чат перед началом каждого урока. "
+        "Чтобы включить функцию, сначала укажи часовой пояс командой "
+        "<code>/timezone Europe/Moscow</code>."
+    ), enabled, minutes, timezone_name
+
+
+async def lesson_reminder_worker():
+    """Send opt-in lesson reminders using each user's configured local timezone."""
+    while True:
+        try:
+            async with database_connection() as db:
+                cursor = await db.execute(
+                    "SELECT user_id, reminder_minutes, timezone_name FROM user_settings "
+                    "WHERE reminders_enabled = 1 AND timezone_name IS NOT NULL"
+                )
+                users = await cursor.fetchall()
+            for user_id, reminder_minutes, timezone_name in users:
+                claimed = []
+                try:
+                    local_now = datetime.now(ZoneInfo(timezone_name))
+                    day_key = local_now.date().isoformat()
+                    async with database_connection() as db:
+                        cursor = await db.execute(
+                            "SELECT lessons_json FROM schedules WHERE user_id = ? AND schedule_date = ?",
+                            (user_id, day_key),
+                        )
+                        row = await cursor.fetchone()
+                    if not row:
+                        continue
+                    lessons = json.loads(row[0])
+                    due = due_reminders(day_key, lessons, local_now, int(reminder_minutes))
+                    if not due:
+                        continue
+                    async with database_connection() as db:
+                        await db.execute("BEGIN IMMEDIATE")
+                        for lesson in due:
+                            cursor = await db.execute(
+                                "INSERT OR IGNORE INTO reminder_deliveries "
+                                "(user_id, schedule_date, lesson_start, sent_at) VALUES (?, ?, ?, ?)",
+                                (user_id, day_key, lesson["start"], datetime.now(timezone.utc).isoformat()),
+                            )
+                            if cursor.rowcount:
+                                claimed.append(lesson)
+                        await db.commit()
+                    if claimed:
+                        lines = [
+                            "⏰ <b>Скоро урок!</b>",
+                            f"Начало через {int(reminder_minutes)} мин:",
+                        ]
+                        for lesson in claimed:
+                            subject = html.escape(str(lesson.get("subject", "Урок")))
+                            end = html.escape(str(lesson.get("end", "")))
+                            lines.append(f"• <b>{html.escape(lesson['start'])}–{end}</b> {subject}")
+                        await bot.send_message(user_id, "\n".join(lines), parse_mode=ParseMode.HTML)
+                except Exception:
+                    if claimed:
+                        async with database_connection() as db:
+                            for lesson in claimed:
+                                await db.execute(
+                                    "DELETE FROM reminder_deliveries WHERE user_id = ? AND schedule_date = ? AND lesson_start = ?",
+                                    (user_id, day_key, lesson["start"]),
+                                )
+                            await db.commit()
+                    logger.exception("Lesson reminder failed for user %s", user_id)
+        except Exception:
+            logger.exception("Lesson reminder worker iteration failed")
+        await asyncio.sleep(30)
 
 
 async def save_user_timezone(user_id: int, timezone_name: str):
@@ -3699,6 +3816,7 @@ async def cleanup_old_data():
     now = datetime.now(timezone.utc).isoformat()
     async with database_connection() as db:
         await db.execute("DELETE FROM schedule_history WHERE created_at < ?", (cutoff,))
+        await db.execute("DELETE FROM reminder_deliveries WHERE sent_at < ?", (cutoff,))
         await db.execute("DELETE FROM admin_audit_log WHERE created_at < ?", (cutoff,))
         await db.execute("DELETE FROM photo_usage WHERE created_at < ?", (cutoff,))
         await db.execute("DELETE FROM photo_clarifications WHERE expires_at < ?", (now,))
@@ -6128,6 +6246,68 @@ async def cmd_support_reply(message: types.Message):
         await message.answer("Не удалось отправить ответ этому пользователю.")
 
 
+@dp.message(Command("reminders"))
+async def cmd_reminders(message: types.Message):
+    body, enabled, minutes, _ = await reminder_settings_text(message.from_user.id)
+    await message.answer(
+        body,
+        parse_mode=ParseMode.HTML,
+        reply_markup=reminders_keyboard(enabled, minutes),
+    )
+
+
+@dp.callback_query(F.data == "reminders:toggle")
+async def toggle_lesson_reminders(callback: CallbackQuery):
+    async with database_connection() as db:
+        cursor = await db.execute(
+            "SELECT reminders_enabled, timezone_name FROM user_settings WHERE user_id = ?",
+            (callback.from_user.id,),
+        )
+        row = await cursor.fetchone()
+        enabled = not (bool(row[0]) if row else False)
+        timezone_name = row[1] if row else None
+        if enabled and not timezone_name:
+            await callback.answer(
+                "Сначала укажи часовой пояс командой /timezone Europe/Moscow.",
+                show_alert=True,
+            )
+            return
+        await db.execute(
+            "INSERT INTO user_settings (user_id, reminders_enabled, reminder_minutes) "
+            "VALUES (?, ?, 10) ON CONFLICT(user_id) DO UPDATE SET reminders_enabled=excluded.reminders_enabled",
+            (callback.from_user.id, int(enabled)),
+        )
+        await db.commit()
+    body, enabled, minutes, _ = await reminder_settings_text(callback.from_user.id)
+    await callback.answer("Настройки сохранены.")
+    await callback.message.edit_text(
+        body, parse_mode=ParseMode.HTML,
+        reply_markup=reminders_keyboard(enabled, minutes),
+    )
+
+
+@dp.callback_query(F.data.startswith("reminders:minutes:"))
+async def set_lesson_reminder_minutes(callback: CallbackQuery):
+    raw = callback.data.rsplit(":", 1)[-1]
+    if not raw.isdigit() or int(raw) not in {5, 10, 15, 30}:
+        await callback.answer("Недопустимый интервал.", show_alert=True)
+        return
+    minutes = int(raw)
+    async with database_connection() as db:
+        await db.execute(
+            "INSERT INTO user_settings (user_id, reminder_minutes) VALUES (?, ?) "
+            "ON CONFLICT(user_id) DO UPDATE SET reminder_minutes=excluded.reminder_minutes",
+            (callback.from_user.id, minutes),
+        )
+        await db.commit()
+    body, enabled, minutes, _ = await reminder_settings_text(callback.from_user.id)
+    await callback.answer("Интервал сохранён.")
+    await callback.message.edit_text(
+        body, parse_mode=ParseMode.HTML,
+        reply_markup=reminders_keyboard(enabled, minutes),
+    )
+
+
 @dp.message(Command("settings"))
 async def cmd_settings(message: types.Message):
     async with database_connection() as db:
@@ -6539,6 +6719,7 @@ USER_BOT_COMMANDS = [
     BotCommand(command="edit", description="Изменить расписание"),
     BotCommand(command="queue", description="Статус обработки фото"),
     BotCommand(command="settings", description="Настройки уведомлений"),
+    BotCommand(command="reminders", description="Напоминания об уроках"),
     BotCommand(command="timezone", description="Часовой пояс"),
     BotCommand(command="subscribe", description="Ссылка на календарь"),
     BotCommand(command="device", description="Выбрать устройство"),
@@ -6646,6 +6827,7 @@ async def main():
     backup_worker = asyncio.create_task(database_backup_worker(), name="database-backup-worker")
     cleanup_task = asyncio.create_task(cleanup_worker(), name="data-retention-cleanup-worker")
     health_task = asyncio.create_task(health_monitor_worker(), name="health-monitor-worker")
+    reminder_task = asyncio.create_task(lesson_reminder_worker(), name="lesson-reminder-worker")
     try:
         await telegram_polling_task
     finally:
@@ -6653,9 +6835,10 @@ async def main():
         backup_worker.cancel()
         cleanup_task.cancel()
         health_task.cancel()
+        reminder_task.cancel()
         for worker in photo_workers:
             worker.cancel()
-        await asyncio.gather(backup_worker, cleanup_task, health_task, *photo_workers, return_exceptions=True)
+        await asyncio.gather(backup_worker, cleanup_task, health_task, reminder_task, *photo_workers, return_exceptions=True)
         await runner.cleanup()
         await bot.session.close()
 
