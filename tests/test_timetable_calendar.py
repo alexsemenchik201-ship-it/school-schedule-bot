@@ -620,7 +620,7 @@ class AdminAccessControlTests(unittest.TestCase):
             node for node in tree.body
             if isinstance(node, ast.AsyncFunctionDef) and node.name == "health_monitor_worker"
         )
-        self.assertIn("status = await get_health_status()", ast.get_source_segment(source, monitor))
+        self.assertIn("status = await get_health_status(check_telegram=False)", ast.get_source_segment(source, monitor))
         for secret_name in ("BOT_TOKEN", "GROQ_API_KEY", "BACKUP_S3_SECRET_KEY"):
             self.assertNotIn(secret_name, health_source)
 
