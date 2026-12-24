@@ -951,6 +951,9 @@ async def get_feed_token(user_id: int) -> str:
 
 
 async def save_schedule(user_id: int, schedule_date: date, lessons: list):
+    problems = schedule_validation_errors(lessons)
+    if problems:
+        raise ValueError("Расписание содержит ошибки: " + " ".join(problems))
     await get_feed_token(user_id)
     async with database_connection() as db:
         await db.execute(
@@ -4822,6 +4825,12 @@ async def confirm_period_import(callback: CallbackQuery):
             await callback.answer("Черновик истёк. Отправь фото ещё раз.", show_alert=True)
             return
         schedules = json.loads(row[0])
+        for key, lessons in schedules.items():
+            problems = schedule_validation_errors(lessons)
+            if problems:
+                await db.rollback()
+                await callback.answer(f"Ошибка в расписании на {key}: " + " ".join(problems[:2]), show_alert=True)
+                return
         now = datetime.now(timezone.utc).isoformat()
         changed = []
         for key, lessons in schedules.items():
@@ -5462,7 +5471,6 @@ async def handle_edit_text(message: types.Message) -> bool:
             await db.commit()
             return True
         lessons = json.loads(row[0])
-        await save_history_snapshot(db, user_id, day_key, row[0])
         item = {"subject": subject, "start": start_t.strftime("%H:%M"), "end": end_t.strftime("%H:%M"), "teacher": teacher[:100], "room": room[:40]}
         if action == "add":
             lessons.append(item)
@@ -5474,6 +5482,11 @@ async def handle_edit_text(message: types.Message) -> bool:
             await db.commit()
             return True
         lessons.sort(key=lambda x: x.get("start", "00:00"))
+        problems = schedule_validation_errors(lessons)
+        if problems:
+            await message.answer("⚠️ Не могу сохранить изменения. " + html.escape(" ".join(problems)))
+            return True
+        await save_history_snapshot(db, user_id, day_key, row[0])
         await db.execute("UPDATE schedules SET lessons_json = ?, updated_at = ? WHERE user_id = ? AND schedule_date = ?", (json.dumps(lessons, ensure_ascii=False), datetime.now(timezone.utc).isoformat(), user_id, day_key))
         await db.execute("DELETE FROM edit_sessions WHERE user_id = ?", (user_id,))
         await db.commit()
@@ -5647,6 +5660,11 @@ async def restore_history_callback(callback: CallbackQuery):
             await callback.answer("Версия не найдена.", show_alert=True)
             return
         day_key, old_json = old
+        restored_lessons = json.loads(old_json)
+        problems = schedule_validation_errors(restored_lessons)
+        if problems:
+            await callback.answer("Эту версию нельзя восстановить: " + " ".join(problems[:2]), show_alert=True)
+            return
         cursor = await db.execute("SELECT lessons_json FROM schedules WHERE user_id = ? AND schedule_date = ?", (callback.from_user.id, day_key))
         current = await cursor.fetchone()
         if current:
