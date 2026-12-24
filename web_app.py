@@ -1,19 +1,26 @@
-"""Secure Telegram-authenticated web interface for school schedules."""
+"""Telegram OIDC-authenticated web interface for school schedules."""
+import asyncio
 import base64
 import hashlib
 import hmac
+import html
 import json
 import re
 import time
+import aiohttp
 from datetime import date, timedelta
 from pathlib import Path
 from urllib.parse import urlparse
 from aiohttp import web
 
 SESSION_COOKIE = "school_web_session"
+NONCE_COOKIE = "telegram_login_nonce"
 SESSION_TTL_SECONDS = 7 * 24 * 60 * 60
 LOGIN_MAX_AGE_SECONDS = 10 * 60
 MAX_JSON_BODY_BYTES = 4096
+JWKS_URL = "https://oauth.telegram.org/.well-known/jwks.json"
+_jwks_cache = None
+_jwks_expires_at = 0
 
 
 def _b64e(value):
@@ -63,29 +70,77 @@ def verify_session_token(token, bot_token, now=None):
         return None
 
 
-def verify_telegram_login(data, bot_token, now=None):
-    """Verify Telegram Login Widget HMAC and reject stale/replayed login payloads."""
-    if not isinstance(data, dict):
-        return None
-    supplied = data.get("hash")
-    if not isinstance(supplied, str) or not re.fullmatch(r"[a-fA-F0-9]{64}", supplied):
+def verify_telegram_id_token(token, client_id, nonce, jwks, now=None):
+    """Verify Telegram OIDC ID token signature, audience, issuer, time and nonce."""
+    if not isinstance(token, str) or len(token) > 8192 or token.count(".") != 2:
         return None
     try:
-        user_id = int(data["id"])
-        auth_date = int(data["auth_date"])
-        if user_id <= 0 or str(user_id) != str(data["id"]):
+        encoded_header, encoded_payload, encoded_signature = token.split(".")
+        header = json.loads(_b64d(encoded_header).decode("utf-8"))
+        claims = json.loads(_b64d(encoded_payload).decode("utf-8"))
+        if header.get("alg") != "RS256" or not header.get("kid") or header.get("crit"):
             return None
-    except (KeyError, TypeError, ValueError):
+        key = next((item for item in jwks.get("keys", [])
+                    if item.get("kid") == header["kid"] and item.get("kty") == "RSA"
+                    and item.get("use", "sig") == "sig"), None)
+        if not key:
+            return None
+        modulus = int.from_bytes(_b64d(key["n"]), "big")
+        exponent = int.from_bytes(_b64d(key["e"]), "big")
+        signature = _b64d(encoded_signature)
+        size = (modulus.bit_length() + 7) // 8
+        signature_number = int.from_bytes(signature, "big")
+        if len(signature) != size or signature_number >= modulus:
+            return None
+        signed = (encoded_header + "." + encoded_payload).encode("ascii")
+        digest_info = bytes.fromhex("3031300d060960864801650304020105000420") + hashlib.sha256(signed).digest()
+        padding_size = size - len(digest_info) - 3
+        if padding_size < 8:
+            return None
+        expected_encoded = b"\x00\x01" + (b"\xff" * padding_size) + b"\x00" + digest_info
+        actual_encoded = pow(signature_number, exponent, modulus).to_bytes(size, "big")
+        if not hmac.compare_digest(actual_encoded, expected_encoded):
+            return None
+
+        current = int(time.time() if now is None else now)
+        audience = claims.get("aud")
+        audience_ok = audience == client_id or (
+            isinstance(audience, list) and client_id in audience
+        )
+        if (claims.get("iss") != "https://oauth.telegram.org" or not audience_ok
+                or (isinstance(audience, list) and len(audience) > 1 and claims.get("azp") != client_id)
+                or claims.get("nonce") != nonce):
+            return None
+        issued, expires = claims.get("iat"), claims.get("exp")
+        if (not isinstance(issued, int) or isinstance(issued, bool)
+                or not isinstance(expires, int) or isinstance(expires, bool)
+                or issued > current + 60 or current - issued > LOGIN_MAX_AGE_SECONDS
+                or expires <= current):
+            return None
+        raw_id = claims.get("id")
+        user_id = int(raw_id)
+        if user_id <= 0 or str(user_id) != str(raw_id) or not claims.get("sub"):
+            return None
+        return user_id
+    except (ValueError, TypeError, KeyError, UnicodeError, StopIteration, OverflowError):
         return None
-    current = int(time.time() if now is None else now)
-    if current - auth_date < -60 or current - auth_date > LOGIN_MAX_AGE_SECONDS:
-        return None
-    fields = {k: v for k, v in data.items()
-              if k != "hash" and isinstance(v, (str, int)) and not isinstance(v, bool)}
-    check = "\n".join(k + "=" + str(fields[k]) for k in sorted(fields))
-    secret = hashlib.sha256(bot_token.encode("utf-8")).digest()
-    expected = hmac.new(secret, check.encode("utf-8"), hashlib.sha256).hexdigest()
-    return user_id if hmac.compare_digest(expected, supplied.lower()) else None
+
+
+async def _get_jwks():
+    global _jwks_cache, _jwks_expires_at
+    now = time.monotonic()
+    if _jwks_cache and now < _jwks_expires_at:
+        return _jwks_cache
+    timeout = aiohttp.ClientTimeout(total=5)
+    async with aiohttp.ClientSession(timeout=timeout) as session:
+        async with session.get(JWKS_URL) as response:
+            response.raise_for_status()
+            data = await response.json()
+    if not isinstance(data, dict) or not isinstance(data.get("keys"), list):
+        raise RuntimeError("Telegram JWKS response is invalid")
+    _jwks_cache = data
+    _jwks_expires_at = now + 3600
+    return data
 
 
 def _valid_origin(request, public_base_url):
@@ -95,27 +150,35 @@ def _valid_origin(request, public_base_url):
                 and not actual.path and not actual.params and not actual.query and not actual.fragment)
 
 
-def register_web_routes(app, *, bot_token, bot_username, public_base_url,
+def register_web_routes(app, *, bot_token, client_id, public_base_url,
                         get_feed_token, build_calendar_url, get_user_schedules):
     web_dir = Path(__file__).resolve().parent / "web"
     secure_cookie = urlparse(public_base_url).scheme == "https"
+    client_id = str(client_id or "").strip()
+    if not re.fullmatch(r"\d{5,20}", client_id):
+        client_id = ""
 
     async def index(request):
+        nonce = _b64e(__import__("secrets").token_bytes(32))
         page = (web_dir / "index.html").read_text(encoding="utf-8")
-        page = page.replace("__BOT_USERNAME__", bot_username)
+        page = page.replace("__TELEGRAM_CLIENT_ID__", html.escape(client_id, quote=True))
+        page = page.replace("__TELEGRAM_NONCE__", html.escape(nonce, quote=True))
         response = web.Response(text=page, content_type="text/html", charset="utf-8")
         response.headers.update({
-            "Cache-Control": "no-cache",
+            "Cache-Control": "no-store",
             "X-Content-Type-Options": "nosniff",
             "X-Frame-Options": "DENY",
             "Referrer-Policy": "strict-origin-when-cross-origin",
             "Content-Security-Policy": (
-                "default-src 'self'; script-src 'self' https://telegram.org; "
-                "style-src 'self'; img-src 'self' https: data:; connect-src 'self'; "
+                "default-src 'self'; script-src 'self' https://oauth.telegram.org; "
+                "style-src 'self'; img-src 'self' https: data:; "
+                "connect-src 'self' https://oauth.telegram.org; "
                 "frame-src https://oauth.telegram.org; base-uri 'self'; "
                 "form-action 'self'; frame-ancestors 'none'"
             ),
         })
+        response.set_cookie(NONCE_COOKIE, nonce, max_age=600, httponly=True,
+                            secure=secure_cookie, samesite="Lax", path="/")
         return response
 
     async def telegram_auth(request):
@@ -130,14 +193,26 @@ def register_web_routes(app, *, bot_token, bot_username, public_base_url,
             data = json.loads(raw.decode("utf-8"))
         except (ValueError, UnicodeError):
             raise web.HTTPBadRequest(text="Invalid login data")
-        user_id = verify_telegram_login(data, bot_token)
+        if not client_id:
+            raise web.HTTPServiceUnavailable(text="Telegram Login is not configured")
+        nonce = request.cookies.get(NONCE_COOKIE, "")
+        id_token = data.get("id_token") if isinstance(data, dict) else None
+        if not nonce or not isinstance(id_token, str):
+            raise web.HTTPUnauthorized(text="Login session expired")
+        try:
+            jwks = await _get_jwks()
+        except (aiohttp.ClientError, asyncio.TimeoutError, RuntimeError):
+            raise web.HTTPServiceUnavailable(text="Telegram authentication is temporarily unavailable")
+        user_id = verify_telegram_id_token(id_token, client_id, nonce, jwks)
         if user_id is None:
-            raise web.HTTPUnauthorized(text="Telegram login could not be verified")
+            raise web.HTTPUnauthorized(text="Telegram identity could not be verified")
         await get_feed_token(user_id)
         response = web.json_response({"ok": True})
         response.set_cookie(SESSION_COOKIE, create_session_token(user_id, bot_token),
                             max_age=SESSION_TTL_SECONDS, httponly=True,
                             secure=secure_cookie, samesite="Lax", path="/")
+        response.del_cookie(NONCE_COOKIE, path="/", secure=secure_cookie,
+                            httponly=True, samesite="Lax")
         response.headers["Cache-Control"] = "no-store"
         return response
 
