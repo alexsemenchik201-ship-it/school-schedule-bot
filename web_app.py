@@ -22,6 +22,23 @@ MAX_JSON_BODY_BYTES = 4096
 JWKS_URL = "https://oauth.telegram.org/.well-known/jwks.json"
 _jwks_cache = None
 _jwks_expires_at = 0
+_NONCE_TTL_SECONDS = 600
+_USED_NONCES_MAX = 10000
+_used_nonces = {}
+
+
+def _consume_login_nonce(nonce, now=None):
+    """Accept each issued nonce once, with bounded in-process replay tracking."""
+    if not isinstance(nonce, str) or not nonce or len(nonce) > 128:
+        return False
+    current = time.monotonic() if now is None else now
+    expired = [value for value, expires in _used_nonces.items() if expires <= current]
+    for value in expired:
+        _used_nonces.pop(value, None)
+    if nonce in _used_nonces or len(_used_nonces) >= _USED_NONCES_MAX:
+        return False
+    _used_nonces[nonce] = current + _NONCE_TTL_SECONDS
+    return True
 
 
 def _b64e(value):
@@ -209,6 +226,8 @@ def register_web_routes(app, *, bot_token, client_id, public_base_url,
         user_id = verify_telegram_id_token(id_token, client_id, nonce, jwks)
         if user_id is None:
             raise web.HTTPUnauthorized(text="Telegram identity could not be verified")
+        if not _consume_login_nonce(nonce):
+            raise web.HTTPUnauthorized(text="Login session expired. Refresh the page and try again.")
         await get_feed_token(user_id)
         response = web.json_response({"ok": True})
         response.set_cookie(SESSION_COOKIE, create_session_token(user_id, bot_token),
