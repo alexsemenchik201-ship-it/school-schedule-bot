@@ -3461,8 +3461,8 @@ async def parse_schedule_text_with_ai(text_value: str, reference_date: date):
             if isinstance(option, dict) and str(option.get("label", "")).strip()
         ] if isinstance(options, list) else []
         if labels:
-            question += "\\nВарианты: " + "; ".join(labels)
-        question += "\\nУкажи нужный вариант в подписи и отправь расписание ещё раз."
+            question += "\nВарианты: " + "; ".join(labels)
+        question += "\nУкажи нужный вариант в подписи и отправь расписание ещё раз."
         raise ValueError(question[:500])
     if schedule_text_has_explicit_date(text_value):
         raw_days = data.get("days", [])
