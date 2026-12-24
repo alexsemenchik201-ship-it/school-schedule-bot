@@ -6498,7 +6498,7 @@ async def delete_data_confirm(callback: CallbackQuery):
                 (owner_id, int(ADMIN_USER_ID) if ADMIN_USER_ID.isdigit() else -1),
             )
             admin_access_removed = admin_cursor.rowcount > 0
-            for table in ("work_shifts", "work_mode_sessions", "pending_work_imports", "schedules", "pending_schedules", "photo_usage", "photo_clarifications", "photo_queue", "schedule_history", "edit_sessions", "free_photo_retries", "user_settings", "user_cities", "support_sessions", "photo_archive", "photo_field_clarifications", "timetable_period_clarifications", "pending_period_imports", "calendar_link_rotations", "users", "onboarding"):
+            for table in ("work_shifts", "work_mode_sessions", "pending_work_imports", "schedules", "pending_schedules", "photo_usage", "photo_clarifications", "photo_queue", "schedule_history", "reminder_deliveries", "edit_sessions", "free_photo_retries", "user_settings", "user_cities", "support_sessions", "photo_archive", "photo_field_clarifications", "timetable_period_clarifications", "pending_period_imports", "calendar_link_rotations", "users", "onboarding"):
                 await db.execute(f"DELETE FROM {table} WHERE user_id = ?", (owner_id,))
             await db.commit()
 
