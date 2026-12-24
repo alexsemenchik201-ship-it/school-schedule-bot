@@ -5,7 +5,7 @@ function iso(d){return d.getFullYear()+"-"+String(d.getMonth()+1).padStart(2,"0"
 function monday(d){var x=new Date(d.getFullYear(),d.getMonth(),d.getDate());x.setDate(x.getDate()-((x.getDay()+6)%7));return x}
 function esc(v){return String(v==null?"":v).replace(/[&<>"']/g,function(c){return {"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]})}
 function toastMsg(s){toast.textContent=s;toast.classList.add("show");setTimeout(function(){toast.classList.remove("show")},2400)}
-async function api(url,opts){var r=await fetch(url,Object.assign({credentials:"same-origin"},opts||{}));if(r.status===401){if(!dashboard.hidden){window.location.reload()}else{welcome.hidden=false;dashboard.hidden=true}throw Error("Нужно войти снова")}if(!r.ok)throw Error("Не удалось выполнить запрос");return r.json()}
+async function api(url,opts){var r=await fetch(url,Object.assign({credentials:"same-origin"},opts||{}));if(r.status===401){if(!dashboard.hidden){window.location.reload()}else{welcome.hidden=false;dashboard.hidden=true}throw Error("Нужно войти снова")}if(!r.ok){var message=await r.text();throw Error(message||"Не удалось выполнить запрос")}return r.json()}
 function showLogin(){welcome.hidden=false;dashboard.hidden=true}
 function showDashboard(){welcome.hidden=true;dashboard.hidden=false;document.getElementById("date-label").textContent=new Intl.DateTimeFormat("ru-RU",{weekday:"long",day:"numeric",month:"long"}).format(new Date());load()}
 function lesson(x){var meta=[x.teacher,x.room?"каб. "+x.room:""].filter(Boolean).join(" · ");return '<div class="lesson"><div class="time">'+esc(x.start)+'–'+esc(x.end)+'</div><div><div class="subject">'+esc(x.subject||"Урок")+'</div>'+(meta?'<div class="meta">'+esc(meta)+'</div>':"")+'</div></div>'}
