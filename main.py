@@ -5916,10 +5916,20 @@ async def main():
         logger.exception("Could not register Telegram slash-command menu")
     await cleanup_old_data()
     await restore_photo_queue()
-    app = web.Application()
+    app = web.Application(client_max_size=4096)
     app.router.add_get("/health", health)
     app.router.add_get("/calendar.ics", calendar_feed)
     app.router.add_get("/calendar/{token}.ics", calendar_feed)
+    from web_app import register_web_routes
+    register_web_routes(
+        app,
+        bot_token=BOT_TOKEN,
+        bot_username=os.environ.get("TELEGRAM_BOT_USERNAME", "Helping_rasp_bot").lstrip("@"),
+        public_base_url=PUBLIC_BASE_URL,
+        get_feed_token=get_feed_token,
+        build_calendar_url=build_calendar_url,
+        get_user_schedules=get_user_schedules,
+    )
     # Calendar URLs contain bearer secrets; never write request paths to access logs.
     runner = web.AppRunner(app, access_log=None)
     await runner.setup()
