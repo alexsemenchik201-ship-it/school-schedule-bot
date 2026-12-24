@@ -153,7 +153,8 @@ def _valid_origin(request, public_base_url):
 
 def register_web_routes(app, *, bot_token, client_id, public_base_url,
                         get_feed_token, build_calendar_url, get_user_schedules,
-                        preview_schedule_import, confirm_schedule_import):
+                        preview_schedule_import, preview_schedule_edit,
+                        confirm_schedule_import):
     web_dir = Path(__file__).resolve().parent / "web"
     secure_cookie = urlparse(public_base_url).scheme == "https"
     client_id = str(client_id or "").strip()
@@ -294,6 +295,33 @@ def register_web_routes(app, *, bot_token, client_id, public_base_url,
         response.headers["Cache-Control"] = "no-store"
         return response
 
+
+    async def edit_preview(request):
+        user_id = current_user(request)
+        if user_id is None:
+            raise web.HTTPUnauthorized(text="Login required")
+        if not _valid_origin(request, public_base_url):
+            raise web.HTTPForbidden(text="Invalid request origin")
+        if request.content_type != "application/json":
+            raise web.HTTPBadRequest(text="JSON required")
+        raw = await request.read()
+        if len(raw) > 16 * 1024:
+            raise web.HTTPRequestEntityTooLarge(max_size=16 * 1024, actual_size=len(raw))
+        try:
+            data = json.loads(raw.decode("utf-8"))
+        except (ValueError, UnicodeError):
+            raise web.HTTPBadRequest(text="Invalid edit data")
+        if not isinstance(data, dict):
+            raise web.HTTPBadRequest(text="Edit data is required")
+        day_key, lessons = data.get("date"), data.get("lessons")
+        try:
+            result = await preview_schedule_edit(user_id, day_key, lessons)
+        except ValueError as exc:
+            raise web.HTTPBadRequest(text=str(exc))
+        response = web.json_response(result)
+        response.headers["Cache-Control"] = "no-store"
+        return response
+
     async def import_confirm(request):
         user_id = current_user(request)
         if user_id is None:
@@ -336,4 +364,5 @@ def register_web_routes(app, *, bot_token, client_id, public_base_url,
     app.router.add_get("/api/schedule", schedule)
     app.router.add_get("/api/calendar", calendar)
     app.router.add_post("/api/import/preview", import_preview)
+    app.router.add_post("/api/edit/preview", edit_preview)
     app.router.add_post("/api/import/confirm", import_confirm)
