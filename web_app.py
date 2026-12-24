@@ -6,6 +6,7 @@ import hmac
 import html
 import json
 import re
+import secrets
 import time
 import aiohttp
 from datetime import date, timedelta
@@ -159,7 +160,7 @@ def register_web_routes(app, *, bot_token, client_id, public_base_url,
         client_id = ""
 
     async def index(request):
-        nonce = _b64e(__import__("secrets").token_bytes(32))
+        nonce = secrets.token_urlsafe(32)
         page = (web_dir / "index.html").read_text(encoding="utf-8")
         page = page.replace("__TELEGRAM_CLIENT_ID__", html.escape(client_id, quote=True))
         page = page.replace("__TELEGRAM_NONCE__", html.escape(nonce, quote=True))
