@@ -900,7 +900,9 @@ class StandaloneDateRangeTests(unittest.TestCase):
         self.assertEqual([len(parsed[key]) for key in parsed], [2, 1, 1])
 
     def test_standalone_range_with_year_and_en_dash(self):
-        source = "28.12–31.12.2026\\nПонедельник\\n08:00 Математика"
+        source = """28.12–31.12.2026
+Понедельник
+08:00 Математика"""
         week_start, parsed = parse_week_schedule(source, reference_date=date(2026, 12, 24))
         self.assertEqual(week_start, date(2026, 12, 28))
         self.assertEqual(list(parsed), [date(2026, 12, 28)])
@@ -930,6 +932,8 @@ class StandaloneDateRangeTests(unittest.TestCase):
         self.assertIn(date(2026, 12, 28), parsed)
 
     def test_invalid_range_does_not_silently_fall_back_to_current_week(self):
-        source = "31.02-04.03.2027\\nПонедельник\\n08:00 Математика"
+        source = """31.02-04.03.2027
+Понедельник
+08:00 Математика"""
         week_start, parsed = parse_week_schedule(source, reference_date=date(2026, 12, 24))
         self.assertNotEqual(week_start, date(2026, 12, 21))
