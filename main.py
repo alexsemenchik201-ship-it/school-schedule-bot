@@ -279,22 +279,84 @@ def parse_week_schedule(text: str, reference_date: date | None = None):
     """Parse dated or weekday-only timetable text; date-less weeks anchor to the current local week."""
     if reference_date is None:
         reference_date = date.today()
-    # Accept standalone date ranges as well as the legacy "Неделя:" header.
-    range_match = re.search(
-        r"(?im)^\s*(?:неделя\s*:?\s*)?(?:с\s*)?(\d{1,2})[./](\d{1,2})"
-        r"\s*(?:по|[—–-])\s*(\d{1,2})[./](\d{1,2})(?:[./](\d{2,4}))?\s*$",
+    # Normalize explicit date ranges before the legacy week-header parser.
+    # The year on the right-hand date is the end year (important for Dec/Jan ranges).
+    numeric_range = re.search(
+        r"(?im)^\s*(?:неделя\s*:?\s*|с\s*)?"
+        r"(\d{1,2})[./](\d{1,2})(?:[./](\d{2,4}))?"
+        r"\s*(?:по|[—–-])\s*"
+        r"(\d{1,2})[./](\d{1,2})(?:[./](\d{2,4}))?\s*$",
         text,
     )
-    if range_match:
-        start_day, start_month, end_day, end_month = map(int, range_match.groups()[:4])
-        year_text = range_match.group(5)
-        years = (int(year_text) + (2000 if len(year_text) == 2 else 0),) if year_text else range(reference_date.year - 1, reference_date.year + 2)
+    month_names = {
+        "января": 1, "янв": 1, "янв.": 1,
+        "февраля": 2, "фев": 2, "фев.": 2,
+        "марта": 3, "мар": 3, "мар.": 3,
+        "апреля": 4, "апр": 4, "апр.": 4,
+        "мая": 5,
+        "июня": 6, "июн": 6, "июн.": 6,
+        "июля": 7, "июл": 7, "июл.": 7,
+        "августа": 8, "авг": 8, "авг.": 8,
+        "сентября": 9, "сен": 9, "сен.": 9, "сент": 9, "сент.": 9,
+        "октября": 10, "окт": 10, "окт.": 10,
+        "ноября": 11, "ноя": 11, "ноя.": 11,
+        "декабря": 12, "дек": 12, "дек.": 12,
+    }
+    month_pattern = r"(января|янв\\.?|февраля|фев\\.?|марта|мар\\.?|апреля|апр\\.?|мая|июня|июн\\.?|июля|июл\\.?|августа|авг\\.?|сентября|сент\\.?|сен\\.?|октября|окт\\.?|ноября|ноя\\.?|декабря|дек\\.?)"
+    named_range = None if numeric_range else re.search(
+        rf"(?im)^\s*(?:неделя\s*:?\s*|с\s*)?"
+        rf"(\d{{1,2}})\s+{month_pattern}\s*(?:по|[—–-])\s*"
+        rf"(\d{{1,2}})\s+{month_pattern}(?:\s+(\d{{2,4}}))?\s*$",
+        text,
+    )
+    short_named_range = None if numeric_range or named_range else re.search(
+        rf"(?im)^\s*(?:неделя\s*:?\s*|с\s*)?"
+        rf"(\d{{1,2}})\s*(?:по|[—–-])\s*(\d{{1,2}})\s+{month_pattern}"
+        rf"(?:\s+(\d{{2,4}}))?\s*$",
+        text,
+    )
+
+    def normalize_year(value):
+        year = int(value)
+        return year + 2000 if len(str(value)) == 2 else year
+
+    range_parts = None
+    if numeric_range:
+        sd, sm, sy, ed, em, ey = numeric_range.groups()
+        range_parts = (int(sd), int(sm), normalize_year(sy) if sy else None,
+                       int(ed), int(em), normalize_year(ey) if ey else None,
+                       numeric_range)
+    elif named_range:
+        sd, sm_name, ed, em_name, ey = named_range.groups()
+        range_parts = (int(sd), month_names[sm_name.lower()], None,
+                       int(ed), month_names[em_name.lower()],
+                       normalize_year(ey) if ey else None, named_range)
+    elif short_named_range:
+        sd, ed, em_name, ey = short_named_range.groups()
+        range_parts = (int(sd), month_names[em_name.lower()], None,
+                       int(ed), month_names[em_name.lower()],
+                       normalize_year(ey) if ey else None, short_named_range)
+
+    if range_parts:
+        start_day, start_month, start_year, end_day, end_month, end_year, range_match = range_parts
         candidates = []
-        for year in years:
-            end_year = year + (1 if (end_month, end_day) < (start_month, start_day) else 0)
+        if start_year is not None and end_year is not None:
+            year_pairs = [(start_year, end_year)]
+        elif end_year is not None:
+            inferred_start_year = end_year - (1 if (start_month, start_day) > (end_month, end_day) else 0)
+            year_pairs = [(inferred_start_year, end_year)]
+        elif start_year is not None:
+            inferred_end_year = start_year + (1 if (end_month, end_day) < (start_month, start_day) else 0)
+            year_pairs = [(start_year, inferred_end_year)]
+        else:
+            year_pairs = [
+                (year, year + (1 if (end_month, end_day) < (start_month, start_day) else 0))
+                for year in range(reference_date.year - 1, reference_date.year + 2)
+            ]
+        for first_year, last_year in year_pairs:
             try:
-                start_date = date(year, start_month, start_day)
-                end_date = date(end_year, end_month, end_day)
+                start_date = date(first_year, start_month, start_day)
+                end_date = date(last_year, end_month, end_day)
             except ValueError:
                 continue
             if 0 <= (end_date - start_date).days <= 6:
@@ -306,6 +368,11 @@ def parse_week_schedule(text: str, reference_date: date | None = None):
             f"Неделя: {start_date.day}.{start_date.month} — "
             f"{end_date.day}.{end_date.month}.{end_date.year}"
         ) + text[range_match.end():]
+    elif re.search(r"(?im)^\s*неделя\s*:?", text):
+        # An explicitly supplied but malformed week header must not silently
+        # fall back to the current week.
+        if not re.search(r"(?im)^\s*Неделя:\s*\d{1,2}\.\d{1,2}\s*[—–-]\s*\d{1,2}\.\d{1,2}\.\d{4}", text):
+            return None, {}
     header = re.search(r"Неделя:\s*(\d{1,2})\.(\d{1,2})\s*[—–-]\s*(\d{1,2})\.(\d{1,2})\.(\d{4})", text, re.IGNORECASE)
     day_pattern = re.compile(
         r"^\s*(?:▶\s*)?(ПН|ПОНЕДЕЛЬНИК|ВТ|ВТОРНИК|СР|СРЕДА|ЧТ|ЧЕТВЕРГ|ПТ|ПЯТНИЦА|СБ|СУББОТА|ВС|ВОСКРЕСЕНЬЕ)(?:\s+(\d{1,2})[./](\d{1,2})(?:[./](\d{4}))?)?(?:\s*[—–-]\s*(.*))?\s*$",
