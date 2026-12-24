@@ -5916,7 +5916,7 @@ async def main():
         logger.exception("Could not register Telegram slash-command menu")
     await cleanup_old_data()
     await restore_photo_queue()
-    app = web.Application(client_max_size=4096)
+    app = web.Application()
     app.router.add_get("/health", health)
     app.router.add_get("/calendar.ics", calendar_feed)
     app.router.add_get("/calendar/{token}.ics", calendar_feed)
