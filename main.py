@@ -853,6 +853,12 @@ async def init_db():
                 created_at TEXT NOT NULL
             )
         """)
+        await db.execute("""
+            CREATE TABLE IF NOT EXISTS calendar_migration_notices (
+                user_id INTEGER PRIMARY KEY,
+                sent_at TEXT NOT NULL
+            )
+        """)
         if ADMIN_USER_ID.isdigit():
             owner_id = int(ADMIN_USER_ID)
             await db.execute(
@@ -2225,6 +2231,81 @@ async def cmd_stats(message: types.Message):
     await send_city_statistics(message)
 
 
+
+
+@dp.message(Command("notify_old_calendar_users"))
+async def cmd_notify_old_calendar_users(message: types.Message):
+    """Owner-only, idempotent notice to users who have a personal calendar feed."""
+    if await get_admin_role(message.from_user.id) != "owner":
+        await message.answer("⛔ Рассылка доступна только владельцу бота.")
+        return
+
+    parts = (message.text or "").split()
+    confirm = len(parts) == 2 and parts[1].lower() == "confirm"
+    async with database_connection() as db:
+        cursor = await db.execute(
+            "SELECT COUNT(*) FROM users WHERE user_id NOT IN "
+            "(SELECT user_id FROM calendar_migration_notices)"
+        )
+        pending_count = (await cursor.fetchone())[0]
+        if not confirm:
+            await message.answer(
+                "📣 <b>Уведомление о старых ссылках</b>\n\n"
+                f"Получателей: <b>{pending_count}</b> пользователей с личным календарём.\n"
+                "Сообщение будет отправлено один раз каждому. Оно попросит заменить ссылку "
+                "только тех, кто подключал календарь по старому адресу.\n\n"
+                "Чтобы отправить рассылку, повтори команду:\n"
+                "<code>/notify_old_calendar_users confirm</code>",
+                parse_mode=ParseMode.HTML,
+            )
+            return
+        cursor = await db.execute(
+            "SELECT user_id FROM users WHERE user_id NOT IN "
+            "(SELECT user_id FROM calendar_migration_notices) ORDER BY user_id"
+        )
+        recipients = [row[0] for row in await cursor.fetchall()]
+
+    sent = 0
+    failed = 0
+    for user_id in recipients:
+        try:
+            await bot.send_message(
+                user_id,
+                "🔔 <b>Важно: проверь ссылку на календарь</b>\n\n"
+                "Мы обновили способ выдачи ссылок на расписание. Если ты подключал календарь "
+                "по старой ссылке (в адресе есть <code>/calendar/...</code>), её нужно заменить, "
+                "чтобы расписание продолжало обновляться.\n\n"
+                "1. Отправь боту команду /rotate_link.\n"
+                "2. Подтверди замену ссылки.\n"
+                "3. Добавь новую ссылку в календарь вместо старой.\n\n"
+                "Твои сохранённые уроки не удалятся. Если ты уже используешь новую ссылку "
+                "вида <code>/calendar.ics?token=...</code>, ничего менять не нужно.",
+                parse_mode=ParseMode.HTML,
+            )
+            async with database_connection() as db:
+                await db.execute(
+                    "INSERT OR IGNORE INTO calendar_migration_notices (user_id, sent_at) VALUES (?, ?)",
+                    (user_id, datetime.now(timezone.utc).isoformat()),
+                )
+                await db.commit()
+            sent += 1
+        except Exception:
+            failed += 1
+            logger.warning("Calendar migration notice could not be delivered to a user", exc_info=True)
+        await asyncio.sleep(0.05)
+
+    await write_admin_audit(
+        message.from_user.id,
+        "calendar_migration_notice",
+        details=f"sent={sent}; failed={failed}",
+    )
+    await message.answer(
+        "📣 <b>Рассылка завершена</b>\n"
+        f"Успешно отправлено: <b>{sent}</b>\n"
+        f"Не удалось отправить: <b>{failed}</b>\n"
+        "Повторный запуск не отправит сообщения тем, кому оно уже доставлено.",
+        parse_mode=ParseMode.HTML,
+    )
 
 
 @dp.message(Command("admin"))
@@ -6033,6 +6114,7 @@ ADMIN_BOT_COMMANDS = SUPPORT_BOT_COMMANDS + [
 ]
 
 OWNER_BOT_COMMANDS = ADMIN_BOT_COMMANDS + [
+    BotCommand(command="notify_old_calendar_users", description="Уведомить о замене старой ссылки"),
     BotCommand(command="admin_add", description="Добавить участника команды"),
     BotCommand(command="admin_remove", description="Убрать участника команды"),
     BotCommand(command="admin_list", description="Список команды"),
