@@ -57,7 +57,8 @@ def _session_key(bot_token):
 def create_session_token(user_id, bot_token, now=None):
     issued = int(time.time() if now is None else now)
     payload = json.dumps({"sub": int(user_id), "iat": issued,
-                          "exp": issued + SESSION_TTL_SECONDS},
+                          "exp": issued + SESSION_TTL_SECONDS,
+                          "sid": secrets.token_urlsafe(32)},
                          separators=(",", ":"), sort_keys=True).encode()
     encoded = _b64e(payload)
     signature = hmac.new(_session_key(bot_token), encoded.encode("ascii"),
@@ -65,7 +66,7 @@ def create_session_token(user_id, bot_token, now=None):
     return encoded + "." + _b64e(signature)
 
 
-def verify_session_token(token, bot_token, now=None):
+def verify_session_claims(token, bot_token, now=None):
     if not isinstance(token, str) or len(token) > 1024 or token.count(".") != 1:
         return None
     encoded, supplied = token.split(".", 1)
@@ -76,16 +77,23 @@ def verify_session_token(token, bot_token, now=None):
             return None
         payload = json.loads(_b64d(encoded).decode("utf-8"))
         user_id, issued, expires = payload["sub"], payload["iat"], payload["exp"]
+        session_id = payload["sid"]
         current = int(time.time() if now is None else now)
         if (isinstance(user_id, bool) or not isinstance(user_id, int) or user_id <= 0
                 or not isinstance(issued, int) or isinstance(issued, bool)
                 or not isinstance(expires, int) or isinstance(expires, bool)
                 or issued > current + 60 or expires <= current
-                or expires - issued != SESSION_TTL_SECONDS):
+                or expires - issued != SESSION_TTL_SECONDS
+                or not isinstance(session_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]{32,64}", session_id)):
             return None
-        return user_id
+        return {"user_id": user_id, "session_id": session_id, "expires_at": expires}
     except (ValueError, TypeError, KeyError, UnicodeError):
         return None
+
+
+def verify_session_token(token, bot_token, now=None):
+    claims = verify_session_claims(token, bot_token, now)
+    return claims["user_id"] if claims else None
 
 
 def verify_telegram_id_token(token, client_id, nonce, jwks, now=None):
@@ -205,12 +213,21 @@ def _valid_origin(request, public_base_url):
 def register_web_routes(app, *, bot_token, client_id, public_base_url,
                         get_feed_token, build_calendar_url, get_user_schedules,
                         preview_schedule_import, preview_schedule_edit,
-                        confirm_schedule_import):
+                        confirm_schedule_import, register_session,
+                        is_session_active, revoke_session, revoke_all_sessions):
     web_dir = Path(__file__).resolve().parent / "web"
     secure_cookie = urlparse(public_base_url).scheme == "https"
     client_id = str(client_id or "").strip()
     if not re.fullmatch(r"\d{5,20}", client_id):
         client_id = ""
+
+    async def attach_session(response, user_id):
+        token = create_session_token(user_id, bot_token)
+        claims = verify_session_claims(token, bot_token)
+        await register_session(user_id, claims["session_id"], claims["expires_at"])
+        response.set_cookie(SESSION_COOKIE, token, max_age=SESSION_TTL_SECONDS,
+                            httponly=True, secure=secure_cookie,
+                            samesite="Lax", path="/")
 
     async def index(request):
         nonce = secrets.token_urlsafe(32)
@@ -254,9 +271,7 @@ def register_web_routes(app, *, bot_token, client_id, public_base_url,
             raise web.HTTPUnauthorized(text="Telegram Mini App identity could not be verified")
         await get_feed_token(user_id)
         response = web.json_response({"ok": True})
-        response.set_cookie(SESSION_COOKIE, create_session_token(user_id, bot_token),
-                            max_age=SESSION_TTL_SECONDS, httponly=True,
-                            secure=secure_cookie, samesite="Lax", path="/")
+        await attach_session(response, user_id)
         response.headers["Cache-Control"] = "no-store"
         return response
 
@@ -289,19 +304,20 @@ def register_web_routes(app, *, bot_token, client_id, public_base_url,
             raise web.HTTPUnauthorized(text="Login session expired. Refresh the page and try again.")
         await get_feed_token(user_id)
         response = web.json_response({"ok": True})
-        response.set_cookie(SESSION_COOKIE, create_session_token(user_id, bot_token),
-                            max_age=SESSION_TTL_SECONDS, httponly=True,
-                            secure=secure_cookie, samesite="Lax", path="/")
+        await attach_session(response, user_id)
         response.del_cookie(NONCE_COOKIE, path="/", secure=secure_cookie,
                             httponly=True, samesite="Lax")
         response.headers["Cache-Control"] = "no-store"
         return response
 
-    def current_user(request):
-        return verify_session_token(request.cookies.get(SESSION_COOKIE, ""), bot_token)
+    async def current_user(request):
+        claims = verify_session_claims(request.cookies.get(SESSION_COOKIE, ""), bot_token)
+        if claims is None or not await is_session_active(claims["session_id"], claims["user_id"]):
+            return None
+        return claims["user_id"]
 
     async def me(request):
-        user_id = current_user(request)
+        user_id = await current_user(request)
         if user_id is None:
             raise web.HTTPUnauthorized(text="Login required")
         response = web.json_response({"user_id": user_id})
@@ -309,7 +325,7 @@ def register_web_routes(app, *, bot_token, client_id, public_base_url,
         return response
 
     async def schedule(request):
-        user_id = current_user(request)
+        user_id = await current_user(request)
         if user_id is None:
             raise web.HTTPUnauthorized(text="Login required")
         today = date.today()
@@ -328,7 +344,7 @@ def register_web_routes(app, *, bot_token, client_id, public_base_url,
         return response
 
     async def calendar(request):
-        user_id = current_user(request)
+        user_id = await current_user(request)
         if user_id is None:
             raise web.HTTPUnauthorized(text="Login required")
         token = await get_feed_token(user_id)
@@ -339,6 +355,22 @@ def register_web_routes(app, *, bot_token, client_id, public_base_url,
     async def logout(request):
         if not _valid_origin(request, public_base_url):
             raise web.HTTPForbidden(text="Invalid request origin")
+        claims = verify_session_claims(request.cookies.get(SESSION_COOKIE, ""), bot_token)
+        if claims:
+            await revoke_session(claims["session_id"])
+        response = web.json_response({"ok": True})
+        response.del_cookie(SESSION_COOKIE, path="/", secure=secure_cookie,
+                            httponly=True, samesite="Lax")
+        response.headers["Cache-Control"] = "no-store"
+        return response
+
+    async def logout_all(request):
+        if not _valid_origin(request, public_base_url):
+            raise web.HTTPForbidden(text="Invalid request origin")
+        user_id = await current_user(request)
+        if user_id is None:
+            raise web.HTTPUnauthorized(text="Login required")
+        await revoke_all_sessions(user_id)
         response = web.json_response({"ok": True})
         response.del_cookie(SESSION_COOKIE, path="/", secure=secure_cookie,
                             httponly=True, samesite="Lax")
@@ -346,9 +378,8 @@ def register_web_routes(app, *, bot_token, client_id, public_base_url,
         return response
 
 
-
     async def import_preview(request):
-        user_id = current_user(request)
+        user_id = await current_user(request)
         if user_id is None:
             raise web.HTTPUnauthorized(text="Login required")
         if not _valid_origin(request, public_base_url):
@@ -375,7 +406,7 @@ def register_web_routes(app, *, bot_token, client_id, public_base_url,
 
 
     async def edit_preview(request):
-        user_id = current_user(request)
+        user_id = await current_user(request)
         if user_id is None:
             raise web.HTTPUnauthorized(text="Login required")
         if not _valid_origin(request, public_base_url):
@@ -401,7 +432,7 @@ def register_web_routes(app, *, bot_token, client_id, public_base_url,
         return response
 
     async def import_confirm(request):
-        user_id = current_user(request)
+        user_id = await current_user(request)
         if user_id is None:
             raise web.HTTPUnauthorized(text="Login required")
         if not _valid_origin(request, public_base_url):
@@ -439,6 +470,7 @@ def register_web_routes(app, *, bot_token, client_id, public_base_url,
     app.router.add_post("/auth/webapp", telegram_webapp_auth)
     app.router.add_post("/auth/telegram", telegram_auth)
     app.router.add_post("/auth/logout", logout)
+    app.router.add_post("/auth/logout-all", logout_all)
     app.router.add_get("/api/me", me)
     app.router.add_get("/api/schedule", schedule)
     app.router.add_get("/api/calendar", calendar)

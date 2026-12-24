@@ -599,6 +599,16 @@ async def init_db():
             )
         """)
         await db.execute("""
+            CREATE TABLE IF NOT EXISTS web_sessions (
+                session_id TEXT PRIMARY KEY,
+                user_id INTEGER NOT NULL,
+                created_at TEXT NOT NULL,
+                expires_at INTEGER NOT NULL,
+                revoked_at TEXT
+            )
+        """)
+        await db.execute("CREATE INDEX IF NOT EXISTS idx_web_sessions_user_active ON web_sessions(user_id, revoked_at, expires_at)")
+        await db.execute("""
             CREATE TABLE IF NOT EXISTS work_shifts (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 user_id INTEGER NOT NULL,
@@ -871,6 +881,50 @@ async def init_db():
         os.chmod(DATABASE_PATH, 0o600)
     except OSError:
         logger.warning("Could not restrict database file permissions")
+
+
+async def register_web_session(user_id: int, session_id: str, expires_at: int):
+    now = int(datetime.now(timezone.utc).timestamp())
+    async with database_connection() as db:
+        await db.execute(
+            "DELETE FROM web_sessions WHERE expires_at <= ? OR "
+            "(revoked_at IS NOT NULL AND revoked_at < ?)",
+            (now, datetime.now(timezone.utc).isoformat()),
+        )
+        await db.execute(
+            "INSERT INTO web_sessions (session_id, user_id, created_at, expires_at) VALUES (?, ?, ?, ?)",
+            (session_id, user_id, datetime.now(timezone.utc).isoformat(), expires_at),
+        )
+        await db.commit()
+
+
+async def is_web_session_active(session_id: str, user_id: int) -> bool:
+    now = int(datetime.now(timezone.utc).timestamp())
+    async with database_connection() as db:
+        cursor = await db.execute(
+            "SELECT 1 FROM web_sessions WHERE session_id = ? AND user_id = ? "
+            "AND revoked_at IS NULL AND expires_at > ?",
+            (session_id, user_id, now),
+        )
+        return await cursor.fetchone() is not None
+
+
+async def revoke_web_session(session_id: str):
+    async with database_connection() as db:
+        await db.execute(
+            "UPDATE web_sessions SET revoked_at = ? WHERE session_id = ? AND revoked_at IS NULL",
+            (datetime.now(timezone.utc).isoformat(), session_id),
+        )
+        await db.commit()
+
+
+async def revoke_all_web_sessions(user_id: int):
+    async with database_connection() as db:
+        await db.execute(
+            "UPDATE web_sessions SET revoked_at = ? WHERE user_id = ? AND revoked_at IS NULL",
+            (datetime.now(timezone.utc).isoformat(), user_id),
+        )
+        await db.commit()
 
 
 async def get_feed_token(user_id: int) -> str:
@@ -6196,6 +6250,10 @@ async def main():
         preview_schedule_import=preview_web_schedule_import,
         preview_schedule_edit=preview_web_schedule_edit,
         confirm_schedule_import=confirm_web_schedule_import,
+        register_session=register_web_session,
+        is_session_active=is_web_session_active,
+        revoke_session=revoke_web_session,
+        revoke_all_sessions=revoke_all_web_sessions,
     )
     # Calendar URLs contain bearer secrets; never write request paths to access logs.
     runner = web.AppRunner(app, access_log=None)
