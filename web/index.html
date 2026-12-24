@@ -16,7 +16,8 @@
 <h1>Школьные дни<br><span>без путаницы.</span></h1>
 <p class="lead">Смотри уроки на сегодня и всю неделю в одном удобном месте.</p>
 <p class="hint">Войди через Telegram — отдельная регистрация и пароль не нужны.</p>
-<script async src="https://telegram.org/js/telegram-widget.js?22" data-telegram-login="__BOT_USERNAME__" data-size="large" data-userpic="false" data-onauth="onTelegramAuth(user)"></script>
+<button id="telegram-login-button" class="primary" type="button" data-client-id="__TELEGRAM_CLIENT_ID__" data-nonce="__TELEGRAM_NONCE__">Войти через Telegram</button>
+<script id="telegram-login-sdk" async src="https://oauth.telegram.org/js/telegram-login.js?6"></script>
 <div id="login-error" class="error" role="alert" hidden></div>
 <p class="privacy">Telegram нужен только для подтверждения аккаунта. Твоё расписание видно только тебе.</p></div>
 <div class="illustration" aria-hidden="true"><div class="sheet"><b></b><i></i><i></i><i></i><i></i></div></div>
