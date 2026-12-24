@@ -4,6 +4,7 @@ import hashlib
 import hmac
 import json
 import unittest
+import time
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
 
@@ -170,15 +171,15 @@ class WebImportRouteTests(unittest.IsolatedAsyncioTestCase):
 
 
     async def test_webapp_auth_creates_session_for_verified_telegram_user(self):
-        response = await self.client.post("/auth/webapp", json={"init_data": make_init_data(user_id=13579)}, headers={"Origin": "https://school.example"})
+        response = await self.client.post("/auth/webapp", json={"init_data": make_init_data(user_id=13579, auth_date=int(time.time()))}, headers={"Origin": "https://school.example"})
         self.assertEqual(response.status, 200)
         from web_app import verify_session_token
         self.assertEqual(verify_session_token(response.cookies[SESSION_COOKIE].value, BOT_TOKEN), 13579)
 
     async def test_webapp_auth_rejects_invalid_origin_and_tampering(self):
-        denied = await self.client.post("/auth/webapp", json={"init_data": make_init_data()}, headers={"Origin": "https://attacker.example"})
+        denied = await self.client.post("/auth/webapp", json={"init_data": make_init_data(auth_date=int(time.time()))}, headers={"Origin": "https://attacker.example"})
         self.assertEqual(denied.status, 403)
-        invalid = await self.client.post("/auth/webapp", json={"init_data": make_init_data().replace("auth_date", "auth_day")}, headers={"Origin": "https://school.example"})
+        invalid = await self.client.post("/auth/webapp", json={"init_data": make_init_data(auth_date=int(time.time())).replace("auth_date", "auth_day")}, headers={"Origin": "https://school.example"})
         self.assertEqual(invalid.status, 401)
 
     async def test_preview_requires_authenticated_same_origin_user(self):
