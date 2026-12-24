@@ -4,10 +4,12 @@ import hashlib
 import hmac
 import json
 import unittest
+from aiohttp import web
+from aiohttp.test_utils import TestClient, TestServer
 
 from web_app import (
-    SESSION_TTL_SECONDS, create_session_token, verify_session_token,
-    verify_telegram_id_token,
+    SESSION_COOKIE, SESSION_TTL_SECONDS, create_session_token, verify_session_token,
+    verify_telegram_id_token, register_web_routes,
 )
 
 BOT_TOKEN = "123456:TEST_TOKEN_FOR_UNIT_TESTS_ONLY"
@@ -84,6 +86,81 @@ class SessionTests(unittest.TestCase):
         token = create_session_token(98765, BOT_TOKEN, now=NOW)
         self.assertIsNone(verify_session_token(token + "x", BOT_TOKEN, now=NOW + 1))
         self.assertIsNone(verify_session_token(token, "other-secret", now=NOW + 1))
+
+
+
+
+class WebImportRouteTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.preview_calls = []
+        self.confirm_calls = []
+
+        async def get_feed_token(user_id):
+            return "x" * 43
+
+        async def get_user_schedules(user_id):
+            return []
+
+        async def preview(user_id, text):
+            self.preview_calls.append((user_id, text))
+            return {"token": "draft_token_123456789012345678901234567890",
+                    "mode": "day", "days": [], "total_lessons": 1}
+
+        async def confirm(user_id, token):
+            self.confirm_calls.append((user_id, token))
+            return {"days_saved": 1, "lessons_saved": 1}
+
+        app = web.Application()
+        register_web_routes(
+            app, bot_token=BOT_TOKEN, client_id=CLIENT_ID,
+            public_base_url="https://school.example",
+            get_feed_token=get_feed_token,
+            build_calendar_url=lambda token: "https://school.example/calendar.ics?token=" + token,
+            get_user_schedules=get_user_schedules,
+            preview_schedule_import=preview,
+            confirm_schedule_import=confirm,
+        )
+        self.client = TestClient(TestServer(app))
+        await self.client.start_server()
+        self.cookie = create_session_token(24680, BOT_TOKEN)
+        self.headers = {
+            "Cookie": SESSION_COOKIE + "=" + self.cookie,
+            "Origin": "https://school.example",
+        }
+
+    async def asyncTearDown(self):
+        await self.client.close()
+
+    async def test_preview_requires_authenticated_same_origin_user(self):
+        response = await self.client.post(
+            "/api/import/preview", json={"text": "15.12.2026\\n08:00 Математика"},
+            headers=self.headers,
+        )
+        self.assertEqual(response.status, 200)
+        self.assertEqual(self.preview_calls[0][0], 24680)
+        self.assertIn("Математика", self.preview_calls[0][1])
+
+        denied = await self.client.post(
+            "/api/import/preview", json={"text": "x"},
+            headers={"Origin": "https://attacker.example"},
+        )
+        self.assertEqual(denied.status, 401)
+
+    async def test_confirm_is_bound_to_authenticated_user(self):
+        response = await self.client.post(
+            "/api/import/confirm", json={"token": "draft_token_123456789012345678901234567890"},
+            headers=self.headers,
+        )
+        self.assertEqual(response.status, 200)
+        self.assertEqual(self.confirm_calls[0][0], 24680)
+
+    async def test_import_endpoints_reject_cross_origin_requests(self):
+        response = await self.client.post(
+            "/api/import/confirm", json={"token": "draft_token_123456789012345678901234567890"},
+            headers={"Cookie": SESSION_COOKIE + "=" + self.cookie,
+                     "Origin": "https://attacker.example"},
+        )
+        self.assertEqual(response.status, 403)
 
 
 if __name__ == "__main__":
