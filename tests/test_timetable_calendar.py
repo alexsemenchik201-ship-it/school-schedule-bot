@@ -269,6 +269,22 @@ class TimetableParserTests(unittest.TestCase):
         self.assertEqual(list(parsed), [date(2026, 12, 21), date(2026, 12, 22)])
         self.assertEqual(parsed[date(2026, 12, 22)][0]["subject"], "Русский язык")
 
+    def test_parses_explicit_time_ranges_and_detects_overlap(self):
+        source = """Понедельник
+08:00–08:40 Математика
+08:30–09:10 Русский язык
+09:10 История
+"""
+        _, parsed = parse_week_schedule(source, reference_date=date(2026, 12, 24))
+        lessons = parsed[date(2026, 12, 21)]
+        self.assertEqual(lessons[0]["start"], "08:00")
+        self.assertEqual(lessons[0]["end"], "08:40")
+        self.assertEqual(lessons[1]["start"], "08:30")
+        self.assertEqual(lessons[1]["end"], "09:10")
+        self.assertEqual(lessons[2]["start"], "09:10")
+        self.assertEqual(lessons[2]["end"], "09:50")
+        self.assertTrue(any("Пересекаются" in error for error in schedule_validation_errors(lessons)))
+
     def test_invalid_header_returns_empty_result(self):
         self.assertEqual(parse_week_schedule("расписание без даты"), (None, {}))
 
