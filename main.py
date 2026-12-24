@@ -1383,7 +1383,7 @@ def health_monitor_transition(failure_count: int, was_unhealthy: bool, healthy: 
     failure_count += 1
     if not was_unhealthy and failure_count >= failure_threshold:
         return failure_count, True, (
-            "🚨 <b>Мониторинг:</b> обнаружена проблема в базе, хранилище, Telegram API "
+            "🚨 <b>Мониторинг:</b> обнаружена проблема в базе или хранилище "
             "или процессе получения сообщений. Две проверки подряд завершились ошибкой. Проверь логи Railway."
         )
     return failure_count, was_unhealthy, None
