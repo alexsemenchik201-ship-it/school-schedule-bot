@@ -25,7 +25,7 @@ SOURCE = ROOT / "main.py"
 def load_pure_functions():
     source = SOURCE.read_text(encoding="utf-8")
     tree = ast.parse(source, filename=str(SOURCE))
-    wanted = {"parse_week_schedule", "expand_weekday_template", "ics_escape", "fold_ics_line", "create_ics", "_sqlite_snapshot_metrics", "device_calendar_instructions"}
+    wanted = {"parse_week_schedule", "expand_weekday_template", "ics_escape", "fold_ics_line", "create_ics", "_sqlite_snapshot_metrics", "device_calendar_instructions", "schedule_validation_errors"}
     nodes = [
         node for node in tree.body
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
@@ -60,6 +60,7 @@ fold_ics_line = FUNCTIONS["fold_ics_line"]
 create_ics = FUNCTIONS["create_ics"]
 sqlite_snapshot_metrics = FUNCTIONS["_sqlite_snapshot_metrics"]
 device_calendar_instructions = FUNCTIONS["device_calendar_instructions"]
+schedule_validation_errors = FUNCTIONS["schedule_validation_errors"]
 
 
 class AndroidCalendarInstructionTests(unittest.TestCase):
@@ -84,6 +85,47 @@ class WeekdayTemplateTests(unittest.TestCase):
             ["2026-12-21", "2026-12-22", "2026-12-23", "2026-12-24", "2026-12-25"],
         )
         self.assertEqual(len(generated), 5)
+
+
+class ScheduleValidationTests(unittest.TestCase):
+    def test_rejects_invalid_times_and_non_positive_intervals(self):
+        lessons = [
+            {"start": "25:10", "end": "", "subject": "Математика"},
+            {"start": "09:30", "end": "09:30", "subject": "История"},
+            {"start": "9:40", "end": "10:20", "subject": "Физика"},
+        ]
+        errors = schedule_validation_errors(lessons)
+        self.assertTrue(any("ЧЧ:ММ" in error for error in errors))
+        self.assertTrue(any("позже начала" in error for error in errors))
+
+    def test_rejects_overlapping_and_duplicate_lessons(self):
+        lessons = [
+            {"start": "08:00", "end": "08:40", "subject": "Математика"},
+            {"start": "08:20", "end": "09:00", "subject": "История"},
+            {"start": "08:00", "end": "08:40", "subject": "Математика"},
+        ]
+        errors = schedule_validation_errors(lessons)
+        self.assertTrue(any("Пересекаются" in error for error in errors))
+        self.assertTrue(any("повторяется" in error for error in errors))
+
+    def test_allows_adjacent_lessons_and_valid_distant_block(self):
+        lessons = [
+            {"start": "08:00", "end": "08:40", "subject": "Математика"},
+            {"start": "08:40", "end": "09:20", "subject": "Русский язык"},
+        ]
+        self.assertEqual(schedule_validation_errors(lessons), [])
+        distant = [{"start": "08:00", "end": "12:00", "subject": "Дистант"}]
+        self.assertEqual(schedule_validation_errors(distant), [])
+
+    def test_week_parser_keeps_invalid_time_for_blocking_validation(self):
+        source = """Неделя: 21.12 — 25.12.2026
+ПН 21.12
+1. 25:30 Математика
+"""
+        _, parsed = parse_week_schedule(source)
+        lessons = parsed[date(2026, 12, 21)]
+        self.assertEqual(len(lessons), 1)
+        self.assertTrue(schedule_validation_errors(lessons))
 
 
 class TimetableParserTests(unittest.TestCase):
