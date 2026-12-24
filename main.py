@@ -279,6 +279,32 @@ def parse_week_schedule(text: str, reference_date: date | None = None):
     """Parse dated or weekday-only timetable text; date-less weeks anchor to the current local week."""
     if reference_date is None:
         reference_date = date.today()
+    # Accept standalone date ranges as well as the legacy "Неделя:" header.
+    range_match = re.search(
+        r"(?im)^\s*(?:неделя\s*:?\s*)?(?:с\s*)?(\d{1,2})[./](\d{1,2})"
+        r"\s*(?:по|[—–-])\s*(\d{1,2})[./](\d{1,2})(?:[./](\d{2,4}))?\s*$",
+        text,
+    )
+    if range_match:
+        start_day, start_month, end_day, end_month = map(int, range_match.groups()[:4])
+        year_text = range_match.group(5)
+        years = (int(year_text) + (2000 if len(year_text) == 2 else 0),) if year_text else range(reference_date.year - 1, reference_date.year + 2)
+        candidates = []
+        for year in years:
+            end_year = year + (1 if (end_month, end_day) < (start_month, start_day) else 0)
+            try:
+                start_date = date(year, start_month, start_day)
+                end_date = date(end_year, end_month, end_day)
+            except ValueError:
+                continue
+            if 0 <= (end_date - start_date).days <= 6:
+                candidates.append((start_date, end_date))
+        if candidates:
+            start_date, end_date = min(candidates, key=lambda pair: abs((pair[0] - reference_date).days))
+            text = text[:range_match.start()] + (
+                f"Неделя: {start_date.day}.{start_date.month} — "
+                f"{end_date.day}.{end_date.month}.{end_date.year}"
+            ) + text[range_match.end():]
     header = re.search(r"Неделя:\s*(\d{1,2})\.(\d{1,2})\s*[—–-]\s*(\d{1,2})\.(\d{1,2})\.(\d{4})", text, re.IGNORECASE)
     day_pattern = re.compile(
         r"^\s*(?:▶\s*)?(ПН|ПОНЕДЕЛЬНИК|ВТ|ВТОРНИК|СР|СРЕДА|ЧТ|ЧЕТВЕРГ|ПТ|ПЯТНИЦА|СБ|СУББОТА|ВС|ВОСКРЕСЕНЬЕ)(?:\s+(\d{1,2})[./](\d{1,2})(?:[./](\d{4}))?)?(?:\s*[—–-]\s*(.*))?\s*$",
