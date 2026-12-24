@@ -287,3 +287,16 @@ class WebImportRouteTests(unittest.IsolatedAsyncioTestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class SchedulePdfExportUiTests(unittest.TestCase):
+    def test_dashboard_exposes_pdf_export(self):
+        from pathlib import Path
+        root = Path(__file__).resolve().parents[1]
+        html = (root / "web" / "index.html").read_text(encoding="utf-8")
+        js = (root / "web" / "assets" / "app.js").read_text(encoding="utf-8")
+        css = (root / "web" / "assets" / "app.css").read_text(encoding="utf-8")
+        self.assertIn('id="export-pdf"', html)
+        self.assertIn("window.print()", js)
+        self.assertIn("@media print", css)
+        self.assertIn(".schedule", css)
