@@ -6080,6 +6080,7 @@ async def main():
         build_calendar_url=build_calendar_url,
         get_user_schedules=get_user_schedules,
         preview_schedule_import=preview_web_schedule_import,
+        preview_schedule_edit=preview_web_schedule_edit,
         confirm_schedule_import=confirm_web_schedule_import,
     )
     # Calendar URLs contain bearer secrets; never write request paths to access logs.
