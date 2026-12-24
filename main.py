@@ -299,12 +299,13 @@ def parse_week_schedule(text: str, reference_date: date | None = None):
                 continue
             if 0 <= (end_date - start_date).days <= 6:
                 candidates.append((start_date, end_date))
-        if candidates:
-            start_date, end_date = min(candidates, key=lambda pair: abs((pair[0] - reference_date).days))
-            text = text[:range_match.start()] + (
-                f"Неделя: {start_date.day}.{start_date.month} — "
-                f"{end_date.day}.{end_date.month}.{end_date.year}"
-            ) + text[range_match.end():]
+        if not candidates:
+            return None, {}
+        start_date, end_date = min(candidates, key=lambda pair: abs((pair[0] - reference_date).days))
+        text = text[:range_match.start()] + (
+            f"Неделя: {start_date.day}.{start_date.month} — "
+            f"{end_date.day}.{end_date.month}.{end_date.year}"
+        ) + text[range_match.end():]
     header = re.search(r"Неделя:\s*(\d{1,2})\.(\d{1,2})\s*[—–-]\s*(\d{1,2})\.(\d{1,2})\.(\d{4})", text, re.IGNORECASE)
     day_pattern = re.compile(
         r"^\s*(?:▶\s*)?(ПН|ПОНЕДЕЛЬНИК|ВТ|ВТОРНИК|СР|СРЕДА|ЧТ|ЧЕТВЕРГ|ПТ|ПЯТНИЦА|СБ|СУББОТА|ВС|ВОСКРЕСЕНЬЕ)(?:\s+(\d{1,2})[./](\d{1,2})(?:[./](\d{4}))?)?(?:\s*[—–-]\s*(.*))?\s*$",
