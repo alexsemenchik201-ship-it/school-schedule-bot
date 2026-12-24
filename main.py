@@ -275,27 +275,59 @@ def expand_weekday_template(start: date, end: date, template: dict):
     return generated
 
 
-def parse_week_schedule(text: str):
-    """Parse weekly school timetable; import weekdays only and ignore weekends."""
-    header = re.search(r"Неделя:\s*(\d{1,2})\.(\d{1,2})\s*[—–-]\s*(\d{1,2})\.(\d{1,2})\.(\d{4})", text, re.IGNORECASE)
-    if not header:
-        return None, {}
-    # The header year belongs to the week end; the start can be in the prior year.
-    week_end = date(int(header.group(5)), int(header.group(4)), int(header.group(3)))
-    start_candidates = []
-    for candidate_year in (week_end.year - 1, week_end.year, week_end.year + 1):
-        try:
-            candidate = date(candidate_year, int(header.group(2)), int(header.group(1)))
-        except ValueError:
-            continue
-        if 0 <= (week_end - candidate).days <= 6:
-            start_candidates.append(candidate)
-    if not start_candidates:
-        return None, {}
-    week_start = min(start_candidates, key=lambda value: (week_end - value).days)
-    day_pattern = re.compile(r"^\s*(?:▶\s*)?(ПН|ПОНЕДЕЛЬНИК|ВТ|ВТОРНИК|СР|СРЕДА|ЧТ|ЧЕТВЕРГ|ПТ|ПЯТНИЦА|СБ|СУББОТА|ВС|ВОСКРЕСЕНЬЕ)\s+(\d{1,2})[./](\d{1,2})(?:[./](\d{4}))?(?:\s*[—–-]\s*(.*))?\s*$", re.IGNORECASE)
-    lesson_pattern = re.compile(r"^\s*(?:\d+\.\s*)?(\d{1,2}):(\d{2})\s+(.+?)\s*$")
+def parse_week_schedule(text: str, reference_date: date | None = None):
+    """Parse dated or weekday-only timetable text; date-less weeks anchor to the current local week."""
+    if reference_date is None:
+        reference_date = date.today()
+    header = re.search(r"Неделя:\\s*(\\d{1,2})\\.(\\d{1,2})\\s*[—–-]\\s*(\\d{1,2})\\.(\\d{1,2})\\.(\\d{4})", text, re.IGNORECASE)
+    day_pattern = re.compile(
+        r"^\\s*(?:▶\\s*)?(ПН|ПОНЕДЕЛЬНИК|ВТ|ВТОРНИК|СР|СРЕДА|ЧТ|ЧЕТВЕРГ|ПТ|ПЯТНИЦА|СБ|СУББОТА|ВС|ВОСКРЕСЕНЬЕ)(?:\\s+(\\d{1,2})[./](\\d{1,2})(?:[./](\\d{4}))?)?(?:\\s*[—–-]\\s*(.*))?\\s*$",
+        re.IGNORECASE,
+    )
+    lesson_pattern = re.compile(r"^\\s*(?:\\d+\\.\\s*)?(\\d{1,2}):(\\d{2})\\s+(.+?)\\s*$")
     day_codes = {"ПН": 0, "ПОНЕДЕЛЬНИК": 0, "ВТ": 1, "ВТОРНИК": 1, "СР": 2, "СРЕДА": 2, "ЧТ": 3, "ЧЕТВЕРГ": 3, "ПТ": 4, "ПЯТНИЦА": 4, "СБ": 5, "СУББОТА": 5, "ВС": 6, "ВОСКРЕСЕНЬЕ": 6}
+
+    day_headers = [match for line in text.splitlines() if (match := day_pattern.match(line))]
+    if not day_headers:
+        return None, {}
+    if header:
+        try:
+            week_end = date(int(header.group(5)), int(header.group(4)), int(header.group(3)))
+            starts = []
+            for year in (week_end.year - 1, week_end.year, week_end.year + 1):
+                try:
+                    candidate = date(year, int(header.group(2)), int(header.group(1)))
+                except ValueError:
+                    continue
+                if 0 <= (week_end - candidate).days <= 6:
+                    starts.append(candidate)
+            if not starts:
+                return None, {}
+            week_start = min(starts, key=lambda value: (week_end - value).days)
+        except ValueError:
+            return None, {}
+    else:
+        dated_start = None
+        for match in day_headers:
+            if not match.group(2):
+                continue
+            day_num, month_num = int(match.group(2)), int(match.group(3))
+            explicit_year = int(match.group(4)) if match.group(4) else None
+            years = (explicit_year,) if explicit_year else (reference_date.year - 1, reference_date.year, reference_date.year + 1)
+            candidates = []
+            for year in years:
+                try:
+                    candidate = date(year, month_num, day_num)
+                except ValueError:
+                    continue
+                if candidate.weekday() == day_codes[match.group(1).upper()]:
+                    candidates.append(candidate)
+            if candidates:
+                dated_day = min(candidates, key=lambda value: abs((value - reference_date).days))
+                dated_start = dated_day - timedelta(days=dated_day.weekday())
+                break
+        week_start = dated_start or (reference_date - timedelta(days=reference_date.weekday()))
+
     parsed = {}
     current_date = None
     current_meta = ""
@@ -303,76 +335,54 @@ def parse_week_schedule(text: str):
         dm = day_pattern.match(line)
         if dm:
             code = dm.group(1).upper()
-            day_num, month_num = int(dm.group(2)), int(dm.group(3))
-            # Weekly feeds may cross New Year; select the date nearest week_start.
-            candidates = []
-            explicit_year = int(dm.group(4)) if dm.group(4) else None
-            candidate_years = (explicit_year,) if explicit_year else (
-                week_start.year - 1, week_start.year, week_start.year + 1
-            )
-            for candidate_year in candidate_years:
-                try:
-                    candidate = date(candidate_year, month_num, day_num)
-                except ValueError:
-                    continue
-                if -1 <= (candidate - week_start).days <= 6:
-                    candidates.append(candidate)
-            current_date = min(candidates, key=lambda value: abs((value - week_start).days)) if candidates else None
-            current_meta = (dm.group(5) or "").lower()
             expected_weekday = day_codes.get(code)
-            # Weekends are deliberately ignored. Recognizing their headings is
-            # important: it prevents their lesson lines from leaking into Friday.
+            current_meta = (dm.group(5) or "").lower()
             if expected_weekday is None or expected_weekday >= 5:
                 current_date = None
                 continue
+            if dm.group(2):
+                day_num, month_num = int(dm.group(2)), int(dm.group(3))
+                explicit_year = int(dm.group(4)) if dm.group(4) else None
+                years = (explicit_year,) if explicit_year else (week_start.year - 1, week_start.year, week_start.year + 1)
+                candidates = []
+                for year in years:
+                    try:
+                        candidate = date(year, month_num, day_num)
+                    except ValueError:
+                        continue
+                    if -1 <= (candidate - week_start).days <= 6:
+                        candidates.append(candidate)
+                current_date = min(candidates, key=lambda value: abs((value - week_start).days)) if candidates else None
+            else:
+                current_date = week_start + timedelta(days=expected_weekday)
             if current_date and current_date.weekday() != expected_weekday:
-                # Never attach lessons to a calendar date that contradicts the
-                # explicit weekday label; this can otherwise stage orphan Sundays.
                 current_date = None
                 continue
             if current_date:
                 parsed[current_date] = []
                 if "дистант" in current_meta:
-                    parsed[current_date].append({
-                        "start": "08:00", "end": "12:00",
-                        "subject": "Дистант", "teacher": "",
-                        "room": "", "description": "Дистанционное обучение"
-                    })
+                    parsed[current_date].append({"start": "08:00", "end": "12:00", "subject": "Дистант", "teacher": "", "room": "", "description": "Дистанционное обучение"})
             continue
         if current_date is None:
             continue
         if "дистант" in line.lower() and not parsed[current_date]:
-            parsed[current_date].append({
-                "start": "08:00", "end": "12:00",
-                "subject": "Дистант", "teacher": "",
-                "room": "", "description": "Дистанционное обучение"
-            })
+            parsed[current_date].append({"start": "08:00", "end": "12:00", "subject": "Дистант", "teacher": "", "room": "", "description": "Дистанционное обучение"})
             continue
         lm = lesson_pattern.match(line)
         if not lm:
             continue
         hour, minute = int(lm.group(1)), int(lm.group(2))
         try:
-            start_t = time(hour, minute)
-            start_dt = datetime.combine(current_date, start_t)
+            start_dt = datetime.combine(current_date, time(hour, minute))
             end_dt = start_dt + timedelta(minutes=40)
             start_value, end_value = start_dt.strftime("%H:%M"), end_dt.strftime("%H:%M")
         except ValueError:
-            # Preserve malformed input so confirmation is blocked rather than
-            # silently dropping a lesson and accepting an incomplete timetable.
             start_value, end_value = f"{hour:02d}:{minute:02d}", ""
         subject = lm.group(3).strip()
-        # Keep the full subject text, including room numbers and parallel-group options.
-        room = ""
         if "базовое" in current_meta:
             subject = f"[Базовое] {subject}"
-        parsed[current_date].append({
-            "start": start_value,
-            "end": end_value,
-            "subject": subject, "teacher": "",
-            "room": room, "description": ""
-        })
-    parsed = {d: lessons for d, lessons in parsed.items() if lessons}
+        parsed[current_date].append({"start": start_value, "end": end_value, "subject": subject, "teacher": "", "room": "", "description": ""})
+    parsed = {day: lessons for day, lessons in parsed.items() if lessons}
     return week_start, parsed
 
 def ics_escape(value: str) -> str:
@@ -991,12 +1001,17 @@ async def preview_web_schedule_import(user_id: int, raw_text: str):
     text_value = str(raw_text or "").strip()
     if not text_value or len(text_value) > 12000:
         raise ValueError("Пришли текст расписания длиной не более 12 000 символов.")
-    week_start, week_schedules = parse_week_schedule(text_value)
-    has_week_header = re.search(
-        r"Неделя:\s*\d{1,2}\.\d{1,2}\s*[—–-]\s*\d{1,2}\.\d{1,2}\.\d{4}",
-        text_value, re.IGNORECASE,
+    timezone_name = await get_user_timezone(user_id)
+    try:
+        local_today = datetime.now(ZoneInfo(timezone_name)).date() if timezone_name else datetime.now(timezone.utc).date()
+    except (TypeError, ValueError, KeyError):
+        local_today = datetime.now(timezone.utc).date()
+    week_start, week_schedules = parse_week_schedule(text_value, reference_date=local_today)
+    has_weekday_headings = re.search(
+        r"^\\s*(?:▶\\s*)?(?:ПН|ПОНЕДЕЛЬНИК|ВТ|ВТОРНИК|СР|СРЕДА|ЧТ|ЧЕТВЕРГ|ПТ|ПЯТНИЦА|СБ|СУББОТА|ВС|ВОСКРЕСЕНЬЕ)(?:\\s|$)",
+        text_value, re.IGNORECASE | re.MULTILINE,
     )
-    if has_week_header:
+    if has_weekday_headings:
         if not week_start or not week_schedules:
             raise ValueError("В расписании недели не найдено уроков с понедельника по пятницу.")
         schedules = {day.isoformat(): lessons for day, lessons in week_schedules.items()}
@@ -4973,10 +4988,22 @@ async def handle_schedule(message: types.Message):
         return
     if await handle_edit_text(message):
         return
-    if re.search(r"Неделя:\s*\d{1,2}\.\d{1,2}", message.text, re.IGNORECASE):
-        week_start, week_schedules = parse_week_schedule(message.text)
+    has_weekday_headings = re.search(
+        r"^\\s*(?:▶\\s*)?(?:ПН|ПОНЕДЕЛЬНИК|ВТ|ВТОРНИК|СР|СРЕДА|ЧТ|ЧЕТВЕРГ|ПТ|ПЯТНИЦА|СБ|СУББОТА|ВС|ВОСКРЕСЕНЬЕ)(?:\\s|$)",
+        message.text, re.IGNORECASE | re.MULTILINE,
+    )
+    if has_weekday_headings:
+        timezone_name = await get_user_timezone(message.from_user.id)
+        try:
+            local_today = datetime.now(ZoneInfo(timezone_name)).date() if timezone_name else datetime.now(timezone.utc).date()
+        except (TypeError, ValueError, KeyError):
+            local_today = datetime.now(timezone.utc).date()
+        week_start, week_schedules = parse_week_schedule(message.text, reference_date=local_today)
         if not week_start or not week_schedules:
-            await message.answer("Не удалось распознать расписание недели. Проверь заголовок и строки дней.")
+            await message.answer(
+                "Не удалось распознать уроки. Проверь названия дней и строки с временем. "
+                "Если даты не указаны, расписание привязывается к текущей неделе; даты будут показаны перед сохранением."
+            )
             return
         try:
             await stage_week(message.from_user.id, week_schedules)
