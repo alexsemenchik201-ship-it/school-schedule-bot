@@ -4,12 +4,13 @@ import hashlib
 import hmac
 import json
 import unittest
+import time
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
 
 from web_app import (
     SESSION_COOKIE, SESSION_TTL_SECONDS, create_session_token, verify_session_token,
-    verify_telegram_id_token, register_web_routes, _consume_login_nonce,
+    verify_telegram_id_token, verify_telegram_webapp_init_data, register_web_routes, _consume_login_nonce,
 )
 
 BOT_TOKEN = "123456:TEST_TOKEN_FOR_UNIT_TESTS_ONLY"
@@ -48,6 +49,30 @@ def make_id_token(claim_changes=None, header_changes=None):
 JWKS = {"keys": [{"kid": "test-key", "kty": "RSA", "use": "sig",
                   "n": b64(N.to_bytes((N.bit_length()+7)//8, "big")),
                   "e": b64(E.to_bytes(3, "big"))}]}
+
+
+
+def make_init_data(user_id=12345, auth_date=NOW, token=BOT_TOKEN):
+    fields = {"auth_date": str(auth_date), "user": json.dumps({"id": user_id, "first_name": "Test"}, separators=(",", ":"))}
+    check = "\n".join(f"{key}={fields[key]}" for key in sorted(fields))
+    secret = hmac.new(b"WebAppData", token.encode(), hashlib.sha256).digest()
+    fields["hash"] = hmac.new(secret, check.encode(), hashlib.sha256).hexdigest()
+    from urllib.parse import urlencode
+    return urlencode(fields)
+
+
+class TelegramWebAppInitDataTests(unittest.TestCase):
+    def test_accepts_valid_init_data(self):
+        self.assertEqual(verify_telegram_webapp_init_data(make_init_data(), BOT_TOKEN, now=NOW), 12345)
+
+    def test_rejects_tampered_or_stale_init_data(self):
+        valid = make_init_data()
+        self.assertIsNone(verify_telegram_webapp_init_data(valid.replace("first_name", "last_name"), BOT_TOKEN, now=NOW))
+        self.assertIsNone(verify_telegram_webapp_init_data(make_init_data(auth_date=NOW - 301), BOT_TOKEN, now=NOW))
+
+    def test_rejects_wrong_bot_token_and_invalid_user(self):
+        self.assertIsNone(verify_telegram_webapp_init_data(make_init_data(), "different-token", now=NOW))
+        self.assertIsNone(verify_telegram_webapp_init_data(make_init_data(user_id=0), BOT_TOKEN, now=NOW))
 
 
 class TelegramOIDCTests(unittest.TestCase):
@@ -143,6 +168,19 @@ class WebImportRouteTests(unittest.IsolatedAsyncioTestCase):
 
     async def asyncTearDown(self):
         await self.client.close()
+
+
+    async def test_webapp_auth_creates_session_for_verified_telegram_user(self):
+        response = await self.client.post("/auth/webapp", json={"init_data": make_init_data(user_id=13579, auth_date=int(time.time()))}, headers={"Origin": "https://school.example"})
+        self.assertEqual(response.status, 200)
+        from web_app import verify_session_token
+        self.assertEqual(verify_session_token(response.cookies[SESSION_COOKIE].value, BOT_TOKEN), 13579)
+
+    async def test_webapp_auth_rejects_invalid_origin_and_tampering(self):
+        denied = await self.client.post("/auth/webapp", json={"init_data": make_init_data(auth_date=int(time.time()))}, headers={"Origin": "https://attacker.example"})
+        self.assertEqual(denied.status, 403)
+        invalid = await self.client.post("/auth/webapp", json={"init_data": make_init_data(auth_date=int(time.time())).replace("auth_date", "auth_day")}, headers={"Origin": "https://school.example"})
+        self.assertEqual(invalid.status, 401)
 
     async def test_preview_requires_authenticated_same_origin_user(self):
         response = await self.client.post(
