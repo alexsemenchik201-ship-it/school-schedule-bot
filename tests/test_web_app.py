@@ -197,6 +197,29 @@ class WebImportRouteTests(unittest.IsolatedAsyncioTestCase):
         from web_app import verify_session_token
         self.assertEqual(verify_session_token(response.cookies[SESSION_COOKIE].value, BOT_TOKEN), 13579)
         self.assertEqual(self.registered_sessions[-1][0], 13579)
+        session_cookie = response.cookies[SESSION_COOKIE]
+        self.assertTrue(session_cookie["httponly"])
+        self.assertTrue(session_cookie["secure"])
+        self.assertEqual(session_cookie["samesite"], "Lax")
+        self.assertEqual(session_cookie["path"], "/")
+
+    async def test_logout_rejects_cross_origin_request(self):
+        response = await self.client.post(
+            "/auth/logout",
+            headers={"Cookie": SESSION_COOKIE + "=" + self.cookie,
+                     "Origin": "https://attacker.example"},
+        )
+        self.assertEqual(response.status, 403)
+        self.assertFalse(self.revoked_sessions)
+
+    async def test_logout_all_rejects_cross_origin_request(self):
+        response = await self.client.post(
+            "/auth/logout-all",
+            headers={"Cookie": SESSION_COOKIE + "=" + self.cookie,
+                     "Origin": "https://attacker.example"},
+        )
+        self.assertEqual(response.status, 403)
+        self.assertFalse(self.revoked_users)
 
     async def test_logout_revokes_server_side_session(self):
         claims = verify_session_claims(self.cookie, BOT_TOKEN)
