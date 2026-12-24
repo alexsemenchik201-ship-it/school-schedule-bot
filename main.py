@@ -928,7 +928,7 @@ async def preview_web_schedule_import(user_id: int, raw_text: str):
         raise ValueError("Пришли текст расписания длиной не более 12 000 символов.")
     week_start, week_schedules = parse_week_schedule(text_value)
     has_week_header = re.search(
-        r"Неделя:\\s*\\d{1,2}\\.\\d{1,2}\\s*[—–-]\\s*\\d{1,2}\\.\\d{1,2}\\.\\d{4}",
+        r"Неделя:\s*\d{1,2}\.\d{1,2}\s*[—–-]\s*\d{1,2}\.\d{1,2}\.\d{4}",
         text_value, re.IGNORECASE,
     )
     if has_week_header:
