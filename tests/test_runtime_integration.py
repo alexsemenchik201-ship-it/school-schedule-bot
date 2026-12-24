@@ -1287,6 +1287,7 @@ class RuntimeIntegrationTests(unittest.IsolatedAsyncioTestCase):
                 await app.health_monitor_worker(interval_seconds=1, failure_threshold=2)
 
         self.assertEqual(get_status.await_count, 5)
+        self.assertTrue(all(call.kwargs == {"check_telegram": False} for call in get_status.await_args_list))
         self.assertEqual(send_message.await_count, 2)
         self.assertEqual(send_message.await_args_list[0].args[0], 71299)
         self.assertIn("Мониторинг", send_message.await_args_list[0].args[1])
