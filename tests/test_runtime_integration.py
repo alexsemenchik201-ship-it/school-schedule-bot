@@ -1628,3 +1628,17 @@ class CityProfilePersistenceTests(unittest.IsolatedAsyncioTestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class UntrustedImageFormatSecurityTests(unittest.TestCase):
+    def test_tiff_upload_is_rejected_before_image_decode(self):
+        # CVE-2026-137940 concerns ImageMath on crafted TIFF mode-I pixels.
+        # The bot does not need TIFF for timetable OCR and must keep rejecting it.
+        image = app.Image.new("I", (200, 200), -2147483648)
+        output = app.io.BytesIO()
+        image.save(output, format="TIFF")
+        with self.assertRaises(app.UnsafePhotoError):
+            app.validate_image_bytes(output.getvalue())
+
+    def test_supported_upload_formats_remain_narrow_allowlist(self):
+        self.assertEqual(app.ALLOWED_IMAGE_FORMATS, {"JPEG", "PNG", "WEBP"})
