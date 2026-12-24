@@ -290,7 +290,7 @@ def register_web_routes(app, *, bot_token, client_id, public_base_url,
         try:
             result = await preview_schedule_import(user_id, text_value)
         except ValueError as exc:
-            raise web.HTTPBadRequest(text=str(exc))
+            raise web.HTTPBadRequest(text="Не удалось проверить расписание. Проверь данные и попробуй ещё раз.")
         response = web.json_response(result)
         response.headers["Cache-Control"] = "no-store"
         return response
@@ -317,7 +317,7 @@ def register_web_routes(app, *, bot_token, client_id, public_base_url,
         try:
             result = await preview_schedule_edit(user_id, day_key, lessons)
         except ValueError as exc:
-            raise web.HTTPBadRequest(text=str(exc))
+            raise web.HTTPBadRequest(text="Не удалось проверить изменения. Проверь данные и попробуй ещё раз.")
         response = web.json_response(result)
         response.headers["Cache-Control"] = "no-store"
         return response
@@ -343,7 +343,7 @@ def register_web_routes(app, *, bot_token, client_id, public_base_url,
         try:
             result = await confirm_schedule_import(user_id, token)
         except ValueError as exc:
-            raise web.HTTPBadRequest(text=str(exc))
+            raise web.HTTPBadRequest(text="Не удалось сохранить расписание. Обнови предварительный просмотр и попробуй ещё раз.")
         response = web.json_response({"ok": True, **result})
         response.headers["Cache-Control"] = "no-store"
         return response
