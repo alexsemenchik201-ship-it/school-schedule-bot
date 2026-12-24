@@ -141,6 +141,8 @@ class WebImportRouteTests(unittest.IsolatedAsyncioTestCase):
 
         async def revoke_all_sessions(user_id):
             self.revoked_users.append(user_id)
+            claims = verify_session_claims(self.cookie, BOT_TOKEN)
+            self.revoked_sessions.add(claims["session_id"])
 
         async def get_feed_token(user_id):
             return "x" * 43
