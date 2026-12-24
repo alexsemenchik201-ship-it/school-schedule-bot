@@ -25,7 +25,7 @@ SOURCE = ROOT / "main.py"
 def load_pure_functions():
     source = SOURCE.read_text(encoding="utf-8")
     tree = ast.parse(source, filename=str(SOURCE))
-    wanted = {"parse_week_schedule", "expand_weekday_template", "ics_escape", "fold_ics_line", "create_ics", "_sqlite_snapshot_metrics", "device_calendar_instructions", "schedule_validation_errors"}
+    wanted = {"parse_week_schedule", "expand_weekday_template", "normalize_ai_schedule_text_result", "ics_escape", "fold_ics_line", "create_ics", "_sqlite_snapshot_metrics", "device_calendar_instructions", "schedule_validation_errors"}
     nodes = [
         node for node in tree.body
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
@@ -55,12 +55,77 @@ def load_pure_functions():
 FUNCTIONS = load_pure_functions()
 parse_week_schedule = FUNCTIONS["parse_week_schedule"]
 expand_weekday_template = FUNCTIONS["expand_weekday_template"]
+normalize_ai_schedule_text_result = FUNCTIONS["normalize_ai_schedule_text_result"]
 ics_escape = FUNCTIONS["ics_escape"]
 fold_ics_line = FUNCTIONS["fold_ics_line"]
 create_ics = FUNCTIONS["create_ics"]
 sqlite_snapshot_metrics = FUNCTIONS["_sqlite_snapshot_metrics"]
 device_calendar_instructions = FUNCTIONS["device_calendar_instructions"]
 schedule_validation_errors = FUNCTIONS["schedule_validation_errors"]
+
+
+
+
+class AiTextScheduleNormalizationTests(unittest.TestCase):
+    def test_weekday_template_uses_current_local_week(self):
+        reference = date(2026, 12, 24)  # Thursday
+        data = {
+            "days": [
+                {"date": "", "weekday": "Понедельник", "lessons": []},
+                {"date": "", "weekday": "ВТ", "lessons": []},
+                {"date": "", "weekday": "среда", "lessons": []},
+            ],
+            "missing_info": [],
+            "uncertain_fields": [],
+        }
+        normalized = normalize_ai_schedule_text_result(data, reference)
+        self.assertEqual(
+            [day["date"] for day in normalized["days"]],
+            ["2026-12-21", "2026-12-22", "2026-12-23"],
+        )
+        self.assertEqual(normalized["missing_info"], [])
+
+    def test_explicit_dates_are_preserved_and_weekends_are_excluded(self):
+        reference = date(2026, 12, 24)
+        data = {
+            "days": [
+                {"date": "2026-12-28", "weekday": "ПН", "lessons": []},
+                {"date": "2027-01-02", "weekday": "СБ", "lessons": []},
+            ],
+            "missing_info": [],
+            "uncertain_fields": [],
+        }
+        normalized = normalize_ai_schedule_text_result(data, reference)
+        self.assertEqual([day["date"] for day in normalized["days"]], ["2026-12-28"])
+
+    def test_mismatched_weekday_is_reported_instead_of_silently_corrected(self):
+        data = {
+            "days": [{"date": "2026-12-28", "weekday": "ВТ", "lessons": []}],
+            "missing_info": [],
+            "uncertain_fields": [],
+        }
+        normalized = normalize_ai_schedule_text_result(data, date(2026, 12, 24))
+        self.assertTrue(any("не совпадает" in item for item in normalized["missing_info"]))
+
+    def test_invalid_date_is_reported(self):
+        data = {
+            "days": [{"date": "2026-02-31", "weekday": "ПН", "lessons": []}],
+            "missing_info": [],
+            "uncertain_fields": [],
+        }
+        normalized = normalize_ai_schedule_text_result(data, date(2026, 2, 1))
+        self.assertEqual(normalized["days"], [])
+        self.assertTrue(any("Не удалось определить дату" in item for item in normalized["missing_info"]))
+
+    def test_missing_date_and_weekday_is_not_guessed(self):
+        data = {
+            "days": [{"date": "", "weekday": "", "lessons": []}],
+            "missing_info": [],
+            "uncertain_fields": [],
+        }
+        normalized = normalize_ai_schedule_text_result(data, date(2026, 12, 24))
+        self.assertEqual(normalized["days"], [])
+        self.assertTrue(any("ни дату, ни день недели" in item for item in normalized["missing_info"]))
 
 
 class AndroidCalendarInstructionTests(unittest.TestCase):
