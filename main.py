@@ -1011,7 +1011,7 @@ async def preview_web_schedule_import(user_id: int, raw_text: str):
     except (TypeError, ValueError, KeyError):
         local_today = datetime.now(timezone.utc).date()
     has_weekday_headings = re.search(
-        r"^\s*(?:▶\s*)?(?:ПН|ПОНЕДЕЛЬНИК|ВТ|ВТОРНИК|СР|СРЕДА|ЧТ|ЧЕТВЕРГ|ПТ|ПЯТНИЦА|СБ|СУББОТА|ВС|ВОСКРЕСЕНЬЕ)(?:\s|:|$)",
+        r"^\s*(?:▶\s*)?(?:ПН|ПОНЕДЕЛЬНИК|ВТ|ВТОРНИК|СР|СРЕДА|ЧТ|ЧЕТВЕРГ|ПТ|ПЯТНИЦА|СБ|СУББОТА|ВС|ВОСКРЕСЕНЬЕ)(?:\s|:|\.|$)",
         text_value, re.IGNORECASE | re.MULTILINE,
     )
     if has_weekday_headings:
@@ -5206,7 +5206,7 @@ async def handle_schedule(message: types.Message):
     if await handle_edit_text(message):
         return
     has_weekday_headings = re.search(
-        r"^\s*(?:▶\s*)?(?:ПН|ПОНЕДЕЛЬНИК|ВТ|ВТОРНИК|СР|СРЕДА|ЧТ|ЧЕТВЕРГ|ПТ|ПЯТНИЦА|СБ|СУББОТА|ВС|ВОСКРЕСЕНЬЕ)(?:\s|:|$)",
+        r"^\s*(?:▶\s*)?(?:ПН|ПОНЕДЕЛЬНИК|ВТ|ВТОРНИК|СР|СРЕДА|ЧТ|ЧЕТВЕРГ|ПТ|ПЯТНИЦА|СБ|СУББОТА|ВС|ВОСКРЕСЕНЬЕ)(?:\s|:|\.|$)",
         message.text, re.IGNORECASE | re.MULTILINE,
     )
     if has_weekday_headings:
