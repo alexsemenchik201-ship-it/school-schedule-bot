@@ -5924,7 +5924,7 @@ async def main():
     register_web_routes(
         app,
         bot_token=BOT_TOKEN,
-        bot_username=os.environ.get("TELEGRAM_BOT_USERNAME", "Helping_rasp_bot").lstrip("@"),
+        client_id=os.environ.get("TELEGRAM_LOGIN_CLIENT_ID", "").strip(),
         public_base_url=PUBLIC_BASE_URL,
         get_feed_token=get_feed_token,
         build_calendar_url=build_calendar_url,
