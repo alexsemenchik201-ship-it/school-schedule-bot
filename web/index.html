@@ -29,6 +29,20 @@
 <section id="empty" class="empty" hidden><div class="plus">＋</div><h2>Расписание пока пустое</h2>
 <p>Добавь расписание через Telegram-бота. После сохранения оно появится здесь автоматически.</p>
 <a class="primary" href="https://t.me/Helping_rasp_bot" target="_blank" rel="noopener noreferrer">Открыть Telegram-бота</a></section>
+<section class="import-card">
+<h2>Добавить расписание</h2>
+<p>Вставь текст расписания. Сначала мы покажем, что распознали — в календарь попадёт только то, что ты подтвердишь.</p>
+<label for="schedule-text">Текст расписания</label>
+<textarea id="schedule-text" rows="7" maxlength="12000" placeholder="Например:&#10;Неделя: 14.12 — 19.12.2026&#10;ПОНЕДЕЛЬНИК 14.12&#10;08:00 Математика&#10;09:00 Русский язык"></textarea>
+<button id="preview-import" class="primary" type="button">Проверить расписание</button>
+<p id="import-error" class="error" role="alert" hidden></p>
+<div id="import-preview" hidden aria-live="polite">
+<div id="preview-content"></div>
+<p class="hint">Черновик действует 15 минут. Проверь даты и предметы перед сохранением.</p>
+<button id="confirm-import" class="primary" type="button">Подтвердить и сохранить</button>
+<button id="cancel-import" class="plain" type="button">Отменить</button>
+</div>
+</section>
 <section class="calendar"><div><h2>Календарь телефона</h2><p>Подключи расписание к календарю и смотри уроки вместе с другими событиями.</p></div>
 <button id="calendar-link" class="secondary">Скопировать ссылку</button></section>
 </section>
