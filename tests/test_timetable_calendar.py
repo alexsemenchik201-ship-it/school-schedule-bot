@@ -877,3 +877,35 @@ class RepositorySecretHygieneTests(unittest.TestCase):
             content = path.read_text(encoding="utf-8")
             for label, pattern in patterns.items():
                 self.assertIsNone(pattern.search(content), f"Possible {label} in {path.relative_to(ROOT)}")
+
+
+
+class StandaloneDateRangeTests(unittest.TestCase):
+    def test_user_format_without_year_uses_nearest_valid_week(self):
+        source = """28.12-31.12
+
+Понедельник
+08:00–08:40 Математика
+08:40–09:20 Русский язык
+
+Вторник
+09:00–09:40 История
+
+Среда
+08:00–08:40 Физика
+"""
+        week_start, parsed = parse_week_schedule(source, reference_date=date(2026, 12, 24))
+        self.assertEqual(week_start, date(2026, 12, 28))
+        self.assertEqual(list(parsed), ["2026-12-28", "2026-12-29", "2026-12-30"])
+        self.assertEqual([len(parsed[key]) for key in parsed], [2, 1, 1])
+
+    def test_standalone_range_with_year_and_en_dash(self):
+        source = "28.12–31.12.2026\\nПонедельник\\n08:00 Математика"
+        week_start, parsed = parse_week_schedule(source, reference_date=date(2026, 12, 24))
+        self.assertEqual(week_start, date(2026, 12, 28))
+        self.assertEqual(list(parsed), ["2026-12-28"])
+
+    def test_invalid_range_does_not_silently_fall_back_to_current_week(self):
+        source = "31.02-04.03.2027\\nПонедельник\\n08:00 Математика"
+        week_start, parsed = parse_week_schedule(source, reference_date=date(2026, 12, 24))
+        self.assertNotEqual(week_start, date(2026, 12, 21))
