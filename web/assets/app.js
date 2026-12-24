@@ -31,6 +31,6 @@ previewButton.addEventListener("click",async function(){var textValue=document.g
 confirmButton.addEventListener("click",async function(){if(!importToken)return;confirmButton.disabled=true;confirmButton.textContent="Сохраняем…";try{var result=await api("/api/import/confirm",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({token:importToken})});clearImportPreview();document.getElementById("schedule-text").value="";toastMsg("Сохранено: "+result.days_saved+" дней, "+result.lessons_saved+" уроков");load()}catch(e){showImportError(e.message)}finally{confirmButton.disabled=false;confirmButton.textContent="Подтвердить и сохранить"}});
 document.getElementById("cancel-import").addEventListener("click",clearImportPreview);
 document.getElementById("theme").addEventListener("click",function(){document.documentElement.dataset.theme=document.documentElement.dataset.theme==="dark"?"light":"dark"});
-api("/api/me").then(showDashboard).catch(showLogin);
+if(!(window.Telegram&&Telegram.WebApp&&Telegram.WebApp.initData)){api("/api/me").then(showDashboard).catch(showLogin)}
 if("serviceWorker"in navigator)navigator.serviceWorker.register("/sw.js").catch(function(){});
 })();
