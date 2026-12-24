@@ -1,61 +1,89 @@
-"""Authentication tests for the web timetable."""
+"""Authentication tests for the Telegram OIDC web login."""
+import base64
 import hashlib
 import hmac
+import json
 import unittest
 
 from web_app import (
     SESSION_TTL_SECONDS, create_session_token, verify_session_token,
-    verify_telegram_login,
+    verify_telegram_id_token,
 )
 
 BOT_TOKEN = "123456:TEST_TOKEN_FOR_UNIT_TESTS_ONLY"
+N = int("f47a9e1ae36ee1b886648a1083a63dbef25f5ad5bc231add266c6638bbf410690e07bdb738d1288fc83a0e3900c0afe22177e19af288c76d4bd0dbde94172cf4fb125494c45251e7348d631c91d19d680cd220f8e7bba50238a158000ca2fbfc55bd0ad08b007ddccc831fd2dc0c298ec35aeb800cd59a631ae78d46a36eac89a6346f93aca5cb367bfe492250d9eb5c286d4c2b0997f114f61ab3692ec0adb3e2f3401926ca7f06f8bf3312090d8622e30b5e68568e75c2a860b98ed28fef6afece89b8fdc0695ff6a95f7a6b23d462f48e4e8768078440071658afcd838bb99aa8fb677d9babf1a35bff8f99af0839c433dc52f657c5a4c184008a7a34da53", 16)
+D = int("60928f21cff55cf4a721cfe7f619150af872f24ebba2a259f973986d90d1382a4780875079012624a5d3490afb612219115f699eeb6f5c57b03b309f1ba08c01b9abe3fd600fa48ad01789af1f6acde2ec2d9518bd71421d3e817d61879c5a2db33099b507338a844dc4fe2d2cff20eb63ffe6470ecad1d1942f237f63cfb4176604fd9eb0a77878cb9e47c1e23bc41e620550554f434c4e6e32ac89aa9fda5f6e55da3b25eb26666a18124c65603177996996474a83cb4e9628350578f6b9cdc0df667c7628db989362177760cfc926ee82ce510af45dafcaf2b900c07ab9cd4fbf6457064eb457e91553acce7b76ebdf79e74358c9cc38d3903ebd0c47b301", 16)
+E = 65537
+CLIENT_ID = "123456789"
+NOW = 1_800_000_000
+NONCE = "test-nonce"
 
 
-def login_payload(auth_date=1_800_000_000):
-    data = {"id": "12345", "first_name": "Test", "username": "student",
-            "auth_date": str(auth_date)}
-    check = "\n".join(k + "=" + data[k] for k in sorted(data))
-    secret = hashlib.sha256(BOT_TOKEN.encode()).digest()
-    data["hash"] = hmac.new(secret, check.encode(), hashlib.sha256).hexdigest()
-    return data
+def b64(value):
+    return base64.urlsafe_b64encode(value).rstrip(b"=").decode()
 
 
-class TelegramLoginTests(unittest.TestCase):
-    def test_valid_signature(self):
-        self.assertEqual(verify_telegram_login(
-            login_payload(), BOT_TOKEN, now=1_800_000_100), 12345)
+def make_id_token(claim_changes=None, header_changes=None):
+    header = {"alg": "RS256", "kid": "test-key", "typ": "JWT"}
+    claims = {
+        "iss": "https://oauth.telegram.org", "aud": CLIENT_ID,
+        "sub": "telegram-subject", "id": 12345, "iat": NOW,
+        "exp": NOW + 3600, "nonce": NONCE,
+    }
+    claims.update(claim_changes or {})
+    header.update(header_changes or {})
+    signing_input = b64(json.dumps(header, separators=(",", ":")).encode()) + "." + b64(
+        json.dumps(claims, separators=(",", ":")).encode()
+    )
+    digest_info = bytes.fromhex("3031300d060960864801650304020105000420") + hashlib.sha256(signing_input.encode()).digest()
+    size = (N.bit_length() + 7) // 8
+    padding = b"\xff" * (size - len(digest_info) - 3)
+    encoded = b"\x00\x01" + padding + b"\x00" + digest_info
+    signature = pow(int.from_bytes(encoded, "big"), D, N).to_bytes(size, "big")
+    return signing_input + "." + b64(signature)
 
-    def test_tampered_user_is_rejected(self):
-        data = login_payload()
-        data["id"] = "99999"
-        self.assertIsNone(verify_telegram_login(data, BOT_TOKEN, now=1_800_000_100))
 
-    def test_old_and_future_payloads_are_rejected(self):
-        self.assertIsNone(verify_telegram_login(
-            login_payload(1_700_000_000), BOT_TOKEN, now=1_800_000_100))
-        self.assertIsNone(verify_telegram_login(
-            login_payload(1_800_001_000), BOT_TOKEN, now=1_800_000_100))
+JWKS = {"keys": [{"kid": "test-key", "kty": "RSA", "use": "sig",
+                  "n": b64(N.to_bytes((N.bit_length()+7)//8, "big")),
+                  "e": b64(E.to_bytes(3, "big"))}]}
 
-    def test_bad_hash_and_id_are_rejected(self):
-        data = login_payload()
-        data["hash"] = "bad"
-        self.assertIsNone(verify_telegram_login(data, BOT_TOKEN, now=1_800_000_100))
-        data = login_payload()
-        data["id"] = "12x"
-        self.assertIsNone(verify_telegram_login(data, BOT_TOKEN, now=1_800_000_100))
+
+class TelegramOIDCTests(unittest.TestCase):
+    def verify(self, token=None, nonce=NONCE, now=NOW):
+        return verify_telegram_id_token(token or make_id_token(), CLIENT_ID, nonce, JWKS, now)
+
+    def test_accepts_valid_signed_id_token(self):
+        self.assertEqual(self.verify(), 12345)
+
+    def test_rejects_wrong_nonce_audience_and_issuer(self):
+        self.assertIsNone(self.verify(nonce="other"))
+        self.assertIsNone(self.verify(make_id_token({"aud": "wrong"})))
+        self.assertIsNone(self.verify(make_id_token({"iss": "https://attacker.example"})))
+
+    def test_rejects_expired_and_stale_tokens(self):
+        self.assertIsNone(self.verify(make_id_token({"exp": NOW - 1})))
+        self.assertIsNone(self.verify(make_id_token({"iat": NOW - 1000})))
+
+    def test_rejects_modified_signature_and_unsupported_algorithm(self):
+        token = make_id_token()
+        self.assertIsNone(self.verify(token[:-2] + "aa"))
+        self.assertIsNone(self.verify(make_id_token(header_changes={"alg": "none"})))
+
+    def test_rejects_missing_or_invalid_telegram_user_id(self):
+        self.assertIsNone(self.verify(make_id_token({"id": "12x"})))
+        self.assertIsNone(self.verify(make_id_token({"id": 0})))
 
 
 class SessionTests(unittest.TestCase):
     def test_signed_session_and_expiry(self):
-        token = create_session_token(98765, BOT_TOKEN, now=1_800_000_000)
-        self.assertEqual(verify_session_token(token, BOT_TOKEN, now=1_800_000_001), 98765)
-        self.assertIsNone(verify_session_token(
-            token, BOT_TOKEN, now=1_800_000_000 + SESSION_TTL_SECONDS))
+        token = create_session_token(98765, BOT_TOKEN, now=NOW)
+        self.assertEqual(verify_session_token(token, BOT_TOKEN, now=NOW + 1), 98765)
+        self.assertIsNone(verify_session_token(token, BOT_TOKEN, now=NOW + SESSION_TTL_SECONDS))
 
     def test_tampering_and_other_bot_secret_are_rejected(self):
-        token = create_session_token(98765, BOT_TOKEN, now=1_800_000_000)
-        self.assertIsNone(verify_session_token(token + "x", BOT_TOKEN, now=1_800_000_001))
-        self.assertIsNone(verify_session_token(token, "other-secret", now=1_800_000_001))
+        token = create_session_token(98765, BOT_TOKEN, now=NOW)
+        self.assertIsNone(verify_session_token(token + "x", BOT_TOKEN, now=NOW + 1))
+        self.assertIsNone(verify_session_token(token, "other-secret", now=NOW + 1))
 
 
 if __name__ == "__main__":
