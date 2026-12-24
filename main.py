@@ -961,6 +961,53 @@ async def preview_web_schedule_import(user_id: int, raw_text: str):
             "expires_at": expires.isoformat()}
 
 
+async def preview_web_schedule_edit(user_id: int, day_key: str, lessons):
+    """Validate edited lessons and create the same short-lived confirmation draft."""
+    try:
+        day = date.fromisoformat(day_key)
+    except (TypeError, ValueError):
+        raise ValueError("Некорректная дата.")
+    if day.isoformat() != day_key or day.weekday() >= 5:
+        raise ValueError("Редактировать можно только учебные дни с понедельника по пятницу.")
+    if not isinstance(lessons, list) or len(lessons) > 15:
+        raise ValueError("В одном дне может быть не больше 15 уроков.")
+    cleaned = []
+    for item in lessons:
+        if not isinstance(item, dict):
+            raise ValueError("Проверь поля уроков.")
+        start, end = str(item.get("start", "")), str(item.get("end", ""))
+        subject = str(item.get("subject", "")).strip()
+        teacher = str(item.get("teacher", "")).strip()
+        room = str(item.get("room", "")).strip()
+        try:
+            start_time, end_time = time.fromisoformat(start), time.fromisoformat(end)
+        except ValueError:
+            raise ValueError("Время укажи в формате ЧЧ:ММ.")
+        if (not re.fullmatch(r"\d{2}:\d{2}", start)
+                or not re.fullmatch(r"\d{2}:\d{2}", end)
+                or end_time <= start_time):
+            raise ValueError("Время окончания должно быть позже начала.")
+        if not subject or len(subject) > 120 or len(teacher) > 120 or len(room) > 30:
+            raise ValueError("Проверь название предмета, учителя и номер кабинета.")
+        cleaned.append({"start": start, "end": end, "subject": subject,
+                        "teacher": teacher, "room": room, "description": ""})
+    cleaned.sort(key=lambda item: item["start"])
+    token = secrets.token_urlsafe(32)
+    expires = datetime.now(timezone.utc) + timedelta(minutes=15)
+    schedules = {day_key: cleaned}
+    async with database_connection() as db:
+        await db.execute("DELETE FROM pending_web_imports WHERE user_id = ?", (user_id,))
+        await db.execute(
+            "INSERT INTO pending_web_imports(token,user_id,schedules_json,expires_at) VALUES(?,?,?,?)",
+            (token, user_id, json.dumps(schedules, ensure_ascii=False), expires.isoformat()),
+        )
+        await db.commit()
+    return {"token": token, "mode": "edit", "days": [{
+        "date": day_key, "lessons": cleaned,
+        "warnings": schedule_quality_warnings(cleaned)[:10] if cleaned else [],
+    }], "total_lessons": len(cleaned), "expires_at": expires.isoformat()}
+
+
 async def confirm_web_schedule_import(user_id: int, token: str):
     """Atomically consume a web draft, preserve history and notify about changed days."""
     if not isinstance(token, str) or not re.fullmatch(r"[A-Za-z0-9_-]{32,64}", token):
