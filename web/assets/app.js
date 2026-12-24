@@ -1,0 +1,20 @@
+(function(){
+"use strict";
+var welcome=document.getElementById("welcome"),dashboard=document.getElementById("dashboard"),schedule=document.getElementById("schedule"),empty=document.getElementById("empty"),status=document.getElementById("status"),toast=document.getElementById("toast"),view="today";
+function iso(d){return d.getFullYear()+"-"+String(d.getMonth()+1).padStart(2,"0")+"-"+String(d.getDate()).padStart(2,"0")}
+function monday(d){var x=new Date(d.getFullYear(),d.getMonth(),d.getDate());x.setDate(x.getDate()-((x.getDay()+6)%7));return x}
+function esc(v){return String(v==null?"":v).replace(/[&<>"']/g,function(c){return {"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]})}
+function toastMsg(s){toast.textContent=s;toast.classList.add("show");setTimeout(function(){toast.classList.remove("show")},2400)}
+async function api(url,opts){var r=await fetch(url,Object.assign({credentials:"same-origin"},opts||{}));if(r.status===401){welcome.hidden=false;dashboard.hidden=true;throw Error("Нужно войти снова")}if(!r.ok)throw Error("Не удалось выполнить запрос");return r.json()}
+function showLogin(){welcome.hidden=false;dashboard.hidden=true}
+function showDashboard(){welcome.hidden=true;dashboard.hidden=false;document.getElementById("date-label").textContent=new Intl.DateTimeFormat("ru-RU",{weekday:"long",day:"numeric",month:"long"}).format(new Date());load()}
+function lesson(x){var meta=[x.teacher,x.room?"каб. "+x.room:""].filter(Boolean).join(" · ");return '<div class="lesson"><div class="time">'+esc(x.start)+'–'+esc(x.end)+'</div><div><div class="subject">'+esc(x.subject||"Урок")+'</div>'+(meta?'<div class="meta">'+esc(meta)+'</div>':"")+'</div></div>'}
+async function load(){var now=new Date(),from=view==="today"?now:monday(now),to=view==="today"?now:new Date(from.getFullYear(),from.getMonth(),from.getDate()+6);status.textContent="Загружаем расписание…";try{var data=await api("/api/schedule?from="+iso(from)+"&to="+iso(to));var days=data.days||[];status.textContent=view==="today"?"Твои уроки на сегодня":"Твоя неделя";schedule.innerHTML=days.map(function(d){var dt=new Date(d.date+"T12:00:00"),lessons=d.lessons||[],label=new Intl.DateTimeFormat("ru-RU",{weekday:"long",day:"numeric",month:"long"}).format(dt);return '<article class="day"><div class="day-head"><h2>'+esc(label)+'</h2><span>'+lessons.length+' уроков</span></div>'+(lessons.length?lessons.map(lesson).join(""):'<p class="meta">На этот день уроков нет.</p>')+'</article>'}).join("");empty.hidden=days.length>0;if(!days.length)empty.querySelector("h2").textContent=view==="today"?"На сегодня расписания нет":"Расписание пока пустое"}catch(e){status.textContent=e.message}}
+window.onTelegramAuth=async function(user){var err=document.getElementById("login-error");err.hidden=true;try{await api("/auth/telegram",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(user)});await api("/api/me");showDashboard()}catch(e){err.textContent="Не удалось подтвердить вход. Обнови страницу и попробуй ещё раз.";err.hidden=false}};
+document.querySelectorAll(".tab").forEach(function(b){b.addEventListener("click",function(){view=b.dataset.view;document.querySelectorAll(".tab").forEach(function(x){x.classList.toggle("active",x===b)});load()})});
+document.getElementById("logout").addEventListener("click",async function(){try{await api("/auth/logout",{method:"POST"})}catch(e){}showLogin()});
+document.getElementById("calendar-link").addEventListener("click",async function(){try{var x=await api("/api/calendar");if(navigator.clipboard&&navigator.clipboard.writeText){await navigator.clipboard.writeText(x.url);toastMsg("Ссылка скопирована")}else{window.prompt("Скопируй ссылку:",x.url)}}catch(e){toastMsg(e.message)}});
+document.getElementById("theme").addEventListener("click",function(){document.documentElement.dataset.theme=document.documentElement.dataset.theme==="dark"?"light":"dark"});
+api("/api/me").then(showDashboard).catch(showLogin);
+if("serviceWorker"in navigator)navigator.serviceWorker.register("/sw.js").catch(function(){});
+})();
