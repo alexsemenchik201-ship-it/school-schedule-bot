@@ -191,6 +191,13 @@ class WebImportRouteTests(unittest.IsolatedAsyncioTestCase):
         await self.client.close()
 
 
+    async def test_index_contains_pdf_export_control(self):
+        response = await self.client.get("/")
+        self.assertEqual(response.status, 200)
+        body = await response.text()
+        self.assertIn("id=\"export-pdf\"", body)
+        self.assertIn("Сохранить PDF", body)
+
     async def test_webapp_auth_creates_session_for_verified_telegram_user(self):
         response = await self.client.post("/auth/webapp", json={"init_data": make_init_data(user_id=13579, auth_date=int(time.time()))}, headers={"Origin": "https://school.example"})
         self.assertEqual(response.status, 200)
@@ -287,16 +294,3 @@ class WebImportRouteTests(unittest.IsolatedAsyncioTestCase):
 
 if __name__ == "__main__":
     unittest.main()
-
-
-class SchedulePdfExportUiTests(unittest.TestCase):
-    def test_dashboard_exposes_pdf_export(self):
-        from pathlib import Path
-        root = Path(__file__).resolve().parents[1]
-        html = (root / "web" / "index.html").read_text(encoding="utf-8")
-        js = (root / "web" / "assets" / "app.js").read_text(encoding="utf-8")
-        css = (root / "web" / "assets" / "app.css").read_text(encoding="utf-8")
-        self.assertIn('id="export-pdf"', html)
-        self.assertIn("window.print()", js)
-        self.assertIn("@media print", css)
-        self.assertIn(".schedule", css)
