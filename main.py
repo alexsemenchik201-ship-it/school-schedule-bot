@@ -975,6 +975,13 @@ async def preview_web_schedule_edit(user_id: int, day_key: str, lessons):
         raise ValueError("Некорректная дата.")
     if day.isoformat() != day_key or day.weekday() >= 5:
         raise ValueError("Редактировать можно только учебные дни с понедельника по пятницу.")
+    async with database_connection() as db:
+        cursor = await db.execute(
+            "SELECT 1 FROM schedules WHERE user_id = ? AND schedule_date = ?",
+            (user_id, day_key),
+        )
+        if not await cursor.fetchone():
+            raise ValueError("На эту дату ещё нет расписания. Сначала добавь его через импорт.")
     if not isinstance(lessons, list) or len(lessons) > 15:
         raise ValueError("В одном дне может быть не больше 15 уроков.")
     cleaned = []
