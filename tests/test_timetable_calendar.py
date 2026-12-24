@@ -896,14 +896,38 @@ class StandaloneDateRangeTests(unittest.TestCase):
 """
         week_start, parsed = parse_week_schedule(source, reference_date=date(2026, 12, 24))
         self.assertEqual(week_start, date(2026, 12, 28))
-        self.assertEqual(list(parsed), ["2026-12-28", "2026-12-29", "2026-12-30"])
+        self.assertEqual(list(parsed), [date(2026, 12, 28), date(2026, 12, 29), date(2026, 12, 30)])
         self.assertEqual([len(parsed[key]) for key in parsed], [2, 1, 1])
 
     def test_standalone_range_with_year_and_en_dash(self):
         source = "28.12–31.12.2026\\nПонедельник\\n08:00 Математика"
         week_start, parsed = parse_week_schedule(source, reference_date=date(2026, 12, 24))
         self.assertEqual(week_start, date(2026, 12, 28))
-        self.assertEqual(list(parsed), ["2026-12-28"])
+        self.assertEqual(list(parsed), [date(2026, 12, 28)])
+
+    def test_russian_month_name_range(self):
+        source = """с 28 декабря по 31 декабря 2026
+Понедельник
+08:00 Математика"""
+        week_start, parsed = parse_week_schedule(source, reference_date=date(2026, 12, 24))
+        self.assertEqual(week_start, date(2026, 12, 28))
+        self.assertIn(date(2026, 12, 28), parsed)
+
+    def test_short_month_range(self):
+        source = """28–31 дек. 2026
+Понедельник
+08:00 Математика"""
+        week_start, parsed = parse_week_schedule(source, reference_date=date(2026, 12, 24))
+        self.assertEqual(week_start, date(2026, 12, 28))
+        self.assertIn(date(2026, 12, 28), parsed)
+
+    def test_date_range_with_explicit_years_across_new_year(self):
+        source = """28.12.2026–03.01.2027
+Понедельник
+08:00 Математика"""
+        week_start, parsed = parse_week_schedule(source, reference_date=date(2026, 12, 24))
+        self.assertEqual(week_start, date(2026, 12, 28))
+        self.assertIn(date(2026, 12, 28), parsed)
 
     def test_invalid_range_does_not_silently_fall_back_to_current_week(self):
         source = "31.02-04.03.2027\\nПонедельник\\n08:00 Математика"
