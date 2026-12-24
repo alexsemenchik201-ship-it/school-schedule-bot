@@ -9,7 +9,7 @@ from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
 
 from web_app import (
-    SESSION_COOKIE, SESSION_TTL_SECONDS, create_session_token, verify_session_token,
+    SESSION_COOKIE, SESSION_TTL_SECONDS, create_session_token, verify_session_token, verify_session_claims,
     verify_telegram_id_token, verify_telegram_webapp_init_data, register_web_routes, _consume_login_nonce,
 )
 
@@ -126,6 +126,21 @@ class WebImportRouteTests(unittest.IsolatedAsyncioTestCase):
         self.preview_calls = []
         self.confirm_calls = []
         self.edit_calls = []
+        self.revoked_sessions = set()
+        self.registered_sessions = []
+        self.revoked_users = []
+
+        async def register_session(user_id, session_id, expires_at):
+            self.registered_sessions.append((user_id, session_id, expires_at))
+
+        async def is_session_active(session_id, user_id):
+            return session_id not in self.revoked_sessions
+
+        async def revoke_session(session_id):
+            self.revoked_sessions.add(session_id)
+
+        async def revoke_all_sessions(user_id):
+            self.revoked_users.append(user_id)
 
         async def get_feed_token(user_id):
             return "x" * 43
@@ -157,6 +172,10 @@ class WebImportRouteTests(unittest.IsolatedAsyncioTestCase):
             preview_schedule_import=preview,
             preview_schedule_edit=preview_edit,
             confirm_schedule_import=confirm,
+            register_session=register_session,
+            is_session_active=is_session_active,
+            revoke_session=revoke_session,
+            revoke_all_sessions=revoke_all_sessions,
         )
         self.client = TestClient(TestServer(app))
         await self.client.start_server()
@@ -175,6 +194,22 @@ class WebImportRouteTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(response.status, 200)
         from web_app import verify_session_token
         self.assertEqual(verify_session_token(response.cookies[SESSION_COOKIE].value, BOT_TOKEN), 13579)
+        self.assertEqual(self.registered_sessions[-1][0], 13579)
+
+    async def test_logout_revokes_server_side_session(self):
+        claims = verify_session_claims(self.cookie, BOT_TOKEN)
+        response = await self.client.post("/auth/logout", headers=self.headers)
+        self.assertEqual(response.status, 200)
+        self.assertIn(claims["session_id"], self.revoked_sessions)
+        denied = await self.client.get("/api/me", headers={"Cookie": SESSION_COOKIE + "=" + self.cookie})
+        self.assertEqual(denied.status, 401)
+
+    async def test_logout_all_revokes_all_user_sessions(self):
+        response = await self.client.post("/auth/logout-all", headers=self.headers)
+        self.assertEqual(response.status, 200)
+        self.assertEqual(self.revoked_users, [24680])
+        denied = await self.client.get("/api/me", headers={"Cookie": SESSION_COOKIE + "=" + self.cookie})
+        self.assertEqual(denied.status, 401)
 
     async def test_webapp_auth_rejects_invalid_origin_and_tampering(self):
         denied = await self.client.post("/auth/webapp", json={"init_data": make_init_data(auth_date=int(time.time()))}, headers={"Origin": "https://attacker.example"})
