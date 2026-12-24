@@ -1376,15 +1376,15 @@ def health_monitor_transition(failure_count: int, was_unhealthy: bool, healthy: 
         if was_unhealthy:
             return 0, False, (
                 "✅ <b>Мониторинг:</b> бот восстановился. База данных и хранилище "
-                "снова доступны, Telegram API отвечает, получение сообщений работает."
+                "снова доступны, процесс получения сообщений работает."
             )
         return 0, False, None
 
     failure_count += 1
     if not was_unhealthy and failure_count >= failure_threshold:
         return failure_count, True, (
-            "🚨 <b>Мониторинг:</b> обнаружена проблема в базе, хранилище, Telegram API "
-            "или получении сообщений. Две проверки подряд завершились ошибкой. Проверь логи Railway."
+            "🚨 <b>Мониторинг:</b> обнаружена проблема в базе или хранилище "
+            "или процессе получения сообщений. Две проверки подряд завершились ошибкой. Проверь логи Railway."
         )
     return failure_count, was_unhealthy, None
 
@@ -1396,7 +1396,10 @@ async def health_monitor_worker(interval_seconds: int = 300, failure_threshold: 
     owner_id = int(ADMIN_USER_ID) if ADMIN_USER_ID.isdigit() else None
     while True:
         try:
-            status = await get_health_status()
+            # Long polling already monitors Telegram connectivity and retries transient 5xx/network failures.
+            # Avoid a second getMe request every five minutes: it adds noise and can report a transient
+            # Telegram outage as an application failure while the polling worker is recovering.
+            status = await get_health_status(check_telegram=False)
             failure_count, was_unhealthy, notification = health_monitor_transition(
                 failure_count, was_unhealthy, status.get("status") == "ok",
                 failure_threshold,
