@@ -2624,14 +2624,33 @@ async def confirm_calendar_link_rotation(callback: CallbackQuery):
     await callback.answer("Ссылка заменена. Старая больше не работает.")
     if callback.message:
         await callback.message.edit_reply_markup(reply_markup=None)
-        await callback.message.answer(
-            "✅ <b>Новая ссылка календаря создана</b>\n\n"
-            f"<code>{html.escape(new_url)}</code>\n\n"
-            "Добавь её заново в календарь на своём устройстве. Старая ссылка отозвана, "
-            "а расписание осталось на месте. Не пересылай ссылку другим.",
-            parse_mode=ParseMode.HTML,
-            reply_markup=subscription_keyboard(new_url),
-        )
+        device = await get_user_device(owner_id)
+        if not device:
+            await callback.message.answer(
+                "✅ <b>Новая ссылка календаря создана</b>\n\n"
+                f"<code>{html.escape(new_url)}</code>\n"
+                "Нажми на ссылку, чтобы скопировать 👆\n\n"
+                "Старая ссылка отозвана, а расписание осталось на месте. "
+                "Сначала выбери устройство командой /device, затем открой /subscribe "
+                "и следуй инструкции. Не пересылай ссылку другим.",
+                parse_mode=ParseMode.HTML,
+                reply_markup=subscription_keyboard(new_url),
+            )
+        else:
+            await callback.message.answer(
+                "✅ <b>Новая ссылка календаря создана</b>\n\n"
+                "Старая ссылка уже отключена. Расписание и события сохранены. "
+                "Теперь подключи новую ссылку заново:\n\n"
+                + device_calendar_instructions(device)
+                + "\n\n"
+                + f"<code>{html.escape(new_url)}</code>\n"
+                + "Нажми на ссылку, чтобы скопировать 👆\n\n"
+                + "После открытия подтверди добавление подписного календаря. "
+                "Если появится выбор приложения, выбери системный календарь iPhone. "
+                "Не пересылай ссылку другим.",
+                parse_mode=ParseMode.HTML,
+                reply_markup=subscription_keyboard(new_url),
+            )
 
 
 @dp.callback_query(F.data.startswith("calendarrotate:cancel:"))
