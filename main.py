@@ -1113,6 +1113,7 @@ async def confirm_web_schedule_import(user_id: int, token: str):
         for day_key, lessons in schedules.items():
             problems = schedule_validation_errors(lessons)
             if problems:
+                await db.rollback()
                 raise ValueError(f"Черновик содержит ошибки на {day_key}: " + " ".join(problems))
             cursor = await db.execute(
                 "SELECT lessons_json FROM schedules WHERE user_id=? AND schedule_date=?",
@@ -3492,7 +3493,7 @@ async def show_recognized_schedule(user_id: int, days: dict, status, quality_war
             await status.edit_text(
                 f"⚠️ Не могу предложить это расписание для сохранения ({schedule_date.strftime('%d.%m.%Y')}): "
                 + html.escape(" ".join(problems))
-                + "\\nПроверь фото или отправь более чёткое изображение."
+                + "\nПроверь фото или отправь более чёткое изображение."
             )
             return
     blocking_photo_issues = [
@@ -4968,7 +4969,11 @@ async def handle_schedule(message: types.Message):
         if not week_start or not week_schedules:
             await message.answer("Не удалось распознать расписание недели. Проверь заголовок и строки дней.")
             return
-        await stage_week(message.from_user.id, week_schedules)
+        try:
+            await stage_week(message.from_user.id, week_schedules)
+        except ValueError as exc:
+            await message.answer("⚠️ Не могу принять расписание. " + html.escape(str(exc)))
+            return
         preview = ["<b>Проверь расписание на неделю (понедельник–пятница):</b>"]
         total = 0
         for day_date, lessons in sorted(week_schedules.items()):
