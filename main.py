@@ -279,12 +279,12 @@ def parse_week_schedule(text: str, reference_date: date | None = None):
     """Parse dated or weekday-only timetable text; date-less weeks anchor to the current local week."""
     if reference_date is None:
         reference_date = date.today()
-    header = re.search(r"Неделя:\\s*(\\d{1,2})\\.(\\d{1,2})\\s*[—–-]\\s*(\\d{1,2})\\.(\\d{1,2})\\.(\\d{4})", text, re.IGNORECASE)
+    header = re.search(r"Неделя:\s*(\d{1,2})\.(\d{1,2})\s*[—–-]\s*(\d{1,2})\.(\d{1,2})\.(\d{4})", text, re.IGNORECASE)
     day_pattern = re.compile(
-        r"^\\s*(?:▶\\s*)?(ПН|ПОНЕДЕЛЬНИК|ВТ|ВТОРНИК|СР|СРЕДА|ЧТ|ЧЕТВЕРГ|ПТ|ПЯТНИЦА|СБ|СУББОТА|ВС|ВОСКРЕСЕНЬЕ)(?:\\s+(\\d{1,2})[./](\\d{1,2})(?:[./](\\d{4}))?)?(?:\\s*[—–-]\\s*(.*))?\\s*$",
+        r"^\s*(?:▶\s*)?(ПН|ПОНЕДЕЛЬНИК|ВТ|ВТОРНИК|СР|СРЕДА|ЧТ|ЧЕТВЕРГ|ПТ|ПЯТНИЦА|СБ|СУББОТА|ВС|ВОСКРЕСЕНЬЕ)(?:\s+(\d{1,2})[./](\d{1,2})(?:[./](\d{4}))?)?(?:\s*[—–-]\s*(.*))?\s*$",
         re.IGNORECASE,
     )
-    lesson_pattern = re.compile(r"^\\s*(?:\\d+\\.\\s*)?(\\d{1,2}):(\\d{2})\\s+(.+?)\\s*$")
+    lesson_pattern = re.compile(r"^\s*(?:\d+\.\s*)?(\d{1,2}):(\d{2})\s+(.+?)\s*$")
     day_codes = {"ПН": 0, "ПОНЕДЕЛЬНИК": 0, "ВТ": 1, "ВТОРНИК": 1, "СР": 2, "СРЕДА": 2, "ЧТ": 3, "ЧЕТВЕРГ": 3, "ПТ": 4, "ПЯТНИЦА": 4, "СБ": 5, "СУББОТА": 5, "ВС": 6, "ВОСКРЕСЕНЬЕ": 6}
 
     day_headers = [match for line in text.splitlines() if (match := day_pattern.match(line))]
@@ -1008,7 +1008,7 @@ async def preview_web_schedule_import(user_id: int, raw_text: str):
         local_today = datetime.now(timezone.utc).date()
     week_start, week_schedules = parse_week_schedule(text_value, reference_date=local_today)
     has_weekday_headings = re.search(
-        r"^\\s*(?:▶\\s*)?(?:ПН|ПОНЕДЕЛЬНИК|ВТ|ВТОРНИК|СР|СРЕДА|ЧТ|ЧЕТВЕРГ|ПТ|ПЯТНИЦА|СБ|СУББОТА|ВС|ВОСКРЕСЕНЬЕ)(?:\\s|$)",
+        r"^\s*(?:▶\s*)?(?:ПН|ПОНЕДЕЛЬНИК|ВТ|ВТОРНИК|СР|СРЕДА|ЧТ|ЧЕТВЕРГ|ПТ|ПЯТНИЦА|СБ|СУББОТА|ВС|ВОСКРЕСЕНЬЕ)(?:\s|$)",
         text_value, re.IGNORECASE | re.MULTILINE,
     )
     if has_weekday_headings:
@@ -4989,7 +4989,7 @@ async def handle_schedule(message: types.Message):
     if await handle_edit_text(message):
         return
     has_weekday_headings = re.search(
-        r"^\\s*(?:▶\\s*)?(?:ПН|ПОНЕДЕЛЬНИК|ВТ|ВТОРНИК|СР|СРЕДА|ЧТ|ЧЕТВЕРГ|ПТ|ПЯТНИЦА|СБ|СУББОТА|ВС|ВОСКРЕСЕНЬЕ)(?:\\s|$)",
+        r"^\s*(?:▶\s*)?(?:ПН|ПОНЕДЕЛЬНИК|ВТ|ВТОРНИК|СР|СРЕДА|ЧТ|ЧЕТВЕРГ|ПТ|ПЯТНИЦА|СБ|СУББОТА|ВС|ВОСКРЕСЕНЬЕ)(?:\s|$)",
         message.text, re.IGNORECASE | re.MULTILINE,
     )
     if has_weekday_headings:
