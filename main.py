@@ -1035,6 +1035,15 @@ async def confirm_web_schedule_import(user_id: int, token: str):
             )
             old = await cursor.fetchone()
             encoded = json.dumps(lessons, ensure_ascii=False)
+            if not lessons:
+                if old:
+                    await save_history_snapshot(db, user_id, day_key, old[0])
+                    changed.append((day_key, old[0], lessons))
+                await db.execute(
+                    "DELETE FROM schedules WHERE user_id=? AND schedule_date=?",
+                    (user_id, day_key),
+                )
+                continue
             if old and old[0] != encoded:
                 await save_history_snapshot(db, user_id, day_key, old[0])
                 changed.append((day_key, old[0], lessons))
