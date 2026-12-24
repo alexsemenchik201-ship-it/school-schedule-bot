@@ -9,7 +9,7 @@ from aiohttp.test_utils import TestClient, TestServer
 
 from web_app import (
     SESSION_COOKIE, SESSION_TTL_SECONDS, create_session_token, verify_session_token,
-    verify_telegram_id_token, register_web_routes,
+    verify_telegram_id_token, register_web_routes, _consume_login_nonce,
 )
 
 BOT_TOKEN = "123456:TEST_TOKEN_FOR_UNIT_TESTS_ONLY"
@@ -51,6 +51,12 @@ JWKS = {"keys": [{"kid": "test-key", "kty": "RSA", "use": "sig",
 
 
 class TelegramOIDCTests(unittest.TestCase):
+    def test_login_nonce_is_single_use_and_expires(self):
+        self.assertTrue(_consume_login_nonce("nonce-test-a", now=100))
+        self.assertFalse(_consume_login_nonce("nonce-test-a", now=101))
+        self.assertTrue(_consume_login_nonce("nonce-test-b", now=100))
+        self.assertTrue(_consume_login_nonce("nonce-test-a", now=701))
+
     def verify(self, token=None, nonce=NONCE, now=NOW):
         return verify_telegram_id_token(token or make_id_token(), CLIENT_ID, nonce, JWKS, now)
 
