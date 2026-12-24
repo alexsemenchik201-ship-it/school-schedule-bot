@@ -40,3 +40,22 @@ main{flex:1;padding:30px 0 50px}.welcome{background:var(--surface);border:1px so
 .remove-lesson{border:0;border-radius:9px;background:transparent;color:#b42318;padding:8px;font-size:12px}
 .day-editor>button{margin:14px 8px 0 0}
 @media(max-width:650px){.day-head{flex-wrap:wrap}.edit-row{grid-template-columns:1fr 1fr;gap:9px}.edit-row .wide{grid-column:1/-1}.remove-lesson{justify-self:start}.day-editor>button{width:100%;margin:8px 0 0}}
+
+@media print{
+  @page{size:A4;margin:14mm}
+  body{background:#fff!important;color:#111!important;min-height:0}
+  .shell{width:100%;min-height:0;margin:0;display:block}
+  .topbar,footer,.account-actions,.tabs,#status,#empty,.import-card,.calendar,#toast{display:none!important}
+  main{padding:0!important}
+  #dashboard{display:block!important}
+  .heading{display:block;margin:0 0 14px}
+  .heading .eyebrow{display:none}
+  .heading h1{font-size:24px;color:#111}
+  .heading .lead{font-size:12px;margin:6px 0 0;color:#444}
+  .schedule{display:block}
+  .day{background:#fff!important;color:#111!important;border:1px solid #ddd!important;border-radius:8px!important;padding:12px!important;margin:0 0 10px!important;box-shadow:none!important;break-inside:avoid;page-break-inside:avoid}
+  .day h2,.subject,.time{color:#111!important}
+  .day-head span,.meta{color:#555!important}
+  .lesson{break-inside:avoid;page-break-inside:avoid;padding:8px 0!important}
+  .day-head .edit-day{display:none!important}
+}
