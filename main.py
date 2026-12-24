@@ -284,7 +284,7 @@ def parse_week_schedule(text: str, reference_date: date | None = None):
         r"^\s*(?:▶\s*)?(ПН|ПОНЕДЕЛЬНИК|ВТ|ВТОРНИК|СР|СРЕДА|ЧТ|ЧЕТВЕРГ|ПТ|ПЯТНИЦА|СБ|СУББОТА|ВС|ВОСКРЕСЕНЬЕ)(?:\s+(\d{1,2})[./](\d{1,2})(?:[./](\d{4}))?)?(?:\s*[—–-]\s*(.*))?\s*$",
         re.IGNORECASE,
     )
-    lesson_pattern = re.compile(r"^\s*(?:\d+\.\s*)?(\d{1,2}):(\d{2})\s+(.+?)\s*$")
+    lesson_pattern = re.compile(r"^\s*(?:\d+\.\s*)?(\d{1,2}):(\d{2})(?:\s*[–—-]\s*(\d{1,2}):(\d{2}))?\s+(.+?)\s*$")
     day_codes = {"ПН": 0, "ПОНЕДЕЛЬНИК": 0, "ВТ": 1, "ВТОРНИК": 1, "СР": 2, "СРЕДА": 2, "ЧТ": 3, "ЧЕТВЕРГ": 3, "ПТ": 4, "ПЯТНИЦА": 4, "СБ": 5, "СУББОТА": 5, "ВС": 6, "ВОСКРЕСЕНЬЕ": 6}
 
     day_headers = [match for line in text.splitlines() if (match := day_pattern.match(line))]
@@ -374,11 +374,15 @@ def parse_week_schedule(text: str, reference_date: date | None = None):
         hour, minute = int(lm.group(1)), int(lm.group(2))
         try:
             start_dt = datetime.combine(current_date, time(hour, minute))
-            end_dt = start_dt + timedelta(minutes=40)
+            if lm.group(3) is not None:
+                end_dt = datetime.combine(current_date, time(int(lm.group(3)), int(lm.group(4))))
+            else:
+                end_dt = start_dt + timedelta(minutes=40)
             start_value, end_value = start_dt.strftime("%H:%M"), end_dt.strftime("%H:%M")
         except ValueError:
-            start_value, end_value = f"{hour:02d}:{minute:02d}", ""
-        subject = lm.group(3).strip()
+            start_value = f"{hour:02d}:{minute:02d}"
+            end_value = f"{int(lm.group(3)):02d}:{int(lm.group(4)):02d}" if lm.group(3) is not None else ""
+        subject = lm.group(5).strip()
         if "базовое" in current_meta:
             subject = f"[Базовое] {subject}"
         parsed[current_date].append({"start": start_value, "end": end_value, "subject": subject, "teacher": "", "room": "", "description": ""})
