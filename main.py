@@ -3486,6 +3486,26 @@ async def cleanup_worker():
 async def show_recognized_schedule(user_id: int, days: dict, status, quality_warnings=None):
     """Stage an unambiguous schedule and show the existing confirmation preview."""
     quality_warnings = quality_warnings or []
+    for schedule_date, lessons in days.items():
+        problems = schedule_validation_errors(lessons)
+        if problems:
+            await status.edit_text(
+                f"⚠️ Не могу предложить это расписание для сохранения ({schedule_date.strftime('%d.%m.%Y')}): "
+                + html.escape(" ".join(problems))
+                + "\\nПроверь фото или отправь более чёткое изображение."
+            )
+            return
+    blocking_photo_issues = [
+        warning for warning in quality_warnings
+        if "Не удалось точно определить время урока" in warning
+        or "Проверь время или название урока" in warning
+    ]
+    if blocking_photo_issues:
+        await status.edit_text(
+            "⚠️ Не удалось надёжно распознать время или предмет на фото. "
+            "Не буду сохранять неполное расписание. Отправь более чёткое фото."
+        )
+        return
     if len(days) == 1:
         schedule_date, lessons = next(iter(days.items()))
         async with database_connection() as db:
@@ -3525,7 +3545,11 @@ async def show_recognized_schedule(user_id: int, days: dict, status, quality_war
     if any(d < monday or d > monday + timedelta(days=5) for d in ordered_dates):
         await status.edit_text("На фото обнаружены даты из разных учебных недель. Отправь фото отдельно для каждой недели.")
         return
-    await stage_week(user_id, days)
+    try:
+        await stage_week(user_id, days)
+    except ValueError as exc:
+        await status.edit_text("⚠️ Не могу принять расписание. " + html.escape(str(exc)))
+        return
     lines = ["<b>Проверь распознанное расписание на неделю:</b>"]
     total = 0
     for day_date, lessons in sorted(days.items()):
