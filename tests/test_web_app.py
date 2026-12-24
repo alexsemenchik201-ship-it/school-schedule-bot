@@ -94,6 +94,7 @@ class WebImportRouteTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.preview_calls = []
         self.confirm_calls = []
+        self.edit_calls = []
 
         async def get_feed_token(user_id):
             return "x" * 43
@@ -105,6 +106,11 @@ class WebImportRouteTests(unittest.IsolatedAsyncioTestCase):
             self.preview_calls.append((user_id, text))
             return {"token": "draft_token_123456789012345678901234567890",
                     "mode": "day", "days": [], "total_lessons": 1}
+
+        async def preview_edit(user_id, day_key, lessons):
+            self.edit_calls.append((user_id, day_key, lessons))
+            return {"token": "draft_token_123456789012345678901234567890",
+                    "mode": "edit", "days": [], "total_lessons": len(lessons)}
 
         async def confirm(user_id, token):
             self.confirm_calls.append((user_id, token))
@@ -118,6 +124,7 @@ class WebImportRouteTests(unittest.IsolatedAsyncioTestCase):
             build_calendar_url=lambda token: "https://school.example/calendar.ics?token=" + token,
             get_user_schedules=get_user_schedules,
             preview_schedule_import=preview,
+            preview_schedule_edit=preview_edit,
             confirm_schedule_import=confirm,
         )
         self.client = TestClient(TestServer(app))
@@ -153,6 +160,17 @@ class WebImportRouteTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(response.status, 200)
         self.assertEqual(self.confirm_calls[0][0], 24680)
+
+
+    async def test_edit_preview_uses_authenticated_user_identity(self):
+        response = await self.client.post(
+            "/api/edit/preview",
+            json={"date": "2026-12-24", "lessons": [{"start": "08:00", "end": "08:40", "subject": "Математика"}]},
+            headers=self.headers,
+        )
+        self.assertEqual(response.status, 200)
+        self.assertEqual(self.edit_calls[0][0], 24680)
+        self.assertEqual(self.edit_calls[0][1], "2026-12-24")
 
     async def test_import_endpoints_reject_cross_origin_requests(self):
         response = await self.client.post(
