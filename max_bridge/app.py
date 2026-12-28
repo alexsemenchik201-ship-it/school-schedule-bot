@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+from contextlib import closing
 import sqlite3
 import time
 from pathlib import Path
@@ -35,7 +36,7 @@ def _connect(database_path: str) -> sqlite3.Connection:
 def _initialize_store(database_path: str) -> None:
     if database_path != ":memory:":
         Path(database_path).parent.mkdir(parents=True, exist_ok=True)
-    with _connect(database_path) as connection:
+    with closing(_connect(database_path)) as connection, connection:
         connection.execute("PRAGMA journal_mode = WAL")
         connection.execute(
             """
