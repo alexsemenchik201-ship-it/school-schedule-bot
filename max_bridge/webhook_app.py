@@ -67,11 +67,17 @@ def parse_max_update(
     if not isinstance(recipient, dict) or not isinstance(sender, dict) or not isinstance(body, dict):
         raise WebhookRejected("message fields are incomplete")
 
-    chat_id_value = recipient.get("chat_id")
+    chat_id_value = recipient.get("chat_id", update.get("chat_id"))
+    top_level_chat_id = update.get("chat_id")
     chat_type = recipient.get("chat_type")
     if isinstance(chat_id_value, bool) or not isinstance(chat_id_value, (str, int)):
         raise WebhookRejected("invalid chat id")
     chat_id = str(chat_id_value)
+    if top_level_chat_id is not None:
+        if isinstance(top_level_chat_id, bool) or not isinstance(top_level_chat_id, (str, int)):
+            raise WebhookRejected("invalid top-level chat id")
+        if str(top_level_chat_id) != chat_id:
+            raise WebhookRejected("conflicting chat identifiers")
     username = sender.get("username")
     message_id = body.get("mid")
     text = body.get("text")
