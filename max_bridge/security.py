@@ -27,15 +27,18 @@ class IngestRejected(ValueError):
 def verify_signature(
     raw_body: bytes,
     timestamp_header: str | None,
+    nonce_header: str | None,
     signature_header: str | None,
     secret: str | bytes,
     *,
     now: int | None = None,
 ) -> bool:
-    """Verify HMAC-SHA256 over '<timestamp>.<raw body>' with a short time window."""
+    """Verify HMAC-SHA256 over '<timestamp>.<nonce>.<raw body>'."""
     if not isinstance(raw_body, bytes) or len(raw_body) > MAX_BODY_BYTES:
         return False
     if not isinstance(timestamp_header, str) or not re.fullmatch(r"[0-9]{10}", timestamp_header):
+        return False
+    if not isinstance(nonce_header, str) or not re.fullmatch(r"[A-Za-z0-9_-]{16,128}", nonce_header):
         return False
     if not isinstance(signature_header, str) or not re.fullmatch(r"sha256=[0-9a-f]{64}", signature_header):
         return False
@@ -46,7 +49,7 @@ def verify_signature(
     key = secret.encode("utf-8") if isinstance(secret, str) else secret
     if not isinstance(key, bytes) or len(key) < 32:
         return False
-    signed = timestamp_header.encode("ascii") + b"." + raw_body
+    signed = timestamp_header.encode("ascii") + b"." + nonce_header.encode("ascii") + b"." + raw_body
     expected = "sha256=" + hmac.new(key, signed, hashlib.sha256).hexdigest()
     return hmac.compare_digest(expected, signature_header)
 
@@ -77,5 +80,4 @@ def validate_message_payload(
         raise IngestRejected("source is not allowlisted")
     if not payload["text"].strip():
         raise IngestRejected("empty message")
-    # Return only the four explicitly permitted text metadata fields.
     return {field: payload[field] for field in ("message_id", "chat_id", "sender", "text")}
