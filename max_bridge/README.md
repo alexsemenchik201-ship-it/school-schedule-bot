@@ -24,7 +24,7 @@ service.
 
 - `MAX_INGEST_SECRET`: random secret of at least 32 bytes.
 - `MAX_INGEST_CHAT_ID`: exact private-dialog identifier to allow.
-- `PORT`: optional HTTP port (defaults to 8080).
+- `MAX_INGEST_DB_PATH`: SQLite file path (defaults to `/data/max_ingest.sqlite3`); mount a persistent Railway volume at `/data` before deployment. Only accepted message IDs and nonce expiries are stored, never message text. Message IDs are retained for 365 days; nonces for 10 minutes.\n- `PORT`: optional HTTP port (defaults to 8080).
 
 The secret must be generated and stored as a Railway secret variable, never
 committed to Git, included in a URL, or printed in logs. The upstream adapter
@@ -39,7 +39,7 @@ and send `X-Ingest-Timestamp`, `X-Ingest-Nonce`, and
 
 ## Important boundary
 
-The receiver's allowlist is not a substitute for authorization by MAX. A
+Run exactly one replica when using the SQLite volume; this receiver is designed as a single-writer service. The `/health` endpoint reports `ingest_ready: false` until a schedule-processing callback is wired. The receiver's allowlist is not a substitute for authorization by MAX. A
 separately approved upstream integration is still required. Do not connect an
 unofficial personal-account scraper or upload a MAX session file here. Until
 the source is authorized and its identity can be verified, keep this service
