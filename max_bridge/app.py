@@ -7,6 +7,9 @@ upstream source is configured with a strong shared secret.
 from __future__ import annotations
 
 import os
+import time
+from collections import OrderedDict
+
 from aiohttp import web
 
 from max_bridge.security import (
@@ -15,6 +18,8 @@ from max_bridge.security import (
     validate_message_payload,
     verify_signature,
 )
+
+REPLAY_CACHE_MAX = 10_000
 
 
 def create_app(
@@ -32,6 +37,7 @@ def create_app(
         raise ValueError("only the configured school bot sender is supported")
 
     app = web.Application(client_max_size=MAX_BODY_BYTES)
+    seen_nonces: OrderedDict[str, int] = OrderedDict()
 
     async def health(_request: web.Request) -> web.Response:
         return web.json_response({"status": "ok", "max_source_configured": True})
@@ -41,8 +47,9 @@ def create_app(
             raise web.HTTPUnsupportedMediaType(text="application/json required")
         raw_body = await request.read()
         timestamp = request.headers.get("X-Ingest-Timestamp")
+        nonce = request.headers.get("X-Ingest-Nonce")
         signature = request.headers.get("X-Ingest-Signature")
-        if not verify_signature(raw_body, timestamp, signature, secret):
+        if not verify_signature(raw_body, timestamp, nonce, signature, secret):
             raise web.HTTPUnauthorized(text="invalid request authentication")
         try:
             message = validate_message_payload(
@@ -52,9 +59,18 @@ def create_app(
             )
         except IngestRejected:
             raise web.HTTPForbidden(text="message source or format rejected") from None
+
+        now = int(time.time())
+        for old_nonce, expiry in list(seen_nonces.items()):
+            if expiry <= now:
+                seen_nonces.pop(old_nonce, None)
+        if nonce in seen_nonces:
+            raise web.HTTPConflict(text="request replay rejected")
+        if len(seen_nonces) >= REPLAY_CACHE_MAX:
+            raise web.HTTPServiceUnavailable(text="replay protection capacity reached")
+        seen_nonces[nonce] = now + 600
+
         if on_message is None:
-            # Fail closed: do not claim that a message was processed when no
-            # downstream schedule processor has been attached.
             raise web.HTTPServiceUnavailable(text="schedule processor is not configured")
         result = on_message(message)
         if hasattr(result, "__await__"):
@@ -67,7 +83,6 @@ def create_app(
 
 
 def app_from_environment() -> web.Application:
-    """Build the app only when all required secrets and allowlist values exist."""
     secret = os.environ.get("MAX_INGEST_SECRET", "")
     chat_id = os.environ.get("MAX_INGEST_CHAT_ID", "")
     if not secret or not chat_id:
