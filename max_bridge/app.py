@@ -113,7 +113,7 @@ def create_app(
         now = int(time.time())
         async with ingest_lock:
             try:
-                with _connect(database_path) as connection:
+                with closing(_connect(database_path)) as connection, connection:
                     connection.execute(
                         "DELETE FROM accepted_nonces WHERE expires_at <= ?", (now,)
                     )
@@ -154,7 +154,7 @@ def create_app(
                 ) from None
 
             try:
-                with _connect(database_path) as connection:
+                with closing(_connect(database_path)) as connection, connection:
                     connection.execute(
                         "INSERT INTO accepted_nonces (nonce, expires_at) VALUES (?, ?)",
                         (nonce, now + NONCE_RETENTION_SECONDS),

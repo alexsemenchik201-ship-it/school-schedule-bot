@@ -24,7 +24,8 @@ service.
 
 - `MAX_INGEST_SECRET`: random secret of at least 32 bytes.
 - `MAX_INGEST_CHAT_ID`: exact private-dialog identifier to allow.
-- `MAX_INGEST_DB_PATH`: SQLite file path (defaults to `/data/max_ingest.sqlite3`); mount a persistent Railway volume at `/data` before deployment. Only accepted message IDs and nonce expiries are stored, never message text. Message IDs are retained for 365 days; nonces for 10 minutes.\n- `PORT`: optional HTTP port (defaults to 8080).
+- `MAX_INGEST_DB_PATH`: SQLite file path (defaults to `/data/max_ingest.sqlite3`); mount a persistent Railway volume at `/data` before deployment. Only accepted message IDs and nonce expiries are stored, never message text. Message IDs are retained for 365 days; nonces for 10 minutes.
+- `PORT`: optional HTTP port (defaults to 8080).
 
 The secret must be generated and stored as a Railway secret variable, never
 committed to Git, included in a URL, or printed in logs. The upstream adapter
