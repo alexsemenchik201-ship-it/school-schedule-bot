@@ -81,6 +81,20 @@ class NativeWebhookParsingTests(unittest.TestCase):
         )
         self.assertEqual(parsed["chat_id"], "123456")
 
+    def test_accepts_update_level_chat_id_and_rejects_conflict(self):
+        update = json.loads(make_update())
+        update["chat_id"] = CHAT_ID
+        del update["message"]["recipient"]["chat_id"]
+        parsed = parse_max_update(
+            json.dumps(update).encode("utf-8"), allowed_chat_id=CHAT_ID
+        )
+        self.assertEqual(parsed["chat_id"], CHAT_ID)
+        update["message"]["recipient"]["chat_id"] = "different-chat"
+        with self.assertRaises(WebhookRejected):
+            parse_max_update(
+                json.dumps(update).encode("utf-8"), allowed_chat_id=CHAT_ID
+            )
+
     def test_rejects_malformed_and_oversized_payloads(self):
         with self.assertRaises(WebhookRejected):
             parse_max_update(b"not-json", allowed_chat_id=CHAT_ID)
