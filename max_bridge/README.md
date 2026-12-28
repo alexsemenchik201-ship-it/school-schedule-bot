@@ -11,7 +11,8 @@ service.
   adapter, only for one configured dialog ID, and only when the sender is
   exactly `raspisanie94bot`.
 - The payload is text-only and has a strict schema and size limit.
-- HMAC-SHA256 authentication has a five-minute timestamp window.
+- HMAC-SHA256 authentication includes a timestamp and unique nonce; requests
+  outside a five-minute window and repeated nonces are rejected.
 - Invalid signatures, other dialogs, other senders, extra fields, and empty
   messages are rejected.
 - The service fails closed with HTTP 503 until a schedule-processing callback
@@ -30,10 +31,11 @@ committed to Git, included in a URL, or printed in logs. The upstream adapter
 must sign the exact raw request body with:
 
 ```
-HMAC-SHA256(secret, timestamp + "." + raw_body)
+HMAC-SHA256(secret, timestamp + "." + nonce + "." + raw_body)
 ```
 
-and send `X-Ingest-Timestamp` plus `X-Ingest-Signature: sha256=<hex>`.
+and send `X-Ingest-Timestamp`, `X-Ingest-Nonce`, and
+`X-Ingest-Signature: sha256=<hex>`.
 
 ## Important boundary
 
@@ -46,5 +48,5 @@ undeployed and do not enter a QR code.
 ## Local tests
 
 ```bash
-python -m unittest tests.test_max_bridge -v
+python -m unittest discover -s tests -p 'test_max_bridge.py' -v
 ```
