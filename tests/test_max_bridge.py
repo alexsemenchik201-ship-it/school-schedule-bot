@@ -2,6 +2,8 @@
 import hashlib
 import hmac
 import json
+import os
+import tempfile
 import unittest
 import time
 
@@ -91,22 +93,31 @@ class PayloadTests(unittest.TestCase):
 
 class EndpointTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
+        self.tempdir = tempfile.TemporaryDirectory()
+        self.db_path = os.path.join(self.tempdir.name, "ingest.sqlite3")
         self.received = []
+
         async def collect(message):
             self.received.append(message)
+
+        self.collect = collect
         self.client = TestClient(TestServer(create_app(
-            secret=SECRET, allowed_chat_id=CHAT_ID, on_message=collect
+            secret=SECRET, allowed_chat_id=CHAT_ID, on_message=self.collect,
+            database_path=self.db_path,
         )))
         await self.client.start_server()
 
     async def asyncTearDown(self):
         await self.client.close()
+        self.tempdir.cleanup()
 
-    async def test_health_does_not_expose_secrets(self):
+    async def test_health_reports_processor_state_without_secrets(self):
         response = await self.client.get("/health")
         self.assertEqual(response.status, 200)
         data = await response.json()
-        self.assertEqual(data, {"status": "ok", "max_source_configured": True})
+        self.assertEqual(data, {
+            "status": "ok", "processor_configured": True, "ingest_ready": True
+        })
         self.assertNotIn(SECRET, await response.text())
 
     async def test_ingest_accepts_signed_allowlisted_message_once(self):
@@ -119,6 +130,70 @@ class EndpointTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(replay.status, 409)
         self.assertEqual(len(self.received), 1)
 
+    async def test_duplicate_message_id_rejected_even_with_new_nonce(self):
+        body = make_body()
+        first = await self.client.post("/ingest/max", data=body, headers=signed_headers(body))
+        self.assertEqual(first.status, 202)
+        replay = await self.client.post(
+            "/ingest/max", data=body,
+            headers=signed_headers(body, nonce="nonce_2234567890123456"),
+        )
+        self.assertEqual(replay.status, 409)
+        self.assertEqual(len(self.received), 1)
+
+    async def test_replay_and_message_id_survive_app_restart(self):
+        body = make_body()
+        first = await self.client.post("/ingest/max", data=body, headers=signed_headers(body))
+        self.assertEqual(first.status, 202)
+        await self.client.close()
+
+        restarted = TestClient(TestServer(create_app(
+            secret=SECRET, allowed_chat_id=CHAT_ID, on_message=self.collect,
+            database_path=self.db_path,
+        )))
+        await restarted.start_server()
+        try:
+            same_nonce = await restarted.post("/ingest/max", data=body, headers=signed_headers(body))
+            self.assertEqual(same_nonce.status, 409)
+            new_nonce_same_message = await restarted.post(
+                "/ingest/max", data=body,
+                headers=signed_headers(body, nonce="nonce_3234567890123456"),
+            )
+            self.assertEqual(new_nonce_same_message.status, 409)
+            self.assertEqual(len(self.received), 1)
+        finally:
+            await restarted.close()
+
+    async def test_failed_processor_does_not_consume_request(self):
+        await self.client.close()
+
+        async def fail(_message):
+            raise RuntimeError("temporary failure")
+
+        failing = TestClient(TestServer(create_app(
+            secret=SECRET, allowed_chat_id=CHAT_ID, on_message=fail,
+            database_path=self.db_path,
+        )))
+        await failing.start_server()
+        body = make_body()
+        try:
+            response = await failing.post("/ingest/max", data=body, headers=signed_headers(body))
+            self.assertEqual(response.status, 503)
+        finally:
+            await failing.close()
+
+        retry_client = TestClient(TestServer(create_app(
+            secret=SECRET, allowed_chat_id=CHAT_ID, on_message=self.collect,
+            database_path=self.db_path,
+        )))
+        await retry_client.start_server()
+        try:
+            retry = await retry_client.post("/ingest/max", data=body, headers=signed_headers(body))
+            self.assertEqual(retry.status, 202)
+            self.assertEqual(len(self.received), 1)
+        finally:
+            await retry_client.close()
+
     async def test_ingest_rejects_invalid_signature_and_wrong_chat(self):
         body = make_body()
         headers = signed_headers(body)
@@ -128,14 +203,20 @@ class EndpointTests(unittest.IsolatedAsyncioTestCase):
 
         other_body = make_body(chat_id="other-chat")
         response = await self.client.post("/ingest/max", data=other_body,
-                                          headers=signed_headers(other_body, nonce="nonce_2234567890123456"))
+                                          headers=signed_headers(other_body, nonce="nonce_4234567890123456"))
         self.assertEqual(response.status, 403)
         self.assertEqual(self.received, [])
 
-    async def test_ingest_fails_closed_without_processor(self):
+    async def test_ingest_fails_closed_without_processor_and_health_says_not_ready(self):
         await self.client.close()
-        self.client = TestClient(TestServer(create_app(secret=SECRET, allowed_chat_id=CHAT_ID)))
+        self.client = TestClient(TestServer(create_app(
+            secret=SECRET, allowed_chat_id=CHAT_ID, database_path=self.db_path
+        )))
         await self.client.start_server()
+        health = await self.client.get("/health")
+        self.assertEqual(await health.json(), {
+            "status": "ok", "processor_configured": False, "ingest_ready": False
+        })
         body = make_body()
         response = await self.client.post("/ingest/max", data=body, headers=signed_headers(body))
         self.assertEqual(response.status, 503)
