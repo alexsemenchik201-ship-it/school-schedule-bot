@@ -3,6 +3,7 @@ import hashlib
 import hmac
 import json
 import unittest
+import time
 
 from aiohttp.test_utils import TestClient, TestServer
 
@@ -27,8 +28,8 @@ def make_body(**overrides):
     return json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode()
 
 
-def signed_headers(body, *, timestamp=NOW, nonce=NONCE):
-    stamp = str(timestamp)
+def signed_headers(body, *, timestamp=None, nonce=NONCE):
+    stamp = str(int(time.time()) if timestamp is None else timestamp)
     signed = stamp.encode() + b"." + nonce.encode() + b"." + body
     digest = hmac.new(SECRET.encode(), signed, hashlib.sha256).hexdigest()
     return {
@@ -42,14 +43,14 @@ def signed_headers(body, *, timestamp=NOW, nonce=NONCE):
 class SignatureTests(unittest.TestCase):
     def test_accepts_valid_signature(self):
         body = make_body()
-        headers = signed_headers(body)
+        headers = signed_headers(body, timestamp=NOW)
         self.assertTrue(verify_signature(body, headers["X-Ingest-Timestamp"],
                                          headers["X-Ingest-Nonce"], headers["X-Ingest-Signature"],
                                          SECRET, now=NOW))
 
     def test_rejects_tampering_expired_and_weak_secret(self):
         body = make_body()
-        headers = signed_headers(body)
+        headers = signed_headers(body, timestamp=NOW)
         self.assertFalse(verify_signature(body + b" ", headers["X-Ingest-Timestamp"],
                                            headers["X-Ingest-Nonce"], headers["X-Ingest-Signature"],
                                            SECRET, now=NOW))
