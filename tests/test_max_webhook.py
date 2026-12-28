@@ -127,7 +127,7 @@ class NativeWebhookEndpointTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.received, [])
 
     async def test_accepts_allowlisted_message_once(self):
-        headers = {"X-Max-Bot-Api-Secret": SECRET}
+        headers = {"X-Max-Bot-Api-Secret": SECRET, "Content-Type": "application/json"}
         response = await self.client.post(
             "/webhook/max", data=make_update(), headers=headers
         )
@@ -143,7 +143,7 @@ class NativeWebhookEndpointTests(unittest.IsolatedAsyncioTestCase):
         response = await self.client.post(
             "/webhook/max",
             data=make_update(update_type="bot_started"),
-            headers={"X-Max-Bot-Api-Secret": SECRET},
+            headers={"X-Max-Bot-Api-Secret": SECRET, "Content-Type": "application/json"},
         )
         self.assertEqual(response.status, 200)
         self.assertEqual(await response.json(), {"accepted": False, "ignored": True})
