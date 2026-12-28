@@ -161,7 +161,7 @@ class NativeWebhookEndpointTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await health.json())["ingest_ready"], False)
         response = await self.client.post(
             "/webhook/max", data=make_update(),
-            headers={"X-Max-Bot-Api-Secret": SECRET},
+            headers={"X-Max-Bot-Api-Secret": SECRET, "Content-Type": "application/json"},
         )
         self.assertEqual(response.status, 503)
 
