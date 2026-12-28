@@ -73,6 +73,14 @@ class NativeWebhookParsingTests(unittest.TestCase):
             }), allowed_chat_id=CHAT_ID
         ))
 
+    def test_normalizes_numeric_chat_id(self):
+        update = json.loads(make_update())
+        update["message"]["recipient"]["chat_id"] = 123456
+        parsed = parse_max_update(
+            json.dumps(update).encode("utf-8"), allowed_chat_id="123456"
+        )
+        self.assertEqual(parsed["chat_id"], "123456")
+
     def test_rejects_malformed_and_oversized_payloads(self):
         with self.assertRaises(WebhookRejected):
             parse_max_update(b"not-json", allowed_chat_id=CHAT_ID)
