@@ -9,6 +9,7 @@ import time
 
 from aiohttp.test_utils import TestClient, TestServer
 
+from max_bridge import app as app_module
 from max_bridge.app import create_app
 from max_bridge.security import IngestRejected, validate_message_payload, verify_signature
 
@@ -110,6 +111,30 @@ class EndpointTests(unittest.IsolatedAsyncioTestCase):
     async def asyncTearDown(self):
         await self.client.close()
         self.tempdir.cleanup()
+
+    async def test_ingest_closes_all_sqlite_connections(self):
+        opened = []
+        original_connect = app_module._connect
+
+        def tracking_connect(path):
+            connection = original_connect(path)
+            opened.append(connection)
+            return connection
+
+        app_module._connect = tracking_connect
+        try:
+            body = make_body()
+            response = await self.client.post(
+                "/ingest/max", data=body, headers=signed_headers(body)
+            )
+            self.assertEqual(response.status, 202)
+        finally:
+            app_module._connect = original_connect
+
+        self.assertGreaterEqual(len(opened), 2)
+        for connection in opened:
+            with self.assertRaises(Exception):
+                connection.execute("SELECT 1")
 
     async def test_health_reports_processor_state_without_secrets(self):
         response = await self.client.get("/health")
